@@ -1,0 +1,987 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="base-uri 'none'; object-src 'none'; form-action 'none'; connect-src 'self'; img-src 'self' https: http: data:" />
+  <title>冲浪工作台</title>
+  <script>
+    (function () {
+      var doc = document.documentElement;
+      try {
+        var saved = localStorage.getItem("media-surf-v3-theme");
+        if (saved === "light" || saved === "dark") {
+          doc.dataset.theme = saved;
+          return;
+        }
+      } catch (e) {}
+      if (!doc.dataset.theme) {
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        doc.dataset.theme = prefersDark ? "dark" : "light";
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- 顶部主导航与自适应操作条 -->
+  <header class="topbar" role="banner">
+    <div class="ui-topbar-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2 15c2.2-1.8 4.4-1.8 6.6 0s4.4 1.8 6.6 0 4.4-1.8 6.8 0"></path>
+          <path d="M4 10.5c2-1.5 4-1.5 6 0s4 1.5 6 0 3.2-1.2 4.5-.2"></path>
+          <circle cx="17.5" cy="5.5" r="2"></circle>
+        </svg>
+      </div>
+      <h1 id="workbenchName">冲浪工作台</h1>
+    </div>
+
+    <nav class="switcher" role="tablist" aria-label="冲浪工作台主导航">
+      <button class="sw-tab is-active" type="button" role="tab" aria-selected="true" data-stage="overview" aria-controls="stageOverview">
+        <span class="sw-dot sw-dot-ocean" aria-hidden="true"></span>
+        <span>冲浪总览</span>
+      </button>
+      <button class="sw-tab" type="button" role="tab" aria-selected="false" data-stage="bili" aria-controls="stageBili">
+        <span class="sw-dot sw-dot-bili" aria-hidden="true"></span>
+        <span>B站冲浪</span>
+      </button>
+      <button class="sw-tab" type="button" role="tab" aria-selected="false" data-stage="tieba" aria-controls="stageTieba">
+        <span class="sw-dot sw-dot-tieba" aria-hidden="true"></span>
+        <span>贴吧冲浪</span>
+      </button>
+      <button class="sw-tab" type="button" role="tab" aria-selected="false" data-stage="douyin" aria-controls="stageDouyin">
+        <span class="sw-dot sw-dot-douyin" aria-hidden="true"></span>
+        <span>抖音冲浪</span>
+      </button>
+      <button class="sw-tab" type="button" role="tab" aria-selected="false" data-stage="media" aria-controls="stageMedia">
+        <span class="sw-dot sw-dot-media" aria-hidden="true"></span>
+        <span>媒体解析</span>
+      </button>
+      <button class="sw-tab" type="button" role="tab" aria-selected="false" data-stage="brief" aria-controls="stageBrief">
+        <span class="sw-dot sw-dot-brief" aria-hidden="true"></span>
+        <span>热榜简报</span>
+      </button>
+    </nav>
+
+    <div class="topbar-right">
+      <!-- 动态上下文状态与操作条（随当前页签自适应） -->
+      <div id="topbarContext" class="topbar-context"></div>
+      <span class="divider-v" aria-hidden="true"></span>
+      <div class="ui-topbar-actions">
+        <button id="btnFavorites" class="btn btn-ghost" type="button" aria-label="我的收藏" title="我的收藏"
+                aria-haspopup="dialog" aria-controls="favoritesDrawer">
+          <svg class="ui-ico" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+            <path d="m12 3 2.8 5.7 6.3.9-4.55 4.45 1.08 6.25L12 17.36 6.37 20.3l1.08-6.25L2.9 9.6l6.3-.9Z"></path>
+          </svg>
+          <span>我的收藏</span>
+        </button>
+        <button id="btnSettings" class="btn btn-ghost" type="button" aria-label="设置" title="设置"
+                aria-haspopup="dialog" aria-controls="settingsDrawer">
+          <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 .92-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51.92H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>设置</span>
+          <span id="settingsDirtyDot" class="dirty-dot" hidden title="有未保存更改"></span>
+        </button>
+        <button id="btnTheme" class="btn btn-ghost btn-icon" type="button" title="切换明暗主题" aria-label="切换明暗主题">
+          <svg id="themeIcon" class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <p id="offlineNote" class="first-steps" hidden>请从 AstrBot 的插件管理页打开冲浪工作台，连接后即可查看记录和设置。</p>
+  <div class="app-shell">
+    <section id="firstSteps" class="first-steps" aria-labelledby="introHeading" hidden>
+      <div>
+        <h2 id="introHeading">发一个链接，就能开始</h2>
+        <p id="introHint"></p>
+      </div>
+      <div class="first-actions">
+        <button id="introBili" class="btn btn-primary" type="button" data-top-act="bili-qr">扫码登录 B 站</button>
+        <button id="introTieba" class="btn" type="button" data-top-act="tieba-qr">扫码登录贴吧</button>
+        <button id="introSettings" class="btn" type="button" data-open-settings="schedule">设置冲浪</button>
+      </div>
+    </section>
+    <!-- ══════════════════ 主舞台一：冲浪总览 ══════════════════ -->
+    <main id="stageOverview" class="stage" aria-label="冲浪总览">
+      <div id="overviewAlerts" class="alert-stack" hidden></div>
+
+      <section class="overview-hero" aria-label="节律钟与今日脉搏">
+        <!-- 左侧：24h 四圈同心节律时钟 -->
+        <article class="surface-card clock-card">
+          <div class="card-head">
+            <div class="ov-head-copy">
+              <h2 class="card-title">24 小时冲浪节律钟</h2>
+              <p id="clockSubtitle" class="card-sub">从外到内依次为静默时段、B 站、贴吧、抖音</p>
+            </div>
+            <span id="clockModeBadge" class="pill pill-ocean">读取节律中…</span>
+          </div>
+
+          <div class="clock-stage">
+            <div id="rhythmClockWrap" class="clock-svg-wrap" role="img" aria-label="24 小时四圈同心冲浪节律时钟"></div>
+            <div class="clock-legend" aria-label="时钟图例">
+              <span class="legend-item"><i class="lg-dot lg-sleep" aria-hidden="true"></i>静默</span>
+              <span class="legend-item"><i class="lg-dot lg-bili" aria-hidden="true"></i>B 站</span>
+              <span class="legend-item"><i class="lg-dot lg-tieba" aria-hidden="true"></i>贴吧</span>
+              <span class="legend-item"><i class="lg-dot lg-douyin" aria-hidden="true"></i>抖音</span>
+              <span class="legend-item"><i class="lg-dot lg-planned" aria-hidden="true"></i>计划</span>
+            </div>
+          </div>
+
+          <div id="clockInspector" class="clock-inspector ui-inset" aria-live="polite">
+            <div class="inspector-empty">悬停或点击时钟上的任意节点，查看该时段冲浪实况</div>
+          </div>
+        </article>
+
+        <!-- 右侧：今日脉搏 2×2 KPI 卡 -->
+        <div class="overview-kpis">
+          <article class="surface-card pulse-card pulse-bili" id="kpiBiliCard"></article>
+          <article class="surface-card pulse-card pulse-tieba" id="kpiTiebaCard"></article>
+          <button type="button" id="kpiDouyinCard" class="surface-card pulse-card pulse-douyin" data-jump-stage="douyin" hidden></button>
+          <article class="surface-card pulse-card pulse-media" id="kpiMediaCard"></article>
+        </div>
+      </section>
+
+      <!-- 今日简报与今日分享仪（等高双栏） -->
+      <section class="ov-today-grid today-grid" aria-label="今天的简报与分享">
+        <article class="surface-card ov-today-card today-brief">
+          <div class="card-head">
+            <div class="ov-head-copy">
+              <h2 class="card-title ov-title-with-dot">
+                <span class="ov-dot ov-dot-brief" aria-hidden="true"></span>
+                <span>今日热榜简报</span>
+              </h2>
+              <p class="card-sub">每日热点聚合与 RSS 精选快读</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" data-jump-stage="brief">查看简报 →</button>
+          </div>
+          <div id="todayBrief" class="today-body" role="status" aria-busy="true">
+            <div class="ov-sk-stack">
+              <div class="sk-line"></div>
+              <div class="sk-line"></div>
+              <div class="sk-line"></div>
+            </div>
+          </div>
+        </article>
+
+        <article class="surface-card ov-today-card ov-share-card">
+          <div class="card-head">
+            <div class="ov-head-copy">
+              <h2 class="card-title ov-title-with-dot">
+                <span class="ov-dot ov-dot-ocean" aria-hidden="true"></span>
+                <span>今日分享仪</span>
+              </h2>
+              <p class="card-sub">私聊推荐配额、冷却节奏与免打扰状态</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" data-open-settings="sharing">分享设置</button>
+          </div>
+          <div id="shareMeter" class="today-body" aria-busy="true">
+            <div class="ov-sk-stack">
+              <div class="sk-line"></div>
+              <div class="sk-line"></div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- 双端最新足迹速览 -->
+      <section class="overview-recent-grid" aria-label="双端最新足迹速览">
+        <article class="surface-card ov-recent-card">
+          <div class="card-head">
+            <div class="ov-head-copy">
+              <h3 class="card-title">最近看的 B 站视频</h3>
+              <p class="card-sub">点击任意条目直接展开看片笔记与站内互动</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" data-jump-stage="bili">全部记录 →</button>
+          </div>
+          <div id="overviewRecentBili" class="recent-list"></div>
+        </article>
+
+        <article class="surface-card ov-recent-card">
+          <div class="card-head">
+            <div class="ov-head-copy">
+              <h3 class="card-title">最近逛的贴吧帖子</h3>
+              <p class="card-sub">按原帖查看最新回复和公开状态</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" data-jump-stage="tieba">全部盖楼 →</button>
+          </div>
+          <div id="overviewRecentTieba" class="recent-list"></div>
+        </article>
+      </section>
+    </main>
+
+    <!-- ══════════════════ 主舞台二：B站冲浪 ══════════════════ -->
+    <section id="stageBili" class="stage" hidden aria-label="B站冲浪">
+      <div id="biliBreakerBanner" class="breaker-banner" role="status" hidden></div>
+
+      <div class="subnav">
+        <div class="subnav-tabs" role="tablist" aria-label="B站子视图">
+          <button class="subtab is-active" type="button" role="tab" aria-selected="true" data-bili-tab="watches">
+            <span>看片记录</span>
+            <span id="cntWatches" class="count-tag tnum">0</span>
+          </button>
+          <button class="subtab" type="button" role="tab" aria-selected="false" data-bili-tab="watchlist">
+            <span>72h 待看单</span>
+            <span id="cntWatchlist" class="count-tag tnum">0</span>
+          </button>
+          <button class="subtab" type="button" role="tab" aria-selected="false" data-bili-tab="dynamics">
+            <span>空间动态</span>
+            <span id="cntDynamics" class="count-tag tnum">0</span>
+          </button>
+          <button class="subtab" type="button" role="tab" aria-selected="false" data-bili-tab="verify">
+            <span>私信与可见性检查</span>
+            <span id="cntVerify" class="count-tag tnum">0</span>
+          </button>
+        </div>
+
+        <div id="watchTools" class="subnav-tools">
+          <label class="search-wrap">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="inpWatchSearch" class="input-inline search-input" type="search" placeholder="搜索标题、BV、UP主或感想…" />
+          </label>
+          <select id="selWatchScore" class="select-inline" aria-label="按评分筛选">
+            <option value="">全部评分</option>
+            <option value="9">≥ 9.0 精选</option>
+            <option value="8">≥ 8.0 高分</option>
+            <option value="6">≥ 6.0 及格</option>
+          </select>
+          <select id="selWatchAction" class="select-inline" aria-label="按互动筛选">
+            <option value="">全部互动</option>
+            <option value="comment">已发短评</option>
+            <option value="share">已推主人</option>
+            <option value="favorite">已收藏</option>
+            <option value="like">已点赞</option>
+            <option value="follow">已关注</option>
+          </select>
+          <div id="evidenceFilter" class="filter-group" role="group" aria-label="内容来源筛选">
+            <button class="filter-btn is-active" type="button" data-ev="">全部</button>
+            <button class="filter-btn" type="button" data-ev="visual+audio">画面+字幕</button>
+            <button class="filter-btn" type="button" data-ev="visual_only">仅画面</button>
+            <button class="filter-btn" type="button" data-ev="audio_only">仅字幕</button>
+            <button class="filter-btn" type="button" data-ev="metadata_only">仅简介</button>
+          </div>
+          <button id="btnRefreshBili" class="btn btn-ghost btn-sm" type="button">刷新</button>
+        </div>
+      </div>
+
+      <!-- B站子页 1：看片记录 -->
+      <section id="paneWatches" class="surface-card list-surface st-stream-card" aria-label="看片记录"></section>
+      <div id="watchPager" class="pager-bar" hidden>
+        <span id="watchPagerMeta" class="pager-meta tnum"></span>
+        <button id="btnMoreWatches" class="btn btn-sm" type="button">加载更多</button>
+      </div>
+
+      <!-- B站子页 2：72h 待看单 -->
+      <section id="paneWatchlist" class="surface-card list-surface" hidden aria-label="72h 待看单">
+        <form id="formWatchlist" class="feed-bar">
+          <input id="inpWatchRef" class="input-inline input-ref mono" type="text" placeholder="输入 BV 号或 B 站链接（如 BV1xxxxxxxxxx / b23.tv/...）" required />
+          <input id="inpWatchNote" class="input-inline input-note" type="text" placeholder="附一句交代或留意点（可选，补看后带原话回聊）" maxlength="300" />
+          <button class="btn btn-primary" type="submit">加入待看</button>
+        </form>
+        <div id="listWatchlist" class="row-list"></div>
+      </section>
+
+      <!-- B站子页 3：空间动态 -->
+      <section id="paneDynamics" class="surface-card list-surface" hidden aria-label="空间动态">
+        <div class="section-bar">
+          <span class="section-heading">B 站空间日常动态</span>
+          <span id="dynamicsSummary" class="section-meta tnum"></span>
+        </div>
+        <div id="listDynamics" class="row-list"></div>
+      </section>
+
+      <!-- B站子页 4：私信与可见性检查 -->
+      <section id="paneVerify" class="verify-split-stack" hidden aria-label="私信与可见性检查">
+        <article class="surface-card list-surface">
+          <div class="section-bar">
+            <span class="section-heading">简易私信收件箱（含我方回复）</span>
+            <span id="pmSummary" class="section-meta tnum">今日 0/15 · 拦截 0</span>
+          </div>
+          <div id="listPms" class="row-list"></div>
+        </article>
+
+        <article class="surface-card list-surface">
+          <div class="section-bar">
+            <span class="section-heading">评论公开可见性（发布后 90 秒和 10 分钟各检查一次）</span>
+            <span id="verifySummary" class="section-meta tnum">公开 0 · 待检 0 · 异常 0</span>
+          </div>
+          <div id="listVerifications" class="row-list"></div>
+        </article>
+      </section>
+
+      <!-- 底部折叠：浏览计划与音画分析 -->
+      <details id="diagDetails" class="surface-card diag-details">
+        <summary>
+          <span class="st-summary-label"><span class="diag-arrow" aria-hidden="true">▸</span>B 站作息浏览计划与音画分析</span>
+          <span id="diagSummaryMeta" class="section-meta tnum" role="status"></span>
+        </summary>
+        <div class="diag-body">
+          <div>
+            <div class="section-heading">今日浏览计划</div>
+            <div id="scheduleStrip" class="timeline-strip"></div>
+          </div>
+          <div>
+            <div class="section-heading">字幕与画面分析统计</div>
+            <div id="funnelBar" class="funnel-bar"></div>
+            <div id="funnelLegend" class="funnel-legend tnum"></div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- ══════════════════ 主舞台三：贴吧冲浪（纯单 DOM，零 iframe） ══════════════════ -->
+    <section id="stageTieba" class="stage" hidden aria-label="贴吧冲浪">
+      <div id="tiebaUnavailable" class="surface-card empty-state" hidden>
+        <h3 class="empty-title">贴吧冲浪模块未挂载</h3>
+        <p id="tiebaUnavailableReason">当前后端未检测到贴吧冲浪服务，请确认配置或稍后重试。</p>
+        <div class="st-empty-actions">
+          <button id="btnTiebaRetry" class="btn btn-sm" type="button">重新检测</button>
+        </div>
+      </div>
+
+      <div id="tiebaMainWrap" class="st-stage-stack">
+        <!-- 账号与关注贴吧等级速览条 -->
+        <section class="surface-card tieba-account-strip">
+          <div id="tiebaAccountPills" class="account-pill-row"></div>
+          <div id="tiebaTodayCompact" class="tieba-today-compact tnum"></div>
+        </section>
+
+        <!-- 暂停提示横幅 -->
+        <div id="tiebaBreakerBanner" class="breaker-banner" role="status" hidden></div>
+
+        <!-- 贴吧子页签导航 -->
+        <div class="subnav">
+          <div class="subnav-tabs" role="tablist" aria-label="贴吧子视图">
+            <button class="subtab is-active" type="button" role="tab" aria-selected="true" data-tieba-tab="threads">
+              <span>发帖与盖楼</span>
+              <span id="cntTiebaThreads" class="count-tag tnum">0</span>
+            </button>
+            <button class="subtab" type="button" role="tab" aria-selected="false" data-tieba-tab="digests">
+              <span>逛吧见闻</span>
+              <span id="cntTiebaDigests" class="count-tag tnum">0</span>
+            </button>
+            <button class="subtab" type="button" role="tab" aria-selected="false" data-tieba-tab="gallery">
+              <span>画册与常见吧友</span>
+              <span id="cntTiebaGallery" class="count-tag tnum">0</span>
+            </button>
+            <button class="subtab" type="button" role="tab" aria-selected="false" data-tieba-tab="bars">
+              <span>吧单与吧规</span>
+              <span id="cntTiebaBars" class="count-tag tnum">0</span>
+            </button>
+          </div>
+
+          <div id="tiebaViewTools" class="subnav-tools">
+            <div class="seg-group" role="group" aria-label="贴吧浏览视图切换">
+              <button class="seg-opt is-active" type="button" data-tieba-mode="threads">按帖盖楼</button>
+              <button class="seg-opt" type="button" data-tieba-mode="actions">时间线</button>
+            </div>
+            <button id="btnRefreshTieba" class="btn btn-ghost btn-sm" type="button">刷新</button>
+          </div>
+        </div>
+
+        <!-- 贴吧子页 1：发帖与盖楼（支持 按帖盖楼 / 时间线 一键切换） -->
+        <section id="paneTiebaThreads" aria-label="发帖与盖楼">
+          <div class="filter-toolbar surface-card">
+            <div id="tiebaFilterPills" class="filter-pills"></div>
+            <div class="toolbar-right-controls">
+              <select id="selTiebaBar" class="select-inline" aria-label="按贴吧筛选">
+                <option value="">全部贴吧</option>
+              </select>
+              <select id="selTiebaDay" class="select-inline" aria-label="按日期筛选">
+                <option value="">全部日期</option>
+                <option value="1">今天</option>
+                <option value="3">近 3 天</option>
+                <option value="7">近 7 天</option>
+              </select>
+              <label class="search-wrap">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="inpTiebaSearch" class="input-inline search-input" type="search" placeholder="搜吧名、原帖标题、吧友原话或我方回复…" />
+              </label>
+            </div>
+          </div>
+          <div id="listTiebaThreads" class="thread-stack"></div>
+          <div id="tiebaThreadsPager" class="pager-bar" hidden>
+            <span id="tiebaThreadsPagerMeta" class="pager-meta tnum"></span>
+            <button id="btnMoreTiebaThreads" class="btn btn-sm" type="button">加载更多</button>
+          </div>
+        </section>
+
+        <!-- 贴吧子页 2：逛吧见闻 -->
+        <section id="paneTiebaDigests" hidden aria-label="逛吧见闻">
+          <div class="filter-toolbar surface-card">
+            <div class="section-heading">逛吧见闻</div>
+            <div class="toolbar-right-controls">
+              <select id="selDigestBar" class="select-inline" aria-label="按贴吧筛选">
+                <option value="">全部贴吧</option>
+              </select>
+              <select id="selDigestDay" class="select-inline" aria-label="按日期筛选">
+                <option value="">全部日期</option>
+                <option value="1">今天</option>
+                <option value="3">近 3 天</option>
+                <option value="7">近 7 天</option>
+              </select>
+              <label class="search-wrap">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="inpDigestSearch" class="input-inline search-input" type="search" placeholder="搜吧名、原帖标题或见闻摘录…" />
+              </label>
+            </div>
+          </div>
+          <div id="listTiebaDigests" class="digest-stack"></div>
+          <div id="tiebaDigestsPager" class="pager-bar" hidden>
+            <span id="tiebaDigestsPagerMeta" class="pager-meta tnum"></span>
+            <button id="btnMoreTiebaDigests" class="btn btn-sm" type="button">加载更早见闻</button>
+          </div>
+        </section>
+
+        <!-- 贴吧子页 3：画册与常见吧友 -->
+        <section id="paneTiebaGallery" class="gallery-peers-wrap" hidden aria-label="画册与常见吧友">
+          <article class="surface-card section-card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">插画与表情包</h3>
+                <p class="card-sub">贴吧发帖与配图过程中新画的插画与表情包，支持放大查看与清理</p>
+              </div>
+              <div class="toolbar-right-controls">
+                <div id="galleryKindFilter" class="filter-group" role="group" aria-label="画册分类筛选">
+                  <button class="filter-btn is-active" type="button" data-gk="">全部</button>
+                  <button class="filter-btn" type="button" data-gk="illustration">自绘插画</button>
+                  <button class="filter-btn" type="button" data-gk="meme">表情包</button>
+                </div>
+                <span id="galleryQuotaMeta" class="section-meta tnum"></span>
+              </div>
+            </div>
+            <div id="gridGallery" class="gallery-grid"></div>
+          </article>
+
+          <article class="surface-card section-card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">常见吧友</h3>
+                <p class="card-sub">记录常在吧里搭话的老面孔、印象与最近几次交集（已自动脱敏）</p>
+              </div>
+              <label class="search-wrap">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="inpPeerSearch" class="input-inline search-input" type="search" placeholder="搜昵称、曾用名、贴吧或印象…" />
+              </label>
+            </div>
+            <div id="gridPeers" class="peers-grid"></div>
+          </article>
+        </section>
+
+        <!-- 贴吧子页 4：吧单与吧规 -->
+        <section id="paneTiebaBars" class="bars-rules-wrap" hidden aria-label="吧单与吧规">
+          <article class="surface-card section-card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">常驻贴吧名单</h3>
+                <p class="card-sub">选择定时浏览和签到的贴吧。增删后点击「保存吧单」生效。</p>
+              </div>
+              <div class="toolbar-right-controls">
+                <button id="btnReloadBarRules" class="btn btn-ghost btn-sm" type="button">刷新全部吧规</button>
+                <button id="btnSaveBarsQuick" class="btn btn-primary btn-sm" type="button" hidden>保存吧单变更</button>
+              </div>
+            </div>
+            <div id="quickBarsEditor" class="quick-bars-editor"></div>
+          </article>
+
+          <div id="gridBarRules" class="rules-grid"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ══════════════════ 主舞台四：抖音冲浪 ══════════════════ -->
+    <section id="stageDouyin" class="stage" hidden aria-label="抖音冲浪">
+      <div id="dyAlert" class="breaker-banner" role="status" hidden></div>
+
+      <article id="dySummary" class="surface-card st-dy-bar" aria-label="抖音冲浪统计"></article>
+
+      <article id="dyGuide" class="surface-card section-card st-dy-guide">
+        <div class="card-head">
+          <div>
+            <div class="st-title-row">
+              <span class="st-platform-dot st-dot-douyin" aria-hidden="true"></span>
+              <h2 class="card-title">抖音自助登录</h2>
+              <span id="dyProfile" class="pill pill-muted">检查本地资料中…</span>
+            </div>
+            <span id="dyGuideHint" class="card-sub st-guide-hint" role="status">登录资料只保存在本机。</span>
+          </div>
+          <div class="st-head-actions">
+            <button id="btnDyUnpause" type="button" class="btn btn-warn st-unpause-btn" hidden>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="5 3 19 12 5 21 5 3"></polygon>
+              </svg>
+              <span>解除暂停恢复冲浪</span>
+            </button>
+            <button id="btnDyHot" class="btn btn-sm btn-ghost" type="button">去简报看抖音热榜 →</button>
+          </div>
+        </div>
+
+        <div class="st-dy-wizard-body">
+          <ol class="login-steps">
+            <li class="ui-inset">
+              <strong>打开独立登录窗口</strong>
+              <span>在机器人所在电脑的 AstrBot 目录运行下方命令。</span>
+            </li>
+            <li class="ui-inset">
+              <strong>用抖音扫码</strong>
+              <span>按页面提示确认登录，完成可能出现的验证。</span>
+            </li>
+            <li class="ui-inset">
+              <strong>回车保存并刷新</strong>
+              <span>保持登录窗口打开，在终端按回车。回到这里刷新，如仍暂停可手动解除。</span>
+            </li>
+          </ol>
+
+          <div class="st-cmd-bar ui-inset">
+            <code class="login-command mono">.\.venv\Scripts\python.exe .\data\plugins\astrbot_plugin_media_surf\media\douyin_surf\login.py</code>
+            <button type="button" class="btn btn-sm st-cmd-copy" data-ui-copy-cmd aria-label="复制抖音登录命令">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>复制命令</span>
+            </button>
+          </div>
+        </div>
+      </article>
+
+      <article class="surface-card list-surface st-stream-card">
+        <div class="card-head st-stream-head">
+          <div>
+            <h2 class="card-title">刷片记录</h2>
+            <p class="card-sub">按评分与分享状态筛选，点击标题可前往公开视频页</p>
+          </div>
+          <div class="subnav-tools">
+            <div class="seg-group" id="dyFilters" role="group" aria-label="筛选刷片记录">
+              <button class="seg-opt is-active" type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button class="seg-opt" type="button" data-filter="high" aria-pressed="false">高分 ≥8.5</button>
+              <button class="seg-opt" type="button" data-filter="shared" aria-pressed="false">已真实分享</button>
+            </div>
+            <label class="search-wrap">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input class="input-inline search-input" id="dySearch" type="search" aria-label="搜索刷片记录" placeholder="搜标题、作者、主题或感想…" />
+            </label>
+          </div>
+        </div>
+        <div id="dyHistory" aria-live="polite"></div>
+      </article>
+    </section>
+
+    <!-- ══════════════════ 主舞台五：媒体解析 ══════════════════ -->
+    <section id="stageMedia" class="stage" hidden aria-label="媒体解析">
+      <!-- 1. 折叠式体检条：收起一目了然，展开告警置顶 -->
+      <details id="mediaDoctor" class="surface-card diag-details doc-card">
+        <summary class="doc-summary">
+          <span class="doc-summary-lead">
+            <span class="diag-arrow" aria-hidden="true">▸</span>
+            <svg class="doc-head-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 12h-4l-3 9L9 3l-3 9H2"></path>
+            </svg>
+            <span class="doc-title">环境自检 Doctor</span>
+          </span>
+          <span id="doctorSummary" class="doc-summary-meta tnum" role="status">正在检查本机环境…</span>
+        </summary>
+        <div id="doctorChecks" class="doctor-checks"></div>
+      </details>
+
+      <!-- 2 & 3. 平台能力矩阵（通栏）+ 画面 / 转写管线双卡 -->
+      <section id="mediaDiagGrid" class="media-diag-grid" aria-label="媒体能力矩阵与音画管线诊断"></section>
+
+      <!-- 4. 存储与缓存统一区（明确区分磁盘临时文件与按秒重看缓存） -->
+      <section class="surface-card section-card stg-hub" aria-label="存储与缓存管理">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">存储与缓存</h2>
+            <p class="card-sub">下方区分磁盘可回收的「临时文件」与追问复用的「重看缓存」，两项清理均不影响数据库、聊天记录与账号登录态。</p>
+          </div>
+          <span class="pill pill-xs pill-ok">安全范围 · 仅媒体缓存</span>
+        </div>
+
+        <div class="stg-panels">
+          <!-- 4A. 临时文件（磁盘可回收） -->
+          <div id="tempStorage" class="ui-inset stg-panel">
+            <div class="stg-panel-head">
+              <div class="stg-panel-copy">
+                <div class="stg-title-row">
+                  <h3 class="stg-title">临时文件</h3>
+                  <span class="pill pill-xs pill-muted">磁盘可回收</span>
+                  <span id="storageTotal" class="pill pill-xs pill-media tnum">正在统计…</span>
+                </div>
+                <p class="stg-desc">下载与转写过程产生的临时音视频、音轨与故事板文件；清理用于释放磁盘空间，不影响数据库与登录态。</p>
+              </div>
+              <button id="btnCleanTemp" type="button" class="btn btn-sm btn-danger-ghost" data-ui-clean-trigger aria-controls="cleanConfirm" disabled>清理临时文件</button>
+            </div>
+            <div id="storageBuckets" class="stg-buckets" hidden></div>
+            <div id="cleanConfirm" class="breaker-banner stg-confirm" hidden>
+              <div class="stg-confirm-body">
+                <svg class="stg-warn-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                  <line x1="12" y1="9" x2="12" y2="13"></line>
+                  <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                </svg>
+                <span id="cleanQuestion" class="stg-confirm-text"></span>
+              </div>
+              <div class="stg-confirm-actions">
+                <button id="btnCancelClean" type="button" class="btn btn-sm">取消</button>
+                <button id="btnConfirmClean" type="button" class="btn btn-sm btn-danger-solid">确认清理</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 4B. 重看缓存（按秒追问复用池） -->
+          <div id="mediaCacheCard" class="ui-inset stg-panel">
+            <div class="stg-panel-head">
+              <div class="stg-panel-copy">
+                <div class="stg-title-row">
+                  <h3 class="stg-title">重看缓存</h3>
+                  <span class="pill pill-xs pill-muted">追问复用池</span>
+                </div>
+                <p id="mediaCacheSub" class="stg-desc">与上方临时文件不同：这里保留最近看过视频的按秒重看索引，供聊天追问细节时快速复用；到期自动淘汰，清理不影响数据库与历史记录。</p>
+              </div>
+              <button type="button" class="btn btn-sm btn-danger-ghost" data-ui-cache-arm aria-controls="mdCacheConfirm" disabled>清空全部重看缓存</button>
+            </div>
+
+            <div class="stg-pool-meta" data-ui-rewatch-summary></div>
+
+            <div id="mdCacheConfirm" class="breaker-banner stg-confirm" data-ui-cache-confirm hidden>
+              <div class="stg-confirm-body">
+                <svg class="stg-warn-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                  <line x1="12" y1="9" x2="12" y2="13"></line>
+                  <line x1="12" y1="17" x2="12.01" y2="17"></line>
+                </svg>
+                <span class="stg-confirm-text" data-ui-cache-question>确认清空全部重看缓存？仅清空追问复用条目，不影响数据库与登录态。</span>
+              </div>
+              <div class="stg-confirm-actions">
+                <button type="button" class="btn btn-sm" data-ui-cache-cancel>取消</button>
+                <button id="btnClearAllCache" type="button" class="btn btn-sm btn-danger-solid" data-ui-cache-confirm-btn>确认清空</button>
+              </div>
+            </div>
+
+            <div id="listRewatchCache" class="stg-cache-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 近期媒体解析流水（清爽时间线） -->
+      <article class="surface-card list-surface md-feed-card">
+        <div class="card-head md-feed-head">
+          <div>
+            <h3 class="card-title">近期媒体解析流水</h3>
+            <p class="card-sub">按日期与时间倒序展示各平台音画、图文与卡片解析轨迹。</p>
+          </div>
+          <button id="btnRefreshMedia" class="btn btn-ghost btn-sm" type="button">刷新诊断</button>
+        </div>
+        <div class="md-feed-toolbar">
+          <div id="mediaFilter" class="filter-group" role="group" aria-label="记录筛选">
+            <button class="filter-btn is-active" type="button" data-mf="all">全部</button>
+            <button class="filter-btn" type="button" data-mf="video">视频音画</button>
+            <button class="filter-btn" type="button" data-mf="media">图文</button>
+            <button class="filter-btn" type="button" data-mf="surf">冲浪与早报</button>
+            <button class="filter-btn" type="button" data-mf="card">卡片解包</button>
+            <button class="filter-btn" type="button" data-mf="image_doc">长图与文档</button>
+            <button class="filter-btn" type="button" data-mf="rewatch">可重看缓存</button>
+          </div>
+          <div class="md-feed-search">
+            <select id="mediaSite" class="select-inline" aria-label="按平台筛选"><option value="">全部平台</option></select>
+            <input id="mediaSearch" class="input-inline search-input" type="search" aria-label="搜索记录" placeholder="搜索平台、摘要、来源或状态…" />
+          </div>
+        </div>
+        <div id="listMediaFeeds" class="md-timeline"></div>
+      </article>
+    </section>
+
+    <!-- 主舞台六 · 热榜简报 -->
+    <section id="stageBrief" class="stage" hidden aria-label="热榜简报">
+      <section class="surface-card health-panel" aria-label="源健康状态">
+        <div class="health-heading">
+          <div class="bf-health-title-row">
+            <span class="bf-accent-dot" aria-hidden="true"></span>
+            <h2 class="card-title bf-health-title">源健康</h2>
+          </div>
+          <span id="briefHealthSummary" class="section-meta tnum"></span>
+        </div>
+        <span class="bf-health-divider" aria-hidden="true"></span>
+        <div id="briefHealth" class="health-strip tnum" tabindex="0" role="region" aria-label="各源最近采集状况"></div>
+      </section>
+
+      <details id="rssEditor" class="surface-card diag-details bf-rss-editor">
+        <summary class="bf-rss-summary">
+          <span class="bf-rss-summary-lead">
+            <span class="diag-arrow" aria-hidden="true">▸</span>
+            <span class="bf-rss-summary-title">RSS 订阅工作台</span>
+          </span>
+          <span id="rssCount" class="bf-rss-count section-meta tnum"></span>
+        </summary>
+        <div class="rss-body">
+          <div class="bf-presets-block">
+            <div class="bf-presets-head">
+              <h3 class="bf-section-title">开箱预设包</h3>
+              <p class="card-sub">点击轻卡一键导入，自动跳过同名或同地址的订阅。</p>
+            </div>
+            <div id="rssPresets" class="bf-presets-grid"></div>
+          </div>
+
+          <div class="bf-rss-table">
+            <div class="bf-rss-table-head">
+              <h3 class="bf-section-title">订阅列表</h3>
+              <p class="card-sub">试抓仅预览前 3 条，不自动保存；编辑完成后点击「保存订阅」生效。</p>
+            </div>
+            <div class="bf-rss-cols" aria-hidden="true">
+              <span>订阅名称</span>
+              <span>公开 RSS / Atom 地址</span>
+              <span>操作</span>
+            </div>
+            <div id="rssRows" class="bf-rss-rows"></div>
+          </div>
+
+          <div class="bf-rss-foot">
+            <div class="bf-rss-foot-left">
+              <button id="btnRssAdd" class="btn btn-sm" type="button">＋ 添加订阅</button>
+              <span class="bf-rss-cap tnum" hidden></span>
+            </div>
+            <div class="bf-rss-save-group">
+              <span class="bf-rss-dirty-hint" hidden>有未保存改动</span>
+              <button id="btnRssDiscard" class="btn btn-ghost btn-sm" type="button" disabled>放弃修改</button>
+              <button id="btnRssSave" class="btn btn-brief btn-sm" type="button" disabled>保存订阅</button>
+            </div>
+          </div>
+          <span id="rssNotice" class="bf-rss-notice section-meta" role="status"></span>
+        </div>
+      </details>
+
+      <div class="brief-layout">
+        <article class="surface-card list-surface brief-archive">
+          <div class="card-head brief-heading">
+            <div class="bf-heading-copy">
+              <div class="bf-heading-title-row">
+                <span class="bf-accent-dot" aria-hidden="true"></span>
+                <h2 class="card-title">热榜快读</h2>
+              </div>
+              <p class="card-sub tnum" id="briefDayMeta" role="status">近 30 天归档</p>
+            </div>
+            <div class="date-picker" role="group" aria-label="切换归档日期">
+              <button id="btnBriefOlder" type="button" class="btn btn-icon btn-sm" aria-label="前一天" title="前一天" disabled>‹</button>
+              <select id="briefDate" class="select-inline tnum" aria-label="选择归档日期"></select>
+              <button id="btnBriefNewer" type="button" class="btn btn-icon btn-sm" aria-label="后一天" title="后一天" disabled>›</button>
+              <button id="btnBriefToday" type="button" class="btn btn-sm" disabled>今天</button>
+            </div>
+          </div>
+          <div id="briefList" class="bf-story-list" aria-live="polite"></div>
+        </article>
+        <aside id="dyHot" class="surface-card section-card bf-dy-hot" aria-label="抖音热榜" tabindex="-1"></aside>
+      </div>
+    </section>
+  </div>
+
+  <dialog id="favoritesDrawer" class="favorites-drawer" aria-labelledby="favoriteTitle">
+    <div class="drawer-head">
+      <div class="fav-head-copy">
+        <h2 id="favoriteTitle" class="drawer-title fav-drawer-title">
+          <span>我的收藏</span>
+          <span class="pill pill-muted pill-xs tnum fav-head-count" hidden>0</span>
+        </h2>
+        <p id="favoriteStatus" class="drawer-sub" role="status"></p>
+      </div>
+      <button id="btnCloseFavorites" type="button" class="btn btn-ghost btn-icon" aria-label="关闭收藏夹">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <div id="favoriteList" class="favorite-list"></div>
+  </dialog>
+
+  <dialog id="copyDialog" class="copy-dialog" aria-labelledby="copyTitle">
+    <div class="fav-copy-head">
+      <div class="fav-head-copy">
+        <h2 class="card-title" id="copyTitle">手动复制回聊提示词</h2>
+        <p class="fav-copy-hint">已全选，按 <kbd class="fav-kbd">Ctrl+C</kbd> 复制后发给机器人继续聊</p>
+      </div>
+      <button id="btnCloseCopy" type="button" class="btn btn-icon btn-ghost" aria-label="关闭复制窗口">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+    <textarea id="copyText" class="field-textarea mono fav-copy-textarea" aria-label="回聊提示词" rows="5" readonly></textarea>
+  </dialog>
+
+  <!-- ══════════════════ 统一侧滑设置抽屉（常用设置） ══════════════════ -->
+  <div id="settingsBackdrop" class="drawer-backdrop" hidden>
+    <aside id="settingsDrawer" class="settings-drawer" role="dialog" aria-modal="true" aria-labelledby="settingsDrawerTitle">
+      <div class="drawer-head">
+        <div>
+          <h2 id="settingsDrawerTitle" class="drawer-title">冲浪工作台 · 统一设置</h2>
+          <p class="drawer-sub">设置浏览计划、互动权限和私聊分享，保存后立即生效。</p>
+        </div>
+        <button id="btnCloseSettings" class="btn btn-ghost btn-icon" type="button" aria-label="关闭设置抽屉">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        <nav class="settings-nav" aria-label="设置分组">
+          <button class="snav-btn is-active" type="button" data-sg="schedule">
+            <span class="snav-num tnum">01</span><span>统一作息与节律</span>
+          </button>
+          <button class="snav-btn" type="button" data-sg="routing">
+            <span class="snav-num tnum">02</span><span>模型与音画</span>
+          </button>
+          <button class="snav-btn" type="button" data-sg="bili">
+            <span class="snav-num tnum">03</span><span>B 站策略与口味</span>
+          </button>
+          <button class="snav-btn" type="button" data-sg="tieba">
+            <span class="snav-num tnum">04</span><span>贴吧浏览与互动</span>
+          </button>
+          <button class="snav-btn" type="button" data-sg="platforms">
+            <span class="snav-num tnum">05</span><span>解析与群聊</span>
+          </button>
+          <button class="snav-btn" type="button" data-sg="sharing">
+            <span class="snav-num tnum">06</span><span>抖音、热榜与分享</span>
+          </button>
+        </nav>
+
+        <div id="settingsPane" class="settings-pane"></div>
+      </div>
+
+      <div id="saveDock" class="drawer-save-dock" hidden role="status" aria-live="polite">
+        <div class="save-dock-msg">
+          <span class="save-dock-dot" aria-hidden="true"></span>
+          <span id="saveDockText">有未保存的配置更改</span>
+        </div>
+        <div class="save-dock-actions">
+          <button id="btnDiscard" class="btn btn-ghost" type="button">放弃修改</button>
+          <button id="btnSaveConfig" class="btn btn-primary" type="button">保存设置</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ══════════════════ B站 / 贴吧统一扫码登录弹窗 ══════════════════ -->
+  <div id="qrModal" class="modal-mask" hidden role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+    <div class="modal-panel modal-qr">
+      <div class="modal-head">
+        <h3 id="qrModalTitle" class="modal-title">扫码登录</h3>
+        <button id="btnCloseQrX" class="btn btn-ghost btn-icon" type="button" aria-label="关闭窗口">✕</button>
+      </div>
+      <div class="qr-stepper" aria-label="扫码步骤">
+        <span id="qrStep1" class="qr-step is-current">1. 等待扫码</span>
+        <span id="qrStep2" class="qr-step">2. 手机确认</span>
+        <span id="qrStep3" class="qr-step">3. 登录完成</span>
+      </div>
+      <div class="qr-stage">
+        <div id="qrFrame" class="qr-frame"></div>
+        <div id="qrMsg" class="qr-msg">正在申请登录二维码…</div>
+        <div id="qrSub" class="qr-sub tnum"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnRefreshQr" class="btn" type="button">重新生成</button>
+        <button id="btnCloseQr" class="btn btn-primary" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══════════════════ 贴吧手动发帖弹窗 ══════════════════ -->
+  <div id="tiebaPostModal" class="modal-mask" hidden role="dialog" aria-modal="true" aria-labelledby="tiebaPostTitle">
+    <div class="modal-panel modal-post">
+      <div class="modal-head">
+        <h3 id="tiebaPostTitle" class="modal-title">在贴吧发一条新主题帖</h3>
+        <button id="btnClosePostX" class="btn btn-ghost btn-icon" type="button" aria-label="关闭发帖窗口">✕</button>
+      </div>
+      <form id="formTiebaPost" class="post-form">
+        <label class="form-field">
+          <span class="form-label">目标贴吧</span>
+          <select id="postBarSelect" class="field-select w-lg" required></select>
+        </label>
+        <label class="form-field">
+          <span class="form-label">
+            <span>帖子标题</span>
+            <span id="postTitleCount" class="section-meta tnum">0 / 31</span>
+          </span>
+          <input id="postTitleInput" class="field-input w-lg" type="text" maxlength="31" placeholder="简洁自然的帖子标题（最多 31 字）" required />
+        </label>
+        <label class="form-field">
+          <span class="form-label">
+            <span>正文内容</span>
+            <span id="postContentCount" class="section-meta tnum">0 / 2000</span>
+          </span>
+          <textarea id="postContentInput" class="field-textarea" maxlength="2000" placeholder="写点想跟吧友唠的，支持点击下方插入黄豆表情…" required></textarea>
+        </label>
+        <div class="emoticon-quick-bar" aria-label="常用黄豆表情快捷插入">
+          <span class="form-hint">快捷表情：</span>
+          <div id="postEmoticonBar" class="emoticon-quick-list"></div>
+        </div>
+        <label class="form-field">
+          <span class="form-label">附带自绘画册图片（可选）</span>
+          <select id="postDrawnSelect" class="field-select w-lg">
+            <option value="">不附带配图（纯文字发帖）</option>
+          </select>
+        </label>
+        <div class="modal-foot">
+          <span class="form-hint">发帖前会检查吧规，发布后会确认帖子是否公开可见</span>
+          <div class="modal-foot-btns">
+            <button id="btnCancelPost" class="btn btn-ghost" type="button">取消</button>
+            <button id="btnSubmitPost" class="btn btn-primary" type="submit">立即发布</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ══════════════════ 画册大图预览 Lightbox ══════════════════ -->
+  <div id="lightboxModal" class="lightbox-mask" hidden role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
+    <div class="lightbox-panel">
+      <div class="lightbox-media">
+        <button id="btnLbPrev" class="lb-nav lb-prev" type="button" aria-label="上一张" hidden>‹</button>
+        <img id="lbImg" class="lb-img" alt="画册大图预览" referrerpolicy="no-referrer" />
+        <button id="btnLbNext" class="lb-nav lb-next" type="button" aria-label="下一张" hidden>›</button>
+      </div>
+      <div class="lightbox-meta">
+        <div class="lightbox-meta-head">
+          <h3 id="lightboxTitle" class="lightbox-title">作品详情</h3>
+          <button id="btnCloseLb" class="btn btn-ghost btn-icon" type="button" aria-label="关闭大图预览">✕</button>
+        </div>
+        <div id="lbBadges" class="lb-badges"></div>
+        <div id="lbPrompt" class="lb-prompt"></div>
+        <div id="lbTime" class="lb-time tnum"></div>
+        <div class="lightbox-foot">
+          <button id="btnLbDelete" class="btn btn-danger-ghost btn-sm" type="button" hidden>删除此作品</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,567 @@
+"""Acquire exact Xiaohongshu notes and keep browser credentials local."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+
+import aiohttp
+
+from .core.logging import get_logger
+from .core.owner import is_owner_private
+from .media_io import VisualReadError, download_image
+from .weibo import media_url
+from .public_http import PublicResolver, anonymous_session, as_dict, as_list, bounded_chunks, public_target
+
+_HOSTS = {"www.xiaohongshu.com", "xiaohongshu.com"}
+_SHORT_HOSTS = {"xhslink.com", "www.xhslink.com", "xhslink.cn", "www.xhslink.cn"}
+_NOTE_PATH = re.compile(r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})/?")
+_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
+_HEADERS = {"User-Agent": _UA, "Referer": "https://www.xiaohongshu.com/"}
+_IMAGE_LIMIT = 6
+_IMAGE_BYTES = 3 * 1024 * 1024
+_STATE_TOKEN = re.compile(
+    r'''"(?:[^"\\]++|\\.)*+"|'(?:[^'\\]++|\\.)*+'|,(?=\s*[\]}])'''
+    r'|(?<=[{,])\s*(?P<key>[A-Za-z_$][\w$]*)\s*(?=:)'
+    r'|(?<![\w$])(?:new\s+(?P<kind>Map|Set)\s*\('
+    r'|(?:undefined|void\s+0|[+-]?(?:NaN|Infinity))(?![\w$]))|[);]'
+)
+
+
+def _decode_initial_state(source):
+    """Accept JSON and the site's data-only constructors. Never evaluate page code."""
+    pieces, stack = [], []
+    start = 0
+    for match in _STATE_TOKEN.finditer(source):
+        token = match[0]
+        if token.startswith('"'):
+            continue  # Skip complete strings, including escapes and literal JS examples.
+        pieces.append(source[start:match.start()])
+        start = match.end()
+        if token == ";":
+            break  # Ignore any subsequent script statements.
+        if token.startswith("'"):
+            # Preserve JS escapes while quoting literal double quotes for JSON.
+            escaped = re.sub(r'\\.|"', lambda m: {r"\'": "'", '"': r'\"'}.get(m[0], m[0]), token[1:-1])
+            pieces.append('"' + escaped + '"')
+        elif token == ",":
+            continue  # Trailing comma before a closing bracket.
+        elif match["key"]:
+            pieces.append(json.dumps(match["key"]))
+        elif match["kind"]:
+            if len(stack) >= 32:
+                raise ValueError("state_depth")
+            stack.append((match["kind"], pieces))
+            pieces = []
+        elif token == ")":
+            if not stack:
+                raise ValueError("state_constructor")
+            kind, parent = stack.pop()
+            body = "".join(pieces).strip() or "[]"
+            items = json.loads(body)
+            if not isinstance(items, list):
+                raise ValueError("state_collection")
+            if kind == "Map":
+                if any(not isinstance(pair, list) or len(pair) != 2 for pair in items):
+                    raise ValueError("state_map")
+                # Non-string object keys have no JSON equivalent. Keep such auxiliary maps as pairs.
+                if all(isinstance(key, str) for key, _ in items):
+                    body = json.dumps(dict(items), ensure_ascii=False, separators=(",", ":"))
+            parent.append(body)
+            pieces = parent
+        else:
+            pieces.append("null")
+    else:
+        pieces.append(source[start:])
+    if stack:
+        raise ValueError("state_constructor")
+    return json.loads("".join(pieces))
+
+
+def video_allowed(note: dict, umo: str, config=None) -> bool:
+    """Keep authenticated media confined to a configured owner private session."""
+    if note.get("used_login"):
+        return note["used_login"] is True and is_owner_private(umo, config)
+    return note.get("public_video") is True
+
+
+def _image_url(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    try:
+        parsed = urlsplit("https:" + value if value.startswith("//") else value)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not (parsed.hostname or "").endswith(".xhscdn.com")
+            or parsed.port not in {None, 80 if parsed.scheme == "http" else 443}
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return ""
+        return urlunsplit(("https", parsed.hostname, parsed.path, parsed.query, ""))
+    except ValueError:
+        return ""
+
+
+def _gallery(note: dict) -> list[str]:
+    rows = note.get("imageList")
+    if not isinstance(rows, list):
+        return []
+    images = []
+    for row in rows:
+        if not isinstance(row, dict):
+            images.append("")
+            continue
+        info = row.get("infoList")
+        options = [row.get("urlDefault"), row.get("urlPre"), row.get("url")]
+        if isinstance(info, list):
+            options.extend(item.get("url") for item in info if isinstance(item, dict))
+        url = next(filter(None, map(_image_url, options)), "")
+        images.append(url)
+    return images
+
+
+async def _download_image(session: aiohttp.ClientSession, url: str) -> str:
+    return await download_image(session, url, _IMAGE_BYTES)
+
+
+async def download_images(urls: list[str], referer: str = "", domains: tuple[str, ...] = (), *, ordered=False) -> list[str]:
+    """Return bounded assets in memory for current request parts."""
+    safe_urls = [media_url(value, domains) if domains else _image_url(value)
+                 for value in urls[:_IMAGE_LIMIT]]
+    unique = dict.fromkeys(filter(None, safe_urls))
+    if not unique:
+        return safe_urls if ordered else []
+    async with aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(resolver=PublicResolver(VisualReadError)),
+        timeout=aiohttp.ClientTimeout(total=10),
+        headers={**_HEADERS, **({"Referer": referer} if referer else {})},
+        trust_env=False,
+        cookie_jar=aiohttp.DummyCookieJar(),
+    ) as session:
+        data = await asyncio.gather(*(_download_image(session, url) for url in unique))
+    by_url = dict(zip(unique, data, strict=True))
+    images = [by_url.get(url, "") for url in safe_urls]
+    return images if ordered else [image for image in images if image]
+
+
+class XhsSourceError(RuntimeError):
+    """Expose stable codes without signed URLs or credential-bearing errors."""
+
+
+logger = get_logger("MediaSurf/XHS")
+_REASONS = {
+    "unsupported_note_url", "unsupported_note_path", "short_link_unresolved",
+    "too_many_note_redirects", "cookie_destination_rejected", "note_page_too_large",
+    "note_request_failed", "note_identity_mismatch", "note_not_public", "empty_note_content",
+    "http_error", "redirect_login", "captcha_or_risk", "missing_state", "invalid_state",
+    "note_not_found", "timeout", "read_failed",
+}
+
+
+def log_xhs_failure(url, exc, *, authenticated=False, status=None, found=False, reason="read_failed"):
+    if getattr(exc, "_xhs_logged", False):
+        return
+    try:
+        signed = bool(parse_qs(urlsplit(url).query).get("xsec_token"))
+    except (ValueError, TypeError, AttributeError):
+        signed = False
+    if reason == "read_failed" and isinstance(exc, XhsSourceError) and str(exc) in _REASONS:
+        reason = str(exc)
+    elif isinstance(exc, TimeoutError):
+        reason = "timeout"
+    logger.warning(
+        "XHS has_xsec_token=%s auth_mode=%s http_status=%s state_found=%s reason=%s",
+        signed, "logged_in" if authenticated else "anonymous",
+        status if type(status) is int and 100 <= status <= 599 else "unknown",
+        bool(found), reason if reason in _REASONS else "read_failed",
+    )
+    exc._xhs_logged = True
+
+
+def _page_reason(status, headers, body):
+    location = headers.get("Location") or headers.get("location") or ""
+    path = location.split("?")[0].lower()
+    if status in (406, 429) or any(k in path for k in ("captcha", "verify", "risk")):
+        return "captcha_or_risk"
+    if 300 <= status < 400 and "login" in path:
+        return "redirect_login"
+    if status != 200:
+        return "http_error"
+    if any(k in body.lower() for k in ("captcha", "安全验证", "访问频繁", "滑块验证")):
+        return "captcha_or_risk"
+    return "missing_state"
+
+
+def _protect(data: bytes) -> bytes:
+    """Encrypt a local login backup for the current Windows account."""
+    if sys.platform != "win32":
+        raise OSError("credential_vault_requires_windows")
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_byte))]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte)))
+    target = Blob()
+    if not ctypes.WinDLL("crypt32").CryptProtectData(
+        ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target)
+    ):
+        raise OSError("credential_protection_failed")
+    try:
+        return ctypes.string_at(target.data, target.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(target.data)
+
+
+def _unprotect(data: bytes) -> bytes:
+    """Decrypt this account's Xiaohongshu-only login backup."""
+    if sys.platform != "win32":
+        raise OSError("credential_vault_requires_windows")
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_byte))]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_byte)))
+    target = Blob()
+    if not ctypes.WinDLL("crypt32").CryptUnprotectData(
+        ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target)
+    ):
+        raise OSError("credential_decryption_failed")
+    try:
+        return ctypes.string_at(target.data, target.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(target.data)
+
+
+class XhsSource:
+    """Use a signed public share first and the user's local login if needed."""
+
+    def __init__(self, data_dir: str | Path, get_config=lambda: None) -> None:
+        """Load a bounded encrypted cookie vault without opening a browser."""
+        self.get_config = get_config
+        self.cookie_path = Path(data_dir) / "xhs_login.dpapi"
+        self._cookies: list[dict] = []
+        try:
+            if self.cookie_path.is_file() and self.cookie_path.stat().st_size <= 128_000:
+                rows = json.loads(_unprotect(self.cookie_path.read_bytes()))
+                if isinstance(rows, list):
+                    self._cookies = rows[:100]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    async def refresh_cookies(self) -> int:
+        """Read only Xiaohongshu cookies from the already-running bot browser."""
+        module = sys.modules.get("browser_agent_tools")
+        manager = getattr(module, "_browser", None)
+        context = getattr(manager, "_context", None)
+        if context is not None:
+            try:
+                rows = await context.cookies(["https://www.xiaohongshu.com/"])
+            except Exception:  # Browser shutdown may race an extraction.
+                rows = None
+            if isinstance(rows, list):
+                retained = []
+                for row in rows[:100]:
+                    if not isinstance(row, dict):
+                        continue
+                    domain = str(row.get("domain") or "").lower()
+                    name, value = row.get("name"), row.get("value")
+                    try:
+                        expiry = float(row.get("expires", -1))
+                    except (TypeError, ValueError):
+                        continue
+                    if (
+                        domain.lstrip(".") not in _HOSTS
+                        or not isinstance(name, str)
+                        or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                        or not isinstance(value, str)
+                        or not value
+                        or len(value) > 12000
+                        or any(c in value for c in "\r\n;")
+                        or not math.isfinite(expiry)
+                        or (expiry > 0 and expiry <= time.time())
+                    ):
+                        continue
+                    retained.append(
+                        {
+                            "name": name,
+                            "value": value,
+                            "domain": domain,
+                            "path": str(row.get("path") or "/"),
+                            "expires": expiry,
+                        }
+                    )
+                # An explicit browser logout invalidates the saved fallback too.
+                self._cookies = retained if any(r["name"] == "web_session" for r in retained) else []
+                payload = _protect(json.dumps(self._cookies).encode("utf-8"))
+                self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self.cookie_path.with_suffix(".tmp")
+                temporary.write_bytes(payload)
+                os.replace(temporary, self.cookie_path)
+        return len(self._cookies)
+
+    def _cookie_header(self, url: str) -> str:
+        """Build credentials only for the exact HTTPS Xiaohongshu destination."""
+        try:
+            parsed = urlsplit(url)
+            if (
+                parsed.scheme != "https"
+                or parsed.hostname not in _HOSTS
+                or parsed.port not in {None, 443}
+                or parsed.username
+                or parsed.password
+            ):
+                return ""
+        except ValueError:
+            return ""
+        values = []
+        for row in self._cookies:
+            try:
+                domain = str(row["domain"]).lower()
+                matches = parsed.hostname == domain or (
+                    domain.startswith(".")
+                    and (parsed.hostname == domain[1:] or parsed.hostname.endswith(domain))
+                )
+                expiry = float(row.get("expires", -1))
+                name, value = str(row["name"]), str(row["value"])
+                path = str(row.get("path") or "/")
+                if (
+                    not matches
+                    or domain.lstrip(".") not in _HOSTS
+                    or not parsed.path.startswith(path)
+                    or not math.isfinite(expiry)
+                    or (expiry > 0 and expiry <= time.time())
+                    or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                    or any(c in value for c in "\r\n;")
+                    or len(value) > 12000
+                ):
+                    continue
+                values.append(f"{name}={value}")
+            except (KeyError, TypeError, ValueError):
+                continue
+        return "; ".join(values)
+
+    async def _fetch(self, url: str, *, cookie: str = "") -> tuple[int, dict, str]:
+        """Fetch a bounded page without automatic redirects or proxy credentials."""
+        headers = dict(_HEADERS)
+        if cookie:
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or parsed.hostname not in _HOSTS or parsed.port not in {None, 443}:
+                raise XhsSourceError("cookie_destination_rejected")
+            headers["Cookie"] = cookie
+        try:
+            async with anonymous_session().get(public_target(url), headers=headers, allow_redirects=False,
+                                               timeout=aiohttp.ClientTimeout(total=15)) as response:
+                body = bytearray()
+                if response.status == 200:
+                    async for chunk in bounded_chunks(response, 2_000_000, error_type=XhsSourceError,
+                                                      error_message="note_page_too_large"):
+                        body.extend(chunk)
+                return response.status, dict(response.headers), body.decode("utf-8", "replace")
+        except XhsSourceError:
+            raise
+        except Exception:
+            raise XhsSourceError("note_request_failed") from None
+
+    async def read(self, url: str, *, umo: str = "") -> dict:
+        """Read one exact note; descriptions never count as a video transcript."""
+        diag = {}
+        try:
+            return await self._read(html.unescape(str(url).strip()), umo, diag)
+        except Exception as exc:
+            log_xhs_failure(diag.pop("url", url), exc, **diag)
+            raise
+
+    async def _read(self, current, umo, diag):
+        diag["url"] = current
+        for _ in range(4):
+            try:
+                parsed = urlsplit(current)
+                if (
+                    parsed.scheme == "http"
+                    and parsed.hostname in _SHORT_HOSTS
+                    and parsed.port in {None, 80}
+                    and not parsed.username
+                    and not parsed.password
+                ):
+                    current = urlunsplit(("https", parsed.hostname, parsed.path, parsed.query, ""))
+                    parsed = urlsplit(current)
+                if (
+                    parsed.scheme != "https"
+                    or parsed.hostname not in _HOSTS | _SHORT_HOSTS
+                    or parsed.port not in {None, 443}
+                    or parsed.username
+                    or parsed.password
+                ):
+                    raise XhsSourceError("unsupported_note_url")
+            except ValueError:
+                raise XhsSourceError("unsupported_note_url") from None
+            if parsed.hostname in _SHORT_HOSTS:
+                diag.update(status=None, reason="read_failed")
+                status, headers, _body = await self._fetch(current)
+                diag["status"] = status
+                location = headers.get("Location") or headers.get("location")
+                reason = _page_reason(status, headers, _body)
+                if status not in {301, 302, 303, 307, 308} or not location:
+                    if status >= 400 or reason == "captcha_or_risk":
+                        diag["reason"] = reason
+                    raise XhsSourceError("short_link_unresolved")
+                if reason in {"redirect_login", "captcha_or_risk"}:
+                    diag["reason"] = reason
+                current = urljoin(current, location)
+                diag["url"] = current
+                continue
+            match = _NOTE_PATH.fullmatch(parsed.path)
+            if not match:
+                raise XhsSourceError("unsupported_note_path")
+            note_id = match[1].lower()
+            break
+        else:
+            raise XhsSourceError("too_many_note_redirects")
+        note = None
+        used_login = False
+        for authenticated in (False, True):
+            cookie = ""
+            if authenticated:
+                await self.refresh_cookies()
+                cookie = self._cookie_header(current)
+                if not cookie:
+                    break
+            diag.update(authenticated=bool(cookie), status=None, found=False, reason="read_failed")
+            status, headers, body = await self._fetch(current, cookie=cookie)
+            diag["status"] = status
+            if status != 200:
+                diag["reason"] = _page_reason(status, headers, body)
+                continue
+            state_match = re.search(
+                r"window\.__INITIAL_STATE__\s*=\s*(\{.*?)</script\s*>",
+                body,
+                re.S,
+            )
+            if state_match is None:
+                diag["reason"] = _page_reason(status, headers, body)
+                continue
+            try:
+                state = _decode_initial_state(state_match[1])
+                diag["found"] = True
+                row = state.get("note", {}).get("noteDetailMap", {}).get(note_id, {})
+                candidate = row.get("note") if isinstance(row, dict) else None
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                diag["reason"] = "invalid_state"
+                continue
+            diag["reason"] = "note_not_found"
+            if isinstance(candidate, dict):
+                diag["reason"] = "read_failed"
+                if str(candidate.get("noteId") or "").lower() != note_id:
+                    raise XhsSourceError("note_identity_mismatch")
+                note = candidate
+                used_login = authenticated
+                break
+        if note is None:
+            raise XhsSourceError("note_login_or_access_required")
+        if any(
+            note.get(key) for key in ("private", "isPrivate", "is_private", "deleted", "isDeleted")
+        ) or str(note.get("privacy") or "").lower() in {"private", "friends", "self"}:
+            raise XhsSourceError("note_not_public")
+        title, body = (
+            str(note.get("title") or "").strip(),
+            str(note.get("desc") or "").strip(),
+        )
+        images = _gallery(note)
+        if not title and not body and not any(images):
+            raise XhsSourceError("empty_note_content")
+        user = note.get("user")
+        if not isinstance(user, dict):
+            user = {}
+        author = str(user.get("nickname") or user.get("nickName") or user.get("name") or "").strip()[:120]
+        result = {
+            "platform": "xiaohongshu",
+            "note_id": note_id,
+            "url": f"https://www.xiaohongshu.com/explore/{note_id}",
+            "title": title[:300],
+            "note_body": body[:20000],
+            "author": author,
+            "note_type": str(note.get("type") or ""),
+            "duration": 0.0,
+            "media_url": "",
+            "media_size": 0,
+            "images": images[:_IMAGE_LIMIT],
+            "gallery_urls": images,
+            "used_login": used_login,
+            "public_video": not used_login,
+        }
+        media = {}
+        if result["note_type"] == "video" and video_allowed(result, umo, self.get_config()):
+            media = as_dict(as_dict(note.get("video")).get("media"))
+        streams = as_dict(media.get("stream"))
+        tracks = []
+        for track in as_list(streams.get("h264")):
+            if not isinstance(track, dict):
+                continue
+            try:
+                duration = float(track.get("duration") or track.get("videoDuration") or 0) / 1000
+                size = int(track.get("size") or 0)
+                location = urlsplit(str(track.get("masterUrl") or ""))
+                if (
+                    location.scheme not in {"https", "http"}
+                    or not (location.hostname or "").endswith(".xhscdn.com")
+                    or location.port not in {None, 443, 80}
+                    or location.username
+                    or location.password
+                    or not math.isfinite(duration)
+                    or not 0 < duration <= 1800
+                    or not 0 < size <= 80 * 1024 * 1024
+                    or str(track.get("format") or "mp4") != "mp4"
+                ):
+                    continue
+                tracks.append(
+                    (
+                        size,
+                        duration,
+                        urlunsplit(
+                            (
+                                "https",
+                                location.hostname,
+                                location.path,
+                                location.query,
+                                "",
+                            )
+                        ),
+                    )
+                )
+            except (ValueError, TypeError, OverflowError):
+                continue
+        if result["note_type"] == "video" and tracks:
+            size, duration, location = min(tracks)
+            result.update(media_size=size, duration=duration, media_url=location)
+        revision = json.dumps(
+            [
+                note_id,
+                note.get("lastUpdateTime"),
+                title,
+                body,
+                author,
+                [urlsplit(image).path for image in images],
+                media.get("videoId"),
+                urlsplit(result["media_url"]).path,
+                result["duration"],
+                result["media_size"],
+            ],
+            ensure_ascii=False,
+        )
+        result["source_key"] = f"xiaohongshu:{note_id}:" + hashlib.sha256(revision.encode()).hexdigest()[:16]
+        return result

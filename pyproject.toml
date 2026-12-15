@@ -1,0 +1,72 @@
+[project]
+name = "astrbot_plugin_media_surf"
+description = "AstrBot media reader and workbench for shared links, video storyboards and optional scheduled browsing"
+dynamic = ["version"]
+requires-python = ">=3.11"
+license = { text = "MIT" }
+readme = "README.md"
+authors = [{ name = "slimelu" }]
+dependencies = [
+  "aiocqhttp>=1.4",
+  "aiohttp>=3.10",
+  "aiohttp-socks>=0.10",
+  "httpx[socks]>=0.28",
+  "yarl>=1.9",
+  "cryptography>=42",
+  "openai>=1.50",
+  "mcp>=1.2",
+  "yt-dlp>=2024.1.0",
+  "imageio-ffmpeg>=0.4",
+  "segno>=1.5",
+  "requests>=2.31",
+  "Pillow>=10.0",
+  "pywin32>=306; sys_platform == \"win32\"",
+]
+
+[project.optional-dependencies]
+douyin = ["playwright>=1.40", "psutil>=5.9"]
+wechat = ["curl_cffi>=0.7"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "N", "SIM", "ARG", "PL", "RUF"]
+ignore = [
+  # Intentional design choices in this codebase:
+  "PLR0913",  # too-many-arguments — orchestrators take many deps
+  "PLR0912",  # too-many-branches  — auto-detect waterfall is one big branch
+  "PLR0915",  # too-many-statements
+  "PLR0911",  # too-many-return-statements — clear waterfall functions
+  "PLR2004",  # magic-value-comparison
+  "B008",     # function call in default arg — used for FunctionTool params dict
+  "PLW0603",  # global-statement — bounded module caches
+  "PLC0415",  # import-outside-top-level — lazy AstrBot/PIL imports are intentional
+  "RUF001",   # ambiguous-unicode — Chinese/full-width punctuation is intentional
+  "RUF002",   # ambiguous-unicode in docstrings
+  "ARG001",   # unused-argument — `event` is required by AstrBot signatures
+  "ARG002",   # unused-method-argument — Provider Protocol arguments
+  "SIM102",   # collapsible-if — readability trumps the saved indentation
+  "SIM117",   # multiple-with — splitting `async with`s reads more clearly
+  "PLW2901", # for-loop-variable — local rebinding is intentional in URL parsing
+]
+
+[tool.ruff.lint.per-file-ignores]
+"main.py" = ["RUF006"]
+
+[tool.pytest.ini_options]
+addopts = "-q --strict-markers"
+asyncio_mode = "auto"
+
+[tool.setuptools.packages.find]
+include = ["media*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "media.__version__" }
+
+[tool.mypy]
+python_version = "3.11"
+strict_optional = true
+warn_unused_ignores = true
+ignore_missing_imports = true

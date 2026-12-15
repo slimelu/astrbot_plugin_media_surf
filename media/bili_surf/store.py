@@ -1,0 +1,554 @@
+"""SQLite queue, action ledger and searchable viewing memory."""
+
+import json
+import os
+import re
+import tempfile
+import time
+from datetime import datetime
+from threading import Lock, RLock
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from ..core.sqlite import connect
+
+
+EVIDENCE_CN = {
+    "visual+audio": "画面+字幕", "visual_only": "仅画面", "audio_only": "仅字幕",
+    "metadata_only": "仅简介", "unavailable": "不可用",
+}
+COMPLETE = frozenset(("visual+audio", "visual_only", "audio_only"))
+_WORDS = re.compile(r"[\u3400-\u9fff]+|[^\W_]+", re.UNICODE)
+_HAN = re.compile(r"[\u3400-\u9fff]+")
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs(
+    key TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, due_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', result TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS jobs_due ON jobs(status, due_at);
+CREATE INDEX IF NOT EXISTS jobs_kind_due ON jobs(kind, due_at);
+CREATE TABLE IF NOT EXISTS seen_videos(
+    bvid TEXT NOT NULL, page INTEGER NOT NULL, watched_at REAL NOT NULL, evidence_level TEXT NOT NULL,
+    PRIMARY KEY(bvid,page)
+);
+CREATE TABLE IF NOT EXISTS watch_memory(
+    bvid TEXT NOT NULL, page INTEGER NOT NULL, watched_at REAL NOT NULL,
+    evidence_level TEXT NOT NULL, objective_fact TEXT NOT NULL, comment_vibe TEXT NOT NULL,
+    my_reaction TEXT NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, score REAL NOT NULL,
+    payload TEXT NOT NULL, migrated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(bvid,page)
+);
+CREATE INDEX IF NOT EXISTS watch_memory_time ON watch_memory(watched_at DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS watch_fts USING fts5(terms, tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS actions(
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL,
+    at REAL NOT NULL, payload TEXT NOT NULL, operation_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS actions_kind_at ON actions(kind,at);
+CREATE INDEX IF NOT EXISTS actions_target_status_kind ON actions(target, status, kind);
+CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def atomic_json(path: Path, value) -> None:
+    fd, filename = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(encoded(value))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(filename, path)
+    finally:
+        Path(filename).unlink(missing_ok=True)
+
+
+def _terms(text, searching=False):
+    words = []
+    for term in _WORDS.findall(text.casefold()):
+        # Break mixed tokens to keep CJK matches adjacent to Latin names/numbers.
+        pieces = re.split(r"([\u3400-\u9fff]+)", term)
+        for word in filter(None, pieces):
+            if not _HAN.fullmatch(word):
+                words.append(word)
+                continue
+            pairs = [word[i:i + 2] for i in range(len(word) - 1)]
+            words.extend(list(word) + pairs if not searching else pairs or [word])
+    return words
+
+
+def _query(text):
+    return " AND ".join(f'"{term}"' for term in dict.fromkeys(_terms(str(text)[:180], True)))
+
+
+def cover_url(value):
+    url = str(value or "").strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    elif url.startswith("http://"):
+        url = "https://" + url[7:]
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if (parsed.scheme == "https" and host.endswith(".hdslb.com")
+                and parsed.netloc.lower() == host and not any(c.isspace() for c in url)):
+            return parsed._replace(query="", fragment="").geturl()
+    except ValueError:
+        pass
+    return ""
+
+
+class SurfStore:
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = RLock()
+        self._export_lock = Lock()
+        self.conn = connect(self.data_dir / "bili_surf.sqlite3", shared=True)
+        try:
+            self.conn.executescript(_SCHEMA)
+            self.backfill_watch_metadata(force=False)
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def backfill_watch_metadata(self, *, force=True):
+        """Fill blank columns and archived fields while preserving current memory."""
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(watch_memory)")}
+            for column in ("pic", "tname"):
+                if column not in columns:
+                    self.conn.execute(f"ALTER TABLE watch_memory ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            marker = "watch_metadata_v31"
+            if not force and self.conn.execute("SELECT 1 FROM state WHERE key=?", (marker,)).fetchone():
+                return 0
+            changed = self._backfill_watch_metadata()
+            self.conn.execute("INSERT OR IGNORE INTO state VALUES(?,'true')", (marker,))
+            return changed
+
+    def _backfill_watch_metadata(self):
+        histories = {}
+        if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='legacy_records' AND type='table'").fetchone():
+            for item in self.conn.execute(
+                "SELECT payload FROM legacy_records WHERE source='watch_log' ORDER BY CAST(record_key AS INTEGER)"
+            ):
+                record = json.loads(item["payload"])
+                if isinstance(record, dict) and record.get("bvid"):
+                    history = histories.setdefault((record["bvid"], int(record.get("page") or 1)), {})
+                    for field in ("pic", "tname", "review", "comment", "comment_vibe", "actions", "content_summary"):
+                        if record.get(field):
+                            history[field] = record[field]
+        changed = 0
+        for row in self.conn.execute("SELECT rowid, * FROM watch_memory").fetchall():
+            legacy = histories.get((row["bvid"], row["page"]), {})
+            data = json.loads(row["payload"])
+            pic = cover_url(row["pic"]) or cover_url(data.get("pic")) or cover_url(legacy.get("pic"))
+            tname = row["tname"] or data.get("tname") or legacy.get("tname") or ""
+            fact = row["objective_fact"] or str(legacy.get("content_summary") or "")
+            vibe = row["comment_vibe"] or str(legacy.get("comment_vibe") or "")
+            reaction = row["my_reaction"] or str(legacy.get("review") or "")
+            raw_payload = row["payload"]
+            if any(legacy.get(key) and not data.get(key) for key in ("comment", "actions")):
+                for key in ("comment", "actions"):
+                    if legacy.get(key) and not data.get(key):
+                        data[key] = legacy[key]
+                raw_payload = encoded(data)
+            updated = (pic, tname, fact, vibe, reaction, raw_payload)
+            if updated == tuple(row[k] for k in ("pic", "tname", "objective_fact", "comment_vibe", "my_reaction", "payload")):
+                continue
+            self.conn.execute("""UPDATE watch_memory SET pic=?,tname=?,objective_fact=?,comment_vibe=?,
+                              my_reaction=?,payload=? WHERE rowid=?""", (*updated, row["rowid"]))
+            if (fact, vibe, reaction) != (row["objective_fact"], row["comment_vibe"], row["my_reaction"]):
+                terms = " ".join(_terms(" ".join((row["bvid"], fact, vibe, reaction,
+                                                  row["title"], row["author"], str(data.get("tags") or [])))))
+                self.conn.execute("UPDATE watch_fts SET terms=? WHERE rowid=?", (terms, row["rowid"]))
+            changed += 1
+        return changed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        with self._lock:
+            self.conn.close()
+
+    def get(self, key, default=None):
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else default
+
+    def set(self, key, value):
+        with self._lock, self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, encoded(value)))
+
+    def add_seen(self, bvid, watched_at=0, *, page=1, evidence_level="audio_only"):
+        if evidence_level not in COMPLETE:
+            return False
+        with self._lock, self.conn:
+            self._seen(bvid, page, watched_at, evidence_level)
+        return True
+
+    def _seen(self, bvid, page, watched_at, evidence_level):
+        self.conn.execute("""
+            INSERT INTO seen_videos VALUES(?,?,?,?)
+            ON CONFLICT(bvid,page) DO UPDATE SET watched_at=MAX(watched_at,excluded.watched_at)
+        """, (bvid, page, watched_at, evidence_level))
+
+    def seen(self, bvid, page=1):
+        with self._lock:
+            return self.conn.execute("SELECT 1 FROM seen_videos WHERE bvid=? AND page=?", (bvid, page)).fetchone() is not None
+
+    def record_watch(self, record, *, migrated=False):
+        level = record.get("evidence_level")
+        if level not in COMPLETE and not migrated:
+            return False
+        data = dict(record)
+        bvid, page = data["bvid"], int(data.get("page") or 1)
+        fact, vibe, reaction, title, author = (str(data.get(key) or "") for key in (
+            "objective_fact", "comment_vibe", "my_reaction", "title", "author"))
+        watched_at = float(data.get("watched_at") or (0 if migrated else time.time()))
+        data.update(bvid=bvid, page=page, watched_at=watched_at)
+        level = level if level in EVIDENCE_CN else "metadata_only"
+        tags = data.get("tags") or []
+        terms = " ".join(_terms(" ".join((bvid, fact, vibe, reaction, title, author, str(tags)))))
+        with self._lock, self.conn:
+            row = self.conn.execute("""
+                INSERT INTO watch_memory(bvid,page,watched_at,evidence_level,objective_fact,comment_vibe,
+                    my_reaction,title,author,score,payload,migrated,pic,tname) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(bvid,page) DO UPDATE SET
+                    watched_at=excluded.watched_at,evidence_level=excluded.evidence_level,
+                    objective_fact=excluded.objective_fact,comment_vibe=excluded.comment_vibe,
+                    my_reaction=excluded.my_reaction,title=excluded.title,author=excluded.author,
+                    score=excluded.score,payload=excluded.payload,migrated=excluded.migrated,
+                    pic=COALESCE(NULLIF(excluded.pic,''),watch_memory.pic),
+                    tname=COALESCE(NULLIF(excluded.tname,''),watch_memory.tname)
+                WHERE watch_memory.migrated=1 OR excluded.migrated=0
+                RETURNING rowid
+            """, (bvid, page, watched_at, level, fact, vibe, reaction, title, author,
+                  float(data.get("score") or 0), encoded(data), int(migrated),
+                  cover_url(data.get("pic")), str(data.get("tname") or ""))).fetchone()
+            if row:
+                self.conn.execute("DELETE FROM watch_fts WHERE rowid=?", (row[0],))
+                self.conn.execute("INSERT INTO watch_fts(rowid,terms) VALUES(?,?)", (row[0], terms))
+            if level in COMPLETE and not migrated:
+                self._seen(bvid, page, watched_at, level)
+        return True
+
+    @staticmethod
+    def _memory(row):
+        value = dict(row)
+        value.pop("migrated", None)
+        return {**json.loads(value.pop("payload")), **value}
+
+    def recall(self, query="", bvid="", limit=5, *, evidence="", offset=0):
+        with self._lock:
+            try:
+                limit = max(1, min(200, int(limit)))
+            except (TypeError, ValueError, OverflowError):
+                limit = 5
+            try:
+                offset = min(1000000, max(0, int(offset)))
+            except (TypeError, ValueError, OverflowError):
+                offset = 0
+            args, where, join = [], [], ""
+            if bvid:
+                where.append("m.bvid=?")
+                args.append(str(bvid).strip())
+            if query and not bvid:
+                phrase = _query(query)
+                if not phrase:
+                    return []
+                join = " JOIN watch_fts ON watch_fts.rowid=m.rowid"
+                where.append("watch_fts MATCH ?")
+                args.append(phrase)
+            if evidence in EVIDENCE_CN:
+                where.append("m.evidence_level=?")
+                args.append(evidence)
+            condition = " WHERE " + " AND ".join(where) if where else ""
+            order = "bm25(watch_fts), " if join else ""
+            rows = self.conn.execute(
+                f"SELECT m.* FROM watch_memory AS m{join}{condition} ORDER BY {order}m.watched_at DESC,m.rowid DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            ).fetchall()
+        return [self._memory(row) for row in rows]
+
+    def watch_page(self, query, evidence, min_score, action, limit, offset):
+        where, args, join = [], [], ""
+        if query:
+            phrase = _query(query)
+            if not phrase:
+                return [], 0, {}, []
+            join = " JOIN watch_fts ON watch_fts.rowid=m.rowid"
+            where.append("watch_fts MATCH ?")
+            args.append(phrase)
+        if evidence in EVIDENCE_CN:
+            where.append("m.evidence_level=?")
+            args.append(evidence)
+        if min_score is not None:
+            where.append("m.score>=?")
+            args.append(min_score)
+        if action:
+            where.append("""EXISTS(SELECT 1 FROM actions a WHERE a.target=m.bvid
+                               AND a.status='done' AND a.kind=?)""")
+            args.append(action)
+        source = " FROM watch_memory m" + join + (" WHERE " + " AND ".join(where) if where else "")
+        order = "bm25(watch_fts), " if join else ""
+        with self._lock:
+            total = self.conn.execute("SELECT COUNT(*)" + source, args).fetchone()[0]
+            rows = [self._memory(row) for row in self.conn.execute(
+                f"SELECT m.*{source} ORDER BY {order}m.watched_at DESC,m.rowid DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            )]
+            bvids = tuple(dict.fromkeys(row["bvid"] for row in rows))
+            if not bvids:
+                return rows, total, {}, []
+            slots = ",".join("?" for _ in bvids)
+            actions = self.actions_for_videos(bvids)
+            jobs = [self._job(row) for row in self.conn.execute(
+                f"""SELECT * FROM jobs WHERE kind='verify' AND json_extract(payload,'$.bvid') IN ({slots})
+                    ORDER BY due_at,key""", bvids)]
+        return rows, total, actions, jobs
+
+    def actions_for_videos(self, bvids):
+        if not bvids:
+            return {}
+        slots = ",".join("?" for _ in bvids)
+        actions = {}
+        with self._lock:
+            for row in self.conn.execute(f"""SELECT * FROM actions WHERE target IN ({slots})
+                    AND kind IN ('like','favorite','follow','comment','reply','share') ORDER BY at,id""", bvids):
+                item = dict(row)
+                item["payload"] = json.loads(item["payload"])
+                actions.setdefault(row["target"], []).append(item)
+        return actions
+
+    def verification_jobs(self, account, limit=60):
+        with self._lock:
+            rows = self.conn.execute("""SELECT * FROM jobs WHERE kind='verify'
+                       AND json_extract(payload,'$.account')=? ORDER BY due_at DESC,key LIMIT ?""", (account, limit))
+            return [self._job(row) for row in rows]
+
+    def titles_for_videos(self, bvids):
+        if not bvids:
+            return {}
+        slots = ",".join("?" for _ in bvids)
+        with self._lock:
+            return dict(self.conn.execute(
+                f"SELECT bvid,title FROM watch_memory WHERE bvid IN ({slots}) ORDER BY page DESC", bvids))
+
+    def dynamics(self, since, limit, offset):
+        with self._lock:
+            count = self.conn.execute(
+                "SELECT count(*) FROM actions WHERE kind='dynamic' AND status='done' AND at>=?", (since,)
+            ).fetchone()[0]
+            rows = [{"id": row["id"], "ts": row["at"], "status": row["status"],
+                     "payload": json.loads(row["payload"])} for row in self.conn.execute(
+                "SELECT * FROM actions WHERE kind='dynamic' ORDER BY at DESC,id DESC LIMIT ? OFFSET ?",
+                (limit, offset))]
+        return rows, count
+
+    def clock_activity(self, since, end):
+        with self._lock:
+            watches = [dict(row) for row in self.conn.execute("""SELECT watched_at AS ts,bvid
+                       FROM watch_memory WHERE watched_at>=? AND watched_at<? ORDER BY watched_at,rowid""", (since, end))]
+            actions = [dict(row) for row in self.conn.execute("""SELECT at AS ts,target AS bvid,kind
+                       FROM actions WHERE at>=? AND at<? AND status='done'
+                       AND kind IN ('like','favorite','follow','comment','reply','share') AND target GLOB 'BV*'
+                       ORDER BY at,id""", (since, end))]
+            jobs = [self._job(row) for row in self.conn.execute("""SELECT * FROM jobs WHERE due_at<? AND
+                       ((kind='round' AND due_at>=?) OR (kind='verify' AND status IN ('pending','running')))
+                       ORDER BY due_at,key""",
+                       (end, since))]
+        return watches, actions, jobs
+
+    def evidence_counts(self, since):
+        with self._lock:
+            return dict(self.conn.execute(
+                "SELECT evidence_level,count(*) FROM watch_memory WHERE watched_at>=? GROUP BY evidence_level",
+                (since,),
+            ))
+
+    def watch_count(self, since):
+        with self._lock:
+            return self.conn.execute("SELECT count(*) FROM watch_memory WHERE watched_at>=? AND migrated=0", (since,)).fetchone()[0]
+
+    def add_action(self, kind, target, *, status="done", at=None, payload=None, operation_key=None):
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "INSERT OR IGNORE INTO actions(kind,target,status,at,payload,operation_key) VALUES(?,?,?,?,?,?)",
+                (kind, target, status, time.time() if at is None else at, encoded(payload or {}), operation_key),
+            )
+        return cursor.rowcount > 0
+
+    def release_undispatched_action(self, operation_key):
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM actions WHERE operation_key=? AND status='attempted'", (operation_key,))
+
+    def finish_action(self, operation_key, status, payload=None, *, jobs=()):
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE actions SET status=?,payload=? WHERE operation_key=?",
+                              (status, encoded(payload or {}), operation_key))
+            self.conn.executemany("INSERT OR IGNORE INTO jobs(key,kind,payload,due_at) VALUES(?,'verify',?,?)",
+                                  ((key, encoded(payload), due_at) for key, payload, due_at in jobs))
+
+    def action_exists(self, operation_key):
+        with self._lock:
+            return self.conn.execute("SELECT 1 FROM actions WHERE operation_key=?", (operation_key,)).fetchone() is not None
+
+    def replied_pms(self, account, limit=15):
+        with self._lock:
+            return [json.loads(row[0]) for row in self.conn.execute(
+                """SELECT payload FROM actions WHERE kind='pm' AND status='done'
+                   AND json_extract(payload,'$.account')=? ORDER BY at DESC,id DESC LIMIT ?""", (account, limit)
+            )]
+
+    def action_count(self, kind, since, target=None):
+        with self._lock:
+            args = [kind, since]
+            condition = ""
+            if target is not None:
+                condition = " AND target=?"
+                args.append(target)
+            return self.conn.execute(
+                "SELECT count(*) FROM actions WHERE kind=? AND at>=? AND status IN ('attempted','done')" + condition, args,
+            ).fetchone()[0]
+
+    def last_action(self, kind, target):
+        with self._lock:
+            return self.conn.execute("SELECT MAX(at) FROM actions WHERE kind=? AND target=?", (kind, target)).fetchone()[0] or 0
+
+    def enqueue(self, key, kind, payload, due_at):
+        with self._lock, self.conn:
+            cursor = self.conn.execute(
+                "INSERT OR IGNORE INTO jobs(key,kind,payload,due_at) VALUES(?,?,?,?)",
+                (key, kind, encoded(payload), due_at),
+            )
+        return cursor.rowcount > 0
+
+    def enqueue_watchlist(self, key, job_key, payload, due_at):
+        with self._lock, self.conn:
+            return self.conn.execute("""
+                INSERT OR IGNORE INTO jobs(key,kind,payload,due_at)
+                SELECT ?, 'watchlist', ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM jobs WHERE (key=? OR key LIKE ?) AND status IN ('pending','running')
+                )
+            """, (job_key, encoded(payload), due_at, key, key + ":%")).rowcount == 1
+
+    def remove_watchlist(self, key, owner):
+        with self._lock, self.conn:
+            return self.conn.execute("""
+                UPDATE jobs SET status='cancelled',result='manual_removed'
+                WHERE key=? AND kind='watchlist' AND status IN ('pending','running')
+                AND COALESCE(json_extract(payload,'$.owner_umo'),'')=?
+                AND NOT EXISTS (SELECT 1 FROM actions WHERE operation_key=jobs.key AND status IN ('attempted','done'))
+            """, (key, owner)).rowcount == 1
+
+    def comment_action(self, aid, root):
+        with self._lock:
+            return self.conn.execute("""
+                SELECT target,payload FROM actions WHERE kind='comment' AND status='done'
+                AND json_extract(payload,'$.aid')=? AND json_extract(payload,'$.rpid')=? ORDER BY id DESC LIMIT 1
+            """, (aid, root)).fetchone()
+
+    def replace_schedule(self, entries, *, signature=None):
+        # Only floating/manual automatic rounds are replaced. Manual clicks and
+        # jobs already being processed keep their persisted state.
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM jobs WHERE kind='round' AND status='pending' AND key LIKE 'plan:%'")
+            self.conn.executemany("INSERT OR IGNORE INTO jobs(key,kind,payload,due_at) VALUES(?,'round','{}',?)", entries)
+            if signature is not None:
+                self.conn.execute("INSERT OR REPLACE INTO state VALUES('plan_signature',?)", (encoded(signature),))
+
+    def reset_running(self):
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE jobs SET status='pending' WHERE status='running'")
+
+    def mark(self, key, status, *, result="", due_at=None):
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE jobs SET status=?,result=?,due_at=COALESCE(?,due_at) WHERE key=? AND status!='cancelled'",
+                              (status, result, due_at, key))
+
+    def claim(self, key):
+        with self._lock, self.conn:
+            return self.conn.execute("UPDATE jobs SET status='running' WHERE key=? AND status='pending'", (key,)).rowcount == 1
+
+    def running(self, key):
+        with self._lock:
+            return self.conn.execute("SELECT 1 FROM jobs WHERE key=? AND status='running'", (key,)).fetchone() is not None
+
+    @staticmethod
+    def _job(row):
+        value = dict(row)
+        value["payload"] = json.loads(value["payload"])
+        return value
+
+    def due(self, now, *, verify=None):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM jobs WHERE status='pending' AND due_at<=? AND (? IS NULL OR (kind='verify')=?)"
+                " ORDER BY due_at LIMIT 20",
+                (now, verify, verify),
+            )
+            return [self._job(row) for row in rows]
+
+    def jobs(self, kind, limit=60, since=None):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM jobs WHERE kind=? AND (? IS NULL OR due_at>=?) ORDER BY due_at DESC LIMIT ?",
+                (kind, since, since, limit),
+            )
+            return [self._job(row) for row in rows]
+
+    def action_labels(self, bvid):
+        with self._lock:
+            return [row[0] for row in self.conn.execute(
+                "SELECT kind FROM actions WHERE target=? AND status='done' GROUP BY kind ORDER BY MIN(id)", (bvid,))]
+
+    def material_rows(self, since):
+        with self._lock:
+            return self.conn.execute("""
+                SELECT bvid, watched_at, title, author, objective_fact, comment_vibe, my_reaction
+                FROM watch_memory WHERE watched_at >= ?
+                AND (migrated=1 OR evidence_level!='metadata_only')
+                AND (objective_fact!='' OR comment_vibe!='' OR my_reaction!='')
+            """, (since,)).fetchall()
+
+    def export_watch_log(self):
+        with self._export_lock:
+            path = self.data_dir / "watch_log.json"
+            original = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+            original = original if isinstance(original, list) else []
+            index = {(str(row.get("time")), row.get("bvid"), row.get("page", 1)): i
+                     for i, row in enumerate(original) if isinstance(row, dict)}
+            with self._lock:
+                entries = self.conn.execute("""
+                    WITH labels AS (
+                        SELECT target, json_group_array(kind) AS actions
+                        FROM (SELECT target, kind FROM actions WHERE status='done'
+                              GROUP BY target, kind ORDER BY target, MIN(id))
+                        GROUP BY target
+                    )
+                    SELECT m.*, COALESCE(labels.actions, '[]') AS action_labels
+                    FROM watch_memory AS m LEFT JOIN labels ON labels.target=m.bvid
+                    WHERE m.migrated=0 ORDER BY m.watched_at, m.rowid
+                """).fetchall()
+            for entry in entries:
+                memory = dict(entry)
+                actions = json.loads(memory.pop("action_labels"))
+                row = self._memory(memory)
+                row = {**row, "time": datetime.fromtimestamp(row["watched_at"]).strftime("%Y-%m-%d %H:%M:%S"),
+                       "up_name": row["author"], "content_summary": row["objective_fact"],
+                       "review": row["my_reaction"], "actions": actions}
+                key = (row["time"], row["bvid"], row["page"])
+                if key in index:
+                    original[index[key]] = {**original[index[key]], **row}
+                else:
+                    original.append(row)
+            atomic_json(path, original)
+            return original

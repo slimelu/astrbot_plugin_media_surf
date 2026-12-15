@@ -1,0 +1,312 @@
+"""Bounded group image captions, scoped to the selected media plugin groups."""
+
+import asyncio
+import re
+import uuid
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+from hashlib import sha256
+from time import monotonic
+from urllib.parse import urlsplit
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent
+from astrbot.api.message_components import Image
+from astrbot.api.provider import Provider
+from astrbot.core.platform.astr_message_event import current_message_event
+
+_CAPTION_CACHE_TTL = 3600
+_CAPTION_CACHE_SIZE = 512
+_CAPTION_MAX_LENGTH = 1024
+_CAPTION_IMAGES_PER_MESSAGE = 2
+_CAPTION_CONCURRENCY = 2
+_CAPTION_TIMEOUT = 15
+_CAPTION_WINDOW_SECONDS = 60
+_CAPTION_TOTAL_STARTS = 12
+_CAPTION_GROUP_STARTS = 6
+_QQ_IMAGE_FILE = re.compile(r"([0-9a-fA-F]{32})\.[a-zA-Z0-9]{1,8}")
+_QQ_IMAGE_HOSTS = {"multimedia.nt.qq.com.cn", "gchat.qpic.cn"}
+_CaptionKey = tuple[str, str, str, str, str]
+_GroupKey = tuple[str, str]
+
+
+@dataclass
+class _CaptionFlight:
+    task: asyncio.Task[str | None]
+    group: _GroupKey
+    deadline: float
+    waiters: int = 0
+
+
+@dataclass
+class GroupMessageRecord:
+    text: str
+    caption_task: asyncio.Task[None] | None = None
+
+    def __str__(self):
+        return self.text
+
+
+class GroupCaptions:
+    def __init__(self, context, config):
+        self.context = context
+        self.config = config
+        self._caption_cache: OrderedDict[_CaptionKey, tuple[float, str]] = OrderedDict()
+        self._caption_flights: dict[object, _CaptionFlight] = {}
+        self._closed = False
+        self._caption_tasks: set[asyncio.Task[None]] = set()
+        self._caption_starts: deque[tuple[float, _GroupKey]] = deque()
+
+    def prepare(self, event, cfg, parts, images):
+        scope = (self.config.get("discussion") or {}).get("image_caption_group_ids", [])
+        group_id = event.get_group_id()
+        if self._closed or not isinstance(scope, list) or not (
+            scope == ["*"]
+            or event.unified_msg_origin in scope
+            or (group_id and str(group_id) in scope)
+        ):
+            return GroupMessageRecord("".join(parts))
+        record = GroupMessageRecord("".join(parts))
+        task = asyncio.create_task(
+            self._fill_captions(event, cfg, record, parts, images[:_CAPTION_IMAGES_PER_MESSAGE])
+        )
+        record.caption_task = task
+        self._caption_tasks.add(task)
+        def release(done):
+            # The worker can be cancelled before its first instruction.
+            record.caption_task = None
+            self._caption_tasks.discard(done)
+            if not done.cancelled() and (error := done.exception()):
+                logger.warning("Group caption worker failed (%s)", type(error).__name__)
+
+        task.add_done_callback(release)
+        return record
+
+    async def get_image_caption(
+        self,
+        event: AstrMessageEvent,
+        image: Image,
+        provider_id: str,
+        prompt: str,
+    ) -> str | None:
+        """Reuse a scoped caption or admit one bounded provider request.
+
+        Args:
+            event: Group message containing the image.
+            image: Incoming image component.
+            provider_id: Configured group caption provider.
+            prompt: Configured caption prompt.
+
+        Returns:
+            A successful caption, or None for unprocessed images.
+        """
+        if self._closed:
+            return None
+        image_url = image.url or image.file
+        if not image_url:
+            return None
+        provider = self.context.get_provider_by_id(provider_id)
+        if not isinstance(provider, Provider):
+            return None
+
+        model = provider.get_model()
+        now = monotonic()
+        identity = _caption_image_identity(event, image, image_url)
+        key = None
+        if identity is not None:
+            key = (
+                event.unified_msg_origin,
+                provider_id,
+                model,
+                sha256(prompt.encode()).hexdigest(),
+                identity,
+            )
+            cached = self._caption_cache.get(key)
+            if cached is not None:
+                expires, caption = cached
+                if now < expires:
+                    self._caption_cache.move_to_end(key)
+                    return caption
+                del self._caption_cache[key]
+
+        flight_key = key if key is not None else object()
+        flight = self._caption_flights.get(flight_key)
+        if flight is not None and flight.waiters == 0:
+            # A cancelled adapter may still be running. Keep its admission slot.
+            if not flight.task.done():
+                return None
+            del self._caption_flights[flight_key]
+            flight = None
+
+        loop = asyncio.get_running_loop()
+        if flight is None:
+            # A platform group can have several UMOs when conversation isolation is on.
+            group = (
+                event.get_platform_id(),
+                str(event.get_group_id() or event.unified_msg_origin),
+            )
+            if len(self._caption_flights) >= _CAPTION_CONCURRENCY or any(
+                flight.group == group for flight in self._caption_flights.values()
+            ):
+                return None
+            while (
+                self._caption_starts
+                and self._caption_starts[0][0] <= now - _CAPTION_WINDOW_SECONDS
+            ):
+                self._caption_starts.popleft()
+            if (
+                len(self._caption_starts) >= _CAPTION_TOTAL_STARTS
+                or sum(
+                    group == started_group for _, started_group in self._caption_starts
+                )
+                >= _CAPTION_GROUP_STARTS
+            ):
+                return None
+
+            self._caption_starts.append((now, group))
+            task = asyncio.create_task(
+                self._request_caption(provider, model, image_url, prompt)
+            )
+            flight = self._caption_flights[flight_key] = _CaptionFlight(
+                task, group, loop.time() + _CAPTION_TIMEOUT
+            )
+
+            def release(_task: asyncio.Task) -> None:
+                # Release an orphan even if the task was cancelled before it ran.
+                if (
+                    flight.waiters == 0
+                    and self._caption_flights.get(flight_key) is flight
+                ):
+                    del self._caption_flights[flight_key]
+
+            task.add_done_callback(release)
+
+        flight.waiters += 1
+        try:
+            # Waiting has a hard deadline even when an adapter ignores cancellation.
+            done, _ = await asyncio.wait(
+                {flight.task}, timeout=max(0, flight.deadline - loop.time())
+            )
+            if not done or loop.time() >= flight.deadline:
+                return None
+            caption = flight.task.result()
+            if (
+                caption is not None
+                and key is not None
+                and key not in self._caption_cache
+            ):
+                self._caption_cache[key] = (monotonic() + _CAPTION_CACHE_TTL, caption)
+                while len(self._caption_cache) > _CAPTION_CACHE_SIZE:
+                    self._caption_cache.popitem(last=False)
+            return caption
+        finally:
+            flight.waiters -= 1
+            if flight.waiters == 0:
+                if flight.task.done():
+                    del self._caption_flights[flight_key]
+                elif not flight.task.cancelling():
+                    flight.task.cancel()
+
+    async def _request_caption(
+        self,
+        provider: Provider,
+        model: str,
+        image_url: str,
+        prompt: str,
+    ) -> str | None:
+        """Validate one shared provider response."""
+        options = {}
+        if getattr(type(provider), "supports_required_image", False):
+            options["require_image"] = True
+        try:
+            response = await provider.text_chat(
+                prompt=prompt,
+                model=model,
+                session_id=uuid.uuid4().hex,
+                image_urls=[image_url],
+                persist=False,
+                request_max_retries=1,
+                **options,
+            )
+            if response.role != "assistant":
+                return None
+            text = response.completion_text
+        except Exception as exc:
+            logger.warning("Group image caption failed: %s", type(exc).__name__)
+            return None
+
+        if not isinstance(text, str) or not text.strip():
+            return None
+        return text.strip()[:_CAPTION_MAX_LENGTH]
+
+    async def _fill_captions(self, event, cfg, record, parts, images) -> None:
+        """Backfill the record in component order."""
+        # The main reply can share the caption provider's serialized lane.
+        if current_message_event.get() is event:
+            await event.wait_for_execution_end()
+        for index, image in images:
+            try:
+                caption = await self.get_image_caption(
+                    event,
+                    image,
+                    cfg["image_caption_provider_id"],
+                    cfg["image_caption_prompt"],
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Group image caption failed: %s", type(exc).__name__)
+                continue
+            if caption:
+                parts[index] = f" [Image: {caption}]"
+                record.text = "".join(parts)
+
+    async def terminate(self) -> None:
+        """Cancel and reap caption workers and their provider requests."""
+        self._closed = True
+        tasks = {
+            *self._caption_tasks,
+            *(flight.task for flight in self._caption_flights.values()),
+        }
+        for grace in (0.35, 1.0):
+            if not tasks:
+                return
+            for task in tasks:
+                task.cancel()
+            done, tasks = await asyncio.wait(tasks, timeout=grace)
+            await asyncio.gather(*done, return_exceptions=True)
+        if tasks:
+            logger.warning("Group caption adapter ignored cancellation (%d)", len(tasks))
+
+
+def _caption_image_identity(
+    event: AstrMessageEvent, image: Image, image_url: str
+) -> str | None:
+    """Identify image contents or an immutable incoming message attachment.
+
+    Args:
+        event: Incoming platform group event.
+        image: Image component carrying the OneBot file name when available.
+        image_url: Image reference passed to the provider.
+
+    Returns:
+        An image fingerprint, or None for mutable local and unidentified inputs.
+    """
+    if image_url.startswith(("base64://", "data:image/")):
+        return "inline:" + sha256(image_url.encode()).hexdigest()
+    if not image_url.startswith(("https://", "http://")):
+        return None
+
+    # OneBot's QQ CDN file name contains the content digest, while rkey can rotate.
+    if (
+        event.get_platform_name() == "aiocqhttp"
+        and urlsplit(image_url).hostname in _QQ_IMAGE_HOSTS
+        and (match := _QQ_IMAGE_FILE.fullmatch(image.file or ""))
+    ):
+        return "qq:" + match.group(1).lower()
+
+    # Other URLs may change content, so only reuse them for this platform message.
+    message_id = getattr(event.message_obj, "message_id", None)
+    if isinstance(message_id, (str, int)) and message_id:
+        return "message:" + sha256(f"{message_id}\n{image_url}".encode()).hexdigest()
+    return None
+
+

@@ -1,0 +1,548 @@
+"""Private-owner routing and shared delivery limits for surfing recommendations."""
+
+import asyncio
+from collections import defaultdict, deque
+from contextlib import closing
+from datetime import datetime, timezone
+from functools import lru_cache
+import logging
+import math
+from pathlib import Path
+import re
+import sqlite3
+import time
+import unicodedata
+from urllib.parse import parse_qsl, urlencode, urlsplit
+from weakref import WeakValueDictionary
+
+from ..activity import _load, _public_label, _write_snapshot
+from ..bili_surf.settings import in_window
+from .host_bridge import companion_state, mobile_target_context, send_share_two_part
+from .owner import private_target
+from .sqlite import connect, readonly
+from .tasks import finish_thread
+
+logger = logging.getLogger(__name__)
+
+COOLDOWN = 90 * 60
+ACTIVE_WINDOW = 6 * 3600
+TOPIC_WINDOW = 48 * 3600
+SOURCE_LIMITS = {"bili": 2, "hot": 2, "tieba": 1}
+_SOURCE_LABELS = {"bili": "视频", "hot": "热点", "tieba": "贴吧"}
+_TRACKING = {"spm", "spm_id_from", "from", "source", "share_source", "share_medium",
+             "share_session_id", "share_tag", "vd_source", "fbclid", "gclid"}
+_ZHIHU_QUESTION = re.compile(r"^/question/(\d+)(?:/answer/\d+)?/?$")
+_HAN = re.compile(r"[\u3400-\u9fff]+")
+_LEGACY_BILI_SHARES = """
+    SELECT a.id, a.operation_key, a.target, COALESCE(w.title, ''), COALESCE(w.objective_fact, ''),
+           a.at, MAX(1, CAST(SUBSTR(COALESCE(a.operation_key, ''), LENGTH(a.target) + 8) AS INTEGER))
+    FROM actions a LEFT JOIN watch_memory w
+      ON w.bvid = a.target AND w.page = MAX(1, CAST(SUBSTR(COALESCE(a.operation_key, ''),
+                                                         LENGTH(a.target) + 8) AS INTEGER))
+    WHERE a.kind = 'share' AND a.status = 'done' AND a.at BETWEEN ? AND ?
+"""
+_LEGACY_TIEBA_SHARES = """
+    SELECT s.target, COALESCE(d.title, ''), COALESCE(d.text, ''), s.due
+    FROM seen s LEFT JOIN digests d ON d.id = (
+        SELECT id FROM digests WHERE tid = s.target ORDER BY ts DESC, id DESC LIMIT 1
+    )
+    WHERE s.kind = 'owner_recommended' AND s.handled > 0 AND s.due BETWEEN ? AND ?
+"""
+
+
+def normalized_url(value):
+    return _normalized_url(value) if isinstance(value, str) else ""
+
+
+@lru_cache(maxsize=256)
+def _normalized_url(value):
+    try:
+        parts = urlsplit(value.strip())
+        if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None
+                or parts.password is not None or any(char.isspace() for char in value)):
+            return ""
+        host = parts.hostname.lower().removeprefix("www.")
+        if host in {"m.zhihu.com", "api.zhihu.com"}:
+            host = "zhihu.com"
+        if host == "zhihu.com" and (question := _ZHIHU_QUESTION.fullmatch(parts.path)):
+            return f"zhihu.com/question/{question[1]}"
+        if parts.port not in {None, 80, 443}:
+            host = f"{host}:{parts.port}"
+        path = parts.path.rstrip("/")
+        query = [(key, val) for key, val in parse_qsl(parts.query, keep_blank_values=True)
+                 if key.lower() not in _TRACKING and not key.lower().startswith("utm_")]
+        return host + path + ("?" + urlencode(sorted(query)) if query else "")
+    except (AttributeError, ValueError):
+        return ""
+
+
+@lru_cache(maxsize=256)
+def _title_shape(value):
+    value = unicodedata.normalize("NFKC", value).casefold()
+    exact = "".join(char for char in value if char.isalnum())
+    pairs = {word[index:index + 2] for word in _HAN.findall(value) for index in range(len(word) - 1)}
+    return exact, pairs
+
+
+def same_topic(title, url, other_title, other_url):
+    if (link := normalized_url(url)) and link == normalized_url(other_url):
+        return True
+    left, left_pairs = _title_shape(title)
+    right, right_pairs = _title_shape(other_title)
+    overlap = len(left_pairs & right_pairs)
+    return bool(left and left == right) or (overlap >= 3 and overlap * 3 >= len(left_pairs | right_pairs) * 2)
+
+
+def _stamp(value):
+    return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="microseconds")
+
+
+def _epoch(value):
+    return datetime.fromisoformat(value).timestamp() if value else 0.0
+
+
+def _legacy_shares(directory, now):
+    cutoff = now - TOPIC_WINDOW
+    for source, relative, query in (
+        ("bili", "bili_surf.sqlite3", _LEGACY_BILI_SHARES),
+        ("tieba", "tieba_dive/tieba_dive.sqlite3", _LEGACY_TIEBA_SHARES),
+    ):
+        path = directory / relative
+        if not path.is_file():
+            continue
+        try:
+            with readonly(path) as db:
+                rows = db.execute(query, (cutoff, now)).fetchall()
+        except (OSError, sqlite3.Error) as error:
+            logger.warning("Legacy %s share history unavailable (%s)", source, type(error).__name__)
+            continue
+        for row in rows:
+            if source == "bili":
+                rowid, key, bvid, title, summary, sent_at, page = row
+                link = f"https://www.bilibili.com/video/{bvid}" + (f"?p={page}" if page > 1 else "")
+                key = key or f"legacy:bili:{rowid}"
+            else:
+                tid, title, summary, sent_at = row
+                link = f"https://tieba.baidu.com/p/{tid}"
+                key = f"tieba_share:{tid}"
+            day = datetime.fromtimestamp(sent_at).date().isoformat()
+            yield key, day, source, title, link, summary, sent_at
+
+
+def _companion_history(routes, targets, now):
+    """Read only the verified private routes from the active runtime DB."""
+    paths = defaultdict(dict)
+    for umo, (path, key) in routes.items():
+        paths[Path(path)][umo] = key
+    incoming, topics, last_sent = {}, [], 0.0
+    end, cutoff = _stamp(now), _stamp(now - TOPIC_WINDOW)
+    for path, resolved in paths.items():
+        with readonly(path) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            origins = set()
+            for umo, (platform, participant) in targets.items():
+                # Platform is part of the identity: QQ and WeChat can share the same native ID.
+                keys = {row[0] for row in db.execute("""
+                    SELECT DISTINCT context_key FROM conversation_contexts WHERE scope_kind = 'private'
+                      AND json_valid(context_json)
+                      AND json_extract(context_json, '$.audience.scope.platform') = ?
+                      AND json_extract(context_json, '$.audience.scope.native_scope_id') = ?
+                      AND json_extract(context_json, '$.actor.principal.native_account_id') = ?
+                    """, (platform, participant, participant))}
+                if umo in resolved:
+                    keys.add(resolved[umo])
+                if not keys:
+                    continue
+                origins.update(keys)
+                slots = ",".join("?" for _ in keys)
+                # Match the legacy input, native input and media-only intake sources in DeliveryHistory.
+                row = db.execute(f"""
+                    SELECT MAX(at) FROM (
+                        SELECT json_extract(i.event_json, '$.received_at') AS at
+                        FROM conversation_inputs i JOIN conversation_batches b USING (batch_id)
+                        WHERE b.origin_key IN ({slots}) AND i.withdrawn = 0 AND json_valid(i.event_json)
+                        UNION ALL
+                        SELECT observed_at FROM conversation_native_observations
+                        WHERE context_key IN ({slots}) AND kind = 'input' AND delivery_state = 'input_observed'
+                        AND effective_at <= ?
+                        UNION ALL
+                        SELECT observed_at FROM conversation_native_turns
+                        WHERE context_key IN ({slots}) AND COALESCE(input_observation_id, '') = ''
+                    ) WHERE at <= ? AND at >= ?
+                    """, (*keys, *keys, end, *keys, end, _stamp(now - ACTIVE_WINDOW))).fetchone()
+                incoming[umo] = max(incoming.get(umo, 0), _epoch(row[0]))
+            if not origins:
+                continue
+            keys = tuple(sorted(origins))
+            arguments = ",".join("?" for _ in keys)
+            deliveries = f"""d.origin_key IN ({arguments}) AND d.owner = 'proactive.contact'
+                              AND d.state = 'delivered' AND d.delivered_at <= ?"""
+            latest, = db.execute(f"SELECT MAX(d.delivered_at) FROM background_deliveries d WHERE {deliveries}",
+                                 (*keys, end)).fetchone()
+            last_sent = max(last_sent, _epoch(latest))
+            topics.extend((title if isinstance(title, str) else "", url if isinstance(url, str) else "")
+                          for title, url in db.execute(f"""
+                SELECT json_extract(c.record_json, '$.news_provenance.title'),
+                       json_extract(c.record_json, '$.news_provenance.url')
+                FROM background_deliveries d JOIN proactive_contacts c
+                  ON c.contact_id = CASE WHEN json_valid(d.request_json)
+                                        THEN json_extract(d.request_json, '$.source_ref') END
+                     AND c.origin_key = d.origin_key
+                WHERE {deliveries} AND d.delivered_at >= ?
+                  AND json_valid(c.record_json) AND json_type(c.record_json, '$.news_provenance') = 'object'
+                ORDER BY d.delivered_at DESC
+                """, (*keys, end, cutoff)))
+    return incoming, last_sent, topics
+
+
+class ShareGate:
+    def __init__(self, context, data_dir, owners, settings=None, *, clock=time.time):
+        self.context = context
+        self.owners = owners
+        self.path = (Path(data_dir) / "surf_shares.sqlite3").resolve()
+        self.clock = clock
+        # The event loop survives module re-imports while an older plugin drains.
+        try:
+            state = vars(asyncio.get_running_loop())
+        except (RuntimeError, TypeError):
+            state = globals()
+        locks = state.setdefault("_media_surf_share_locks", WeakValueDictionary())
+        self.lock = locks.setdefault(self.path, asyncio.Lock())
+        # Keep unflushed receipts alive across unload, without retaining plugin instances.
+        self._pending = state.setdefault("_media_surf_share_receipts", {})
+        self._initialized = False
+        settings = settings if isinstance(settings, dict) else {}
+        self.route_mode = settings.get("route_mode")
+        self.sleep_start = settings.get("sleep_start") or "23:00"
+        self.sleep_end = settings.get("sleep_end") or "08:30"
+        self.qq_video_card = settings.get("qq_video_card", True)
+        limit = settings.get("daily_limit")
+        self.daily_limit = max(0, limit) if type(limit) is int else 4
+        self._companion_at = 0.0
+        self._audit_path = self.path.with_name("share_decisions.json")
+        self._decisions = deque(maxlen=50)
+        saved = None if self._audit_path.is_symlink() else _load(self._audit_path)
+        if isinstance(saved, list):
+            self._decisions.extend(row for row in saved[:50] if isinstance(row, dict))
+
+    def _audit(self, source, identity, title, score, code, reason, url=""):
+        # A successful preview is provisional. Only the text receipt represents a sent share.
+        identity = _public_label(str(identity or ""), 96)
+        if "Message:" in identity or "@" in identity:
+            identity = ""
+        douyin = identity.startswith("douyin") or normalized_url(url).startswith("douyin.com/")
+        platform = "douyin" if source == "bili" and douyin else source
+        self._decisions.appendleft({
+            "ts": self.clock(), "platform": platform, "item_id": identity,
+            "title": _public_label(title), "score": score if type(score) in (float, int) and 0 <= score <= 10 else None,
+            "decision": "sent" if code == "sent" else "skipped", "reason_code": code, "reason_text": reason,
+        })
+        try:
+            _write_snapshot(self._audit_path, list(self._decisions))
+        except (OSError, ValueError, TypeError) as error:
+            logger.debug("Share decision snapshot unavailable (%s)", type(error).__name__)
+
+    def record_skip(self, source, code, *, item_id="", title="", url="", score=None):
+        """Record an upstream decision without opening a delivery route or consuming quota."""
+        labels = {
+            "model_skip": "本轮模型未推荐", "metadata_only": "缺少可核实的音画证据",
+            "source_limit": "今日来源配额已满", "duplicate_key": "这条内容已有发送记录",
+            "quiet_hours": "处于免打扰时段", "same_topic": "近 48 小时已分享同一话题",
+        }
+        self._audit(source, item_id, title, score, code, labels[code], url)
+
+    def get_status_snapshot(self) -> dict:
+        """Report confirmed receipts and observed cooldown without probing or sending to any channel."""
+        now = self.clock()
+        local = datetime.fromtimestamp(now)
+        day = local.date().isoformat()
+        total = video = 0
+        latest = self._companion_at
+        try:
+            if self.path.is_file():
+                with readonly(self.path) as db:
+                    db.execute("BEGIN")
+                    total, video = db.execute("""
+                        SELECT COUNT(*), COUNT(CASE WHEN source = 'bili' THEN 1 END)
+                        FROM surf_shares WHERE day = ? AND sent_at IS NOT NULL
+                    """, (day,)).fetchone()
+                    latest = max(latest, db.execute("SELECT MAX(sent_at) FROM surf_shares").fetchone()[0] or 0)
+                    if pending := self._pending.get(self.path):
+                        pending_day, stamp, key = pending
+                        latest = max(latest, stamp)
+                        row = db.execute("SELECT source FROM surf_shares WHERE operation_key = ? "
+                                         "AND sent_at IS NULL", (key,)).fetchone()
+                        if row and pending_day == day:
+                            total += 1
+                            video += row[0] == "bili"
+        except (OSError, sqlite3.Error) as error:
+            logger.debug("Share status ledger unavailable (%s)", type(error).__name__)
+        return {
+            "daily_total_used": total, "daily_total_limit": self.daily_limit,
+            "video_used": video, "video_limit": SOURCE_LIMITS["bili"], "cooldown_sec": COOLDOWN,
+            "cooldown_remaining_sec": max(0, math.ceil(latest + COOLDOWN - now)) if latest else 0,
+            "quiet_hours_active": in_window(local, self.sleep_start, self.sleep_end),
+            "quiet_range": f"{self.sleep_start}–{self.sleep_end}",
+            "recent_decisions": [row.copy() for row in self._decisions.copy()],
+        }
+
+    def _connect(self):
+        db = connect(self.path)
+        db.row_factory = None  # Daily brief history is serialized as JSON tuples.
+        if not self._initialized:
+            try:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS surf_shares (
+                        operation_key TEXT PRIMARY KEY,
+                        day TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        url TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        target_umo TEXT NOT NULL,
+                        sent_at REAL
+                    );
+                    CREATE INDEX IF NOT EXISTS surf_sent_at ON surf_shares (sent_at);
+                    CREATE INDEX IF NOT EXISTS surf_day_source ON surf_shares (day, source);
+                    CREATE TABLE IF NOT EXISTS hot_scan_windows (
+                        day TEXT NOT NULL, window INTEGER NOT NULL, PRIMARY KEY (day, window)
+                    );
+                """)
+                # Read both other databases before taking this ledger's write lock.
+                legacy = list(_legacy_shares(self.path.parent, self.clock()))
+                with db:
+                    db.executemany("""
+                        INSERT OR IGNORE INTO surf_shares
+                            (operation_key, day, source, title, url, summary, target_umo, sent_at)
+                        VALUES (?, ?, ?, ?, ?, ?, '', ?)
+                        ON CONFLICT(operation_key) DO UPDATE SET day=excluded.day, sent_at=excluded.sent_at
+                        WHERE surf_shares.sent_at IS NULL
+                        """, legacy)
+            except BaseException:
+                db.close()
+                raise
+            self._initialized = True
+        return db
+
+    def _flush_receipts(self, *, final=False):
+        if receipt := self._pending.get(self.path):
+            with closing(self._connect()) as db, db:
+                if final:  # Only the shutdown worker may wait out a slow writer.
+                    db.execute("PRAGMA busy_timeout=5000")
+                db.execute("UPDATE surf_shares SET day = ?, sent_at = ? WHERE operation_key = ?",
+                           receipt)
+            del self._pending[self.path]
+
+    async def close(self):
+        async with self.lock:
+            if self.path in self._pending:
+                try:
+                    await finish_thread(self._flush_receipts, final=True)
+                except (OSError, sqlite3.Error) as error:
+                    logger.warning("Share receipt unavailable at shutdown (%s)", type(error).__name__)
+
+    def claim_window(self, day, window):
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM hot_scan_windows WHERE day < ?", (day,))
+            return db.execute("INSERT OR IGNORE INTO hot_scan_windows VALUES (?, ?)", (day, window)).rowcount == 1
+
+    def window_claimed(self, day, window):
+        with closing(self._connect()) as db:
+            return db.execute("SELECT 1 FROM hot_scan_windows WHERE day = ? AND window = ?",
+                              (day, window)).fetchone() is not None
+
+    async def _route_history(self, qq, wechat, now):
+        routes = {}
+        targets = {umo: target for umo in (qq, wechat) if (target := private_target(umo))}
+        for umo, target in targets.items():
+            try:
+                async with asyncio.timeout(2):
+                    result = await mobile_target_context(self.context, umo)
+                if result:
+                    session, _, context = result
+                    if (context.scope.platform, context.scope.native_scope_id) == target:
+                        routes[umo] = (session.runtime.database_path, context.key)
+            except Exception as error:
+                logger.debug("Share route unavailable (%s)", type(error).__name__)
+        if not routes:
+            target = qq if private_target(qq) or self.route_mode == "qq_only" else wechat
+            return target, 0.0, []
+        try:
+            incoming, recent_at, topics = await finish_thread(_companion_history, routes, targets, now)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            logger.warning("Share companion history unavailable (%s)", type(error).__name__)
+            return qq, 0.0, []
+        target = qq
+        if self.route_mode != "qq_only" and wechat in routes:
+            if incoming.get(wechat, 0) > incoming.get(qq, 0):
+                target = wechat
+        return target, recent_at, topics
+
+    async def _eligible(self, source, limit=None, operation_key=None, title="", url="", *,
+                        score=None, min_score=None, item_id=None):
+        def reject(code, reason):
+            self._audit(source, item_id or operation_key, title, score, code, reason, url)
+
+        def cooldown(stamp):
+            minutes = math.ceil((stamp + COOLDOWN - now) / 60)
+            return reject("cooldown", f"距上次分享冷却中，剩余 {minutes} 分钟")
+
+        if score is not None and min_score is not None:
+            if not all(type(n) in (int, float) and 0 <= n <= 10 for n in (score, min_score)):
+                return reject("invalid_score", "评分无效")
+            if score < min_score:
+                return reject("score_below_threshold", f"评分 {score:.1f} 未达 {min_score:.1f} 分享门槛")
+        self._flush_receipts()
+        source_limit = SOURCE_LIMITS[source] if limit is None else min(SOURCE_LIMITS[source], limit)
+        if self.daily_limit <= 0:
+            return reject("daily_limit", "今日分享已暂停，总配额为 0")
+        label = _SOURCE_LABELS[source]
+        if source_limit <= 0:
+            return reject("source_limit", f"今日{label}分享已暂停")
+        now = self.clock()
+        day = datetime.fromtimestamp(now).date().isoformat()
+        with closing(self._connect()) as db:
+            if operation_key and db.execute(
+                "SELECT 1 FROM surf_shares WHERE operation_key = ?", (operation_key,)
+            ).fetchone():
+                return reject("duplicate_key", "这条内容已分享或已有发送记录")
+            total, used = db.execute("""
+                SELECT COUNT(*), COUNT(CASE WHEN source = ? THEN 1 END)
+                FROM surf_shares WHERE day = ? AND sent_at IS NOT NULL
+                """, (source, day)).fetchone()
+            if total >= self.daily_limit:
+                return reject("daily_limit", f"今日分享总配额已满 {total}/{self.daily_limit}")
+            if used >= source_limit:
+                return reject("source_limit", f"今日{label}配额已满 {used}/{source_limit}")
+            rows = db.execute("SELECT title, url, sent_at FROM surf_shares WHERE sent_at >= ? "
+                              "ORDER BY sent_at DESC", (now - TOPIC_WINDOW,)).fetchall()
+        if rows and rows[0][2] > now - COOLDOWN:
+            return cooldown(rows[0][2])
+
+        qq, wechat = self.owners()
+        target, recent_at, topics = await self._route_history(qq, wechat, now)
+        self._companion_at = recent_at
+        if not private_target(target):
+            return reject("no_channel", "无可用发送渠道")
+        if recent_at > now - COOLDOWN:
+            return cooldown(recent_at)
+        topics = [(old_title, old_url) for old_title, old_url, _ in rows] + topics
+        if (title or url) and any(same_topic(title, url, *topic) for topic in topics):
+            return reject("same_topic", "近 48 小时已经分享过同一话题")
+        # A conversation in progress on either private route should win over a share.
+        for umo in dict.fromkeys((qq, wechat)):
+            if not private_target(umo):
+                continue
+            async with asyncio.timeout(2):
+                state = await companion_state(self.context, umo)
+            if state["silent"]:
+                return reject("silent", "当前会话已设为静默")
+            if state["busy"]:
+                return reject("conversation_busy", "正在对话，暂缓分享")
+            if state.get("available") is False and not state.get("installed"):
+                if in_window(datetime.fromtimestamp(now), self.sleep_start, self.sleep_end):
+                    return reject("quiet_hours", "处于夜间免打扰时段")
+            elif (umo == target or state.get("available")) and not state["idle_ready"]:
+                return reject("not_idle", "当前会话尚未空闲")
+        if (qq, wechat) != tuple(self.owners()):
+            return reject("route_changed", "接收渠道已变更，取消本次分享")
+        return target, topics
+
+    async def preview(self, source, *, limit=None, operation_key=None, title="", url="",
+                      score=None, min_score=None, item_id=None):
+        if self.lock.locked():
+            self._audit(source, item_id or operation_key, title, score, "busy", "已有分享正在发送", url)
+            return None
+        try:
+            return await self._eligible(source, limit, operation_key, title, url,
+                                        score=score, min_score=min_score, item_id=item_id)
+        except (OSError, sqlite3.Error, TimeoutError) as error:
+            logger.warning("Share check failed (%s)", type(error).__name__)
+            self._audit(source, item_id or operation_key, title, score, "check_error", "分享状态检查失败", url)
+            return None
+
+    async def send(self, source, title, url, summary, text, base_key, *, limit=None, can_dispatch=None, card=None,
+                   score=None, min_score=None, item_id=None):
+        def audit(code, reason):
+            self._audit(source, item_id or base_key, title, score, code, reason, url)
+
+        if self.lock.locked():
+            audit("busy", "已有分享正在发送")
+            return False
+        async with self.lock:
+            confirmed = False
+            failure = ("not_confirmed", "未收到发送确认，已跳过重试")
+            try:
+                eligible = await self._eligible(source, limit, base_key, title, url,
+                                                score=score, min_score=min_score, item_id=item_id)
+                if not eligible:
+                    return False
+                target, _ = eligible
+                if can_dispatch is not None and not can_dispatch():
+                    audit("revoked", "发送条件已变更，取消本次分享")
+                    return False
+                reserved = False
+
+                def before_dispatch():
+                    nonlocal reserved, failure
+                    if (not self.daily_limit or target not in self.owners()
+                            or (can_dispatch is not None and not can_dispatch())):
+                        failure = ("revoked", "发送条件已变更，取消本次分享")
+                        return False
+                    # An interrupted lookup must not consume the key. From the first
+                    # send attempt onwards keep it, even when the result is unknown.
+                    if not reserved:
+                        day = datetime.fromtimestamp(self.clock()).date().isoformat()
+                        with closing(self._connect()) as db, db:
+                            total, used = db.execute("""
+                                SELECT COUNT(*), COUNT(CASE WHEN source = ? THEN 1 END)
+                                FROM surf_shares WHERE day = ? AND sent_at IS NOT NULL
+                                """, (source, day)).fetchone()
+                            if total >= self.daily_limit:
+                                failure = ("daily_limit", f"今日分享总配额已满 {total}/{self.daily_limit}")
+                                return False
+                            cap = SOURCE_LIMITS[source] if limit is None else min(limit, SOURCE_LIMITS[source])
+                            if used >= cap:
+                                failure = ("source_limit", f"今日{_SOURCE_LABELS[source]}配额已满 {used}/{cap}")
+                                return False
+                            reserved = db.execute("""
+                                INSERT OR IGNORE INTO surf_shares
+                                    (operation_key, day, source, title, url, summary, target_umo)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """, (base_key, day, source, title, url, summary, target)).rowcount == 1
+                            if not reserved:
+                                failure = ("duplicate_key", "这条内容已有发送记录")
+                    return reserved
+
+                def mark_sent():
+                    nonlocal confirmed
+                    sent_at = self.clock()
+                    sent_day = datetime.fromtimestamp(sent_at).date().isoformat()
+                    self._pending[self.path] = (sent_day, sent_at, base_key)
+                    try:
+                        self._flush_receipts()
+                    except (OSError, sqlite3.Error) as error:
+                        logger.warning("Confirmed share ledger update deferred (%s)", type(error).__name__)
+                    confirmed = True
+                    audit("sent", "已确认发送分享正文")
+
+                qq, wechat = self.owners()
+                result = await send_share_two_part(
+                    self.context, target, text, url, base_key, mark_sent, still_owner=before_dispatch,
+                    card=card if self.qq_video_card and target == qq and target != wechat else None,
+                    summary=summary,
+                )
+                if not confirmed:
+                    audit(*failure)
+                return result
+            except asyncio.CancelledError:
+                if not confirmed:
+                    audit("cancelled", "分享任务已取消，未确认发送")
+                raise
+            except (OSError, sqlite3.Error, TimeoutError) as error:
+                logger.warning("Share delivery interrupted (%s)", type(error).__name__)
+                if not confirmed:
+                    audit("delivery_error", "分享检查或发送中断，未确认发送")
+                return False
+

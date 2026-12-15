@@ -1,0 +1,354 @@
+"""Bilibili web transport and the small set of operations used by surf."""
+
+import asyncio
+import html
+import json
+import math
+import re
+from urllib.parse import urlsplit
+
+import aiohttp
+
+from ..api.client import BilibiliHTTPClient
+from ..api.endpoints import search_videos
+from ..api.wbi import sign_params
+from ..auth.cookies import credential_key, http_cookies
+from ..core.constants import DEFAULT_USER_AGENT
+from ..core.logging import get_logger
+
+
+API = "https://api.bilibili.com"
+VC = "https://api.vc.bilibili.com"
+_HOSTS = {"api.bilibili.com", "api.vc.bilibili.com", "passport.bilibili.com", "www.bilibili.com", "b23.tv"}
+_BVID = re.compile(r"BV[0-9A-Za-z]{10}\Z")
+_PUBLIC_SOURCES = {"/x/web-interface/wbi/index/top/feed/rcmd", "/x/web-interface/popular",
+                   "/x/space/wbi/arc/search"}
+RISK_CODES = frozenset((-412, -352, -799, 412, 429))
+logger = get_logger("MediaSurf/BiliSurf")
+
+
+def _duration_seconds(value):
+    if isinstance(value, str):
+        value = value.strip()
+        if re.fullmatch(r"[0-9]+(?::[0-5]?[0-9]){1,2}", value):
+            seconds = 0
+            for part in value.split(":"):
+                try:
+                    seconds = 60 * seconds + int(part)
+                except ValueError:
+                    return None
+            return seconds or None
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+            return None
+        try:
+            value = float(value) if "." in value else int(value)
+        except ValueError:
+            return None
+    if type(value) is int and value > 0:
+        return value
+    if type(value) is float and math.isfinite(value) and value > 0:
+        return value
+    return None
+
+
+def _list_count(*values):
+    for value in values:
+        if type(value) is int and value >= 0:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+            return int(value)
+    return None
+
+
+class APIError(Exception):
+    def __init__(self, code, *, http_status=None, business_code=None):
+        self.code = code
+        self.http_status = http_status
+        self.business_code = business_code
+        super().__init__(code)
+
+
+class CredentialsChanged(Exception):
+    pass
+
+
+class WriteCancelledBeforeDispatch(asyncio.CancelledError):
+    pass
+
+
+class LoginUnavailable(APIError):
+    def __init__(self):
+        super().__init__(-101)
+
+
+class BiliAPI:
+    def __init__(self, services, state=None):
+        self.services = services
+        self.session = None
+        self._state = state
+        self._expired = state.get("expired_credential", "") if state is not None else ""
+        self.guest = getattr(services, "bili_guest", None)
+        self._owns_guest = self.guest is None
+        if self._owns_guest:
+            self.guest = BilibiliHTTPClient()
+        self._client = getattr(services, "http_client", None)
+        if self._client is not None:
+            self._client.on_login_expired = self._reject_login
+
+    def login_expired(self, cookies=None):
+        active = self.services.cookies.get() if cookies is None else cookies
+        return bool(self._expired) and self._expired == credential_key(active)
+
+    def _reject_login(self, cookies):
+        identity = credential_key(cookies)
+        if not identity or identity != credential_key(self.services.cookies.get()) or identity == self._expired:
+            return
+        self._expired = identity
+        if self._state is not None:
+            self._state.set("expired_credential", identity)
+        logger.warning("B站账号登录态失效，已暂停账号写操作 (code=-101)")
+
+    def _check_account(self, identity):
+        if identity != credential_key(self.services.cookies.get()):
+            raise CredentialsChanged
+        if identity == self._expired:
+            raise LoginUnavailable()
+
+    async def close(self):
+        if self._client is not None and self._client.on_login_expired == self._reject_login:
+            self._client.on_login_expired = None
+        try:
+            if self.session is not None:
+                await self.session.close()
+                self.session = None
+        finally:
+            if self._owns_guest:
+                await self.guest.close()
+
+    def _session(self):
+        if self.session is None:
+            self.session = aiohttp.ClientSession(trust_env=False, 
+                timeout=aiohttp.ClientTimeout(total=10), cookie_jar=aiohttp.DummyCookieJar(),
+            )
+        return self.session
+
+    async def request(self, method, url, *, params=None, data=None, cookies=None, as_text=False, pm=False):
+        target = urlsplit(url)
+        if target.scheme != "https" or target.netloc not in _HOSTS:
+            raise ValueError("invalid_bilibili_host")
+        active = self.services.cookies.get() if cookies is None else cookies
+        identity = credential_key(active)
+        if identity:
+            self._check_account(identity)
+            try:
+                active = await self.services.prepare_account_cookies(active)
+            except asyncio.CancelledError as error:
+                if method == "POST":
+                    raise WriteCancelledBeforeDispatch(*error.args) from error
+                raise
+            self._check_account(identity)
+        elif cookies is None:
+            active = await self.guest._guest_cookies()
+        origin = "https://message.bilibili.com" if pm else "https://www.bilibili.com"
+        headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": origin + "/", "Origin": origin}
+        if active:
+            headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in http_cookies(active).items())
+        async with self._session().request(
+            method, url, params=params, data=data, headers=headers, allow_redirects=False,
+        ) as response:
+            status = response.status
+            try:
+                if as_text and status == 200:
+                    body = await response.text()
+                else:
+                    body = await response.json(content_type=None)
+            except (aiohttp.ClientError, TimeoutError, ValueError):
+                raise APIError(status if status != 200 else -1, http_status=status) from None
+            envelope = body
+            if as_text and isinstance(body, str) and body.lstrip().startswith("{"):
+                try:
+                    envelope = json.loads(body)
+                except ValueError:
+                    pass
+            value = envelope.get("code") if isinstance(envelope, dict) else None
+            code = value if type(value) is int else None
+            if code == -101 and identity:
+                self._reject_login(active)
+            if status != 200 or (as_text and isinstance(envelope, dict)) or (not as_text and code != 0):
+                reason = code if code == -101 or status == 200 and code not in (None, 0) else status
+                raise APIError(reason if reason != 200 else -1, http_status=status, business_code=code)
+            return body, {key: item.value for key, item in response.cookies.items()}
+
+    async def read(self, path, params=None, *, vc=False, pm=False, wbi=False, anonymous=False, cookies=None):
+        active = self.services.cookies.get() if cookies is None else cookies
+        public = path in _PUBLIC_SOURCES
+        if public and (not credential_key(active) or self.login_expired(active)):
+            anonymous = True
+        outgoing = await self.guest._guest_cookies() if anonymous else cookies
+        if wbi:
+            client = self.guest if anonymous else self.services.http_client
+            signed = await sign_params(params or {}, client=client, retry=False)
+        else:
+            signed = params
+        try:
+            body, _ = await self.request("GET", (VC if vc else API) + path, params=signed, pm=pm, cookies=outgoing)
+        except APIError as error:
+            if public and not anonymous and error.code == -101 and self.login_expired(active):
+                return await self.read(path, params, vc=vc, pm=pm, wbi=wbi, anonymous=True)
+            raise
+        return body.get("data") or {}
+
+    async def write(self, path, data, *, vc=False, pm=False):
+        cookies = self.services.cookies.get()
+        csrf = cookies.get("bili_jct")
+        if not csrf or not cookies.get("SESSDATA"):
+            raise LoginUnavailable()
+        self._check_account(credential_key(cookies))
+        body, _ = await self.request("POST", (VC if vc else API) + path, pm=pm, cookies=cookies,
+                                     data={**data, "csrf": csrf, "csrf_token": csrf})
+        return body.get("data") or {}
+
+    async def expand_short(self, value):
+        source = urlsplit(value)
+        if source.scheme != "https" or source.netloc != "b23.tv" or not re.fullmatch(r"/[A-Za-z0-9_-]{1,40}", source.path):
+            return ""
+        async with self._session().get("https://b23.tv" + source.path, allow_redirects=False) as response:
+            chosen = response.headers.get("Location", "")
+            target = urlsplit(chosen)
+            return chosen if target.scheme == "https" and target.netloc in {"www.bilibili.com", "m.bilibili.com"} else ""
+
+    async def profile(self):
+        data = await self.read("/x/web-interface/nav")
+        if not data.get("isLogin"):
+            return {}
+        return {"logged_in": True, "name": str(data.get("uname") or "")[:40]}
+
+    async def search(self, query):
+        client = self.guest if self.login_expired() else self.services.http_client
+        result = await search_videos(client, query, page_size=10)
+        return [{
+            "bvid": item.bvid, "title": item.title, "author": item.author if item.author != "None" else "",
+            "mid": item.mid, "duration": item.duration,
+            "view": item.play, "like": item.like, "tname": getattr(item, "tname", ""),
+            "desc": item.description if item.description != "None" else "",
+        } for item in (result.results if result else [])]
+
+    async def source(self, name, value=None):
+        if name == "rcmd":
+            data = await self.read("/x/web-interface/wbi/index/top/feed/rcmd",
+                                   {"fresh_type": 3, "ps": 16, "fresh_idx": 1, "feed_version": "V8"}, wbi=True)
+            return data.get("item") or []
+        if name == "popular":
+            data = await self.read("/x/web-interface/popular", {"ps": 12, "pn": 1})
+            return data.get("list") or []
+        if name == "following":
+            data = await self.read("/x/polymer/web-dynamic/v1/feed/all", {"type": "video"})
+            rows = data.get("items") or []
+            return [((row.get("modules") or {}).get("module_dynamic") or {}).get("major", {}).get("archive") or {}
+                    for row in rows if isinstance(row, dict)]
+        if name == "favorite":
+            data = await self.read("/x/v3/fav/resource/list", {"media_id": value, "pn": 1, "ps": 12})
+            return data.get("medias") or []
+        if name == "special":
+            data = await self.read("/x/space/wbi/arc/search", {"mid": value, "ps": 4, "pn": 1, "order": "pubdate"}, wbi=True)
+            return (data.get("list") or {}).get("vlist") or []
+        return []
+
+    @staticmethod
+    def candidate(row):
+        bvid = str(row.get("bvid") or row.get("bv_id") or "")
+        if not _BVID.fullmatch(bvid):
+            return None
+        owner = row.get("owner") or row.get("upper")
+        owner = owner if isinstance(owner, dict) else {}
+        stat = row.get("stat")
+        stat = stat if isinstance(stat, dict) else {}
+        counts = row.get("cnt_info")
+        counts = counts if isinstance(counts, dict) else {}
+        title = re.sub(r"<[^>]+>", "", html.unescape(str(row.get("title") or "")))[:200]
+        author = owner.get("name") or row.get("author")
+        mid = str(owner.get("mid") or row.get("mid") or "").strip()
+        tname = row.get("tname") or row.get("typename")
+        desc = row.get("desc") or row.get("description") or row.get("intro")
+        return {
+            "bvid": bvid, "title": title,
+            "author": author.strip()[:60] if isinstance(author, str) else "",
+            "mid": mid if re.fullmatch(r"[1-9][0-9]*", mid) else "",
+            "duration": _duration_seconds(row.get("duration")) or _duration_seconds(row.get("length")),
+            "view": _list_count(stat.get("view"), row.get("view"), row.get("play"), counts.get("play")),
+            "like": _list_count(stat.get("like"), row.get("like"), counts.get("like")),
+            "tname": tname.strip()[:40] if isinstance(tname, str) else "",
+            "desc": " ".join(desc.split())[:60] if isinstance(desc, str) else "",
+        }
+
+    async def favorite_folder(self):
+        uid = self.services.cookies.get().get("DedeUserID")
+        if not uid:
+            return ""
+        folders = await self.read("/x/v3/fav/folder/created/list-all", {"up_mid": uid, "type": 2})
+        return str(next((row.get("id") for row in folders.get("list") or [] if row.get("id")), "") or "")
+
+    async def comment(self, oid, text, *, root="", parent=""):
+        data = {"oid": oid, "type": 1, "message": text, "plat": 1}
+        if root and parent:
+            data.update(root=root, parent=parent)
+        result = await self.write("/x/v2/reply/add", data)
+        return {"rpid": str(result.get("rpid") or (result.get("reply") or {}).get("rpid") or ""),
+                "text": text, "aid": str(oid)}
+
+    async def verify(self, oid, rpid, root=""):
+        params = {"oid": oid, "type": 1, "mode": 2, "seek_rpid": rpid,
+                  "pagination_str": json.dumps({"offset": ""}, separators=(",", ":"))}
+        credentials = self.services.cookies.get()
+
+        def contains(rows):
+            return any(str(row.get("rpid_str") or row.get("rpid")) == rpid
+                       or contains(row.get("replies") or []) for row in rows if isinstance(row, dict))
+
+        async def view(anonymous):
+            if not anonymous and not credentials.get("SESSDATA"):
+                return None
+            try:
+                if root:
+                    for page in range(1, 6):
+                        data = await self.read("/x/v2/reply/reply", {
+                            "oid": oid, "type": 1, "root": root, "ps": 20, "pn": page,
+                        }, anonymous=anonymous, cookies=credentials)
+                        if not isinstance(data, dict) or "replies" not in data:
+                            return None
+                        replies = data["replies"] or []
+                        if contains(replies):
+                            return True
+                        total = (data.get("page") or {}).get("count")
+                        if (isinstance(total, int) and page * 20 >= total) or len(replies) < 20:
+                            return False
+                    return None
+                data = await self.read("/x/v2/reply/wbi/main", params, wbi=True, anonymous=anonymous, cookies=credentials)
+                if not isinstance(data, dict) or "replies" not in data:
+                    return None
+                if contains(data["replies"] or []):
+                    return True
+                return False if (data.get("cursor") or {}).get("is_end") is True else None
+            except APIError as error:
+                if error.code in RISK_CODES:
+                    raise
+                return None
+            except (aiohttp.ClientError, TimeoutError, TypeError, ValueError):
+                return None
+
+        # A risk response stops both probes before the scheduler starts cooldown.
+        try:
+            async with asyncio.TaskGroup() as group:
+                anonymous = group.create_task(view(True))
+                account = group.create_task(view(False))
+        except ExceptionGroup as errors:
+            risk = next((error for error in errors.exceptions if isinstance(error, APIError)), None)
+            raise risk or errors.exceptions[0] from None
+        anonymous, account = anonymous.result(), account.result()
+        if anonymous:
+            return "visible"
+        if anonymous is False and account is True:
+            return "account_only"
+        if anonymous is False and account is False:
+            return "not_found"
+        return "unverified"

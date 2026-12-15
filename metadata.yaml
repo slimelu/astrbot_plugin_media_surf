@@ -1,0 +1,6 @@
+name: astrbot_plugin_media_surf
+display_name: 媒体冲浪工作台
+desc: "读取 13 个平台的分享链接、图文和视频，在冲浪工作台查看记录，按需开启 B 站、贴吧、抖音定时浏览和热点分享。"
+version: 3.1.0
+author: slimelu
+repo: https://github.com/slimelu/astrbot_plugin_media_surf
