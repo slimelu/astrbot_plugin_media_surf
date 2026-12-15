@@ -6,7 +6,7 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-4.30%2B-5865F2?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Release](https://img.shields.io/badge/Release-v3.1.1-10B981?style=flat-square)](https://github.com/slimelu/astrbot_plugin_media_surf/releases)
+[![Release](https://img.shields.io/badge/Release-v3.2.0-10B981?style=flat-square)](https://github.com/slimelu/astrbot_plugin_media_surf/releases)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
 [核心亮点](#-核心亮点一览) · [系统架构](#-系统架构) · [快速安装](#-3-分钟快速安装与配置) · [WebUI 预览](#-界面预览) · [安全边界](#-安全与隐私边界) · [FAQ](#-常见问题-faq)
@@ -53,9 +53,9 @@
   | 主签 | 核心能力 |
   | :--- | :--- |
   | **冲浪总览** | **今日分享仪**（配额进度、冷却倒计时、跳过原因）、跨平台收藏夹、快捷设置抽屉 |
-  | **媒体解析** | 按来源 / 结果筛选解析流水、检查多模态模型与能力路由、运行 Doctor 与临时缓存清理 |
+  | **媒体解析** | 按来源 / 结果筛选解析流水、小红书无头扫码回退登录、检查多模态模型与能力路由、运行 Doctor 与临时缓存清理 |
   | **B站冲浪** | 扫码登录、观影评分记录、分 P 详情、待看清单与精细化互动开关 |
-  | **抖音冲浪** | 登录状态巡检、低频刷流记录与高分内容归档 |
+  | **抖音冲浪** | 无头 WebUI 扫码登录（支持 Linux / Docker）、登录状态巡检、低频刷流记录与高分内容归档 |
   | **贴吧冲浪** | 扫码登录、常逛贴吧列表管理、通用 / 公开发言双模型分流 |
   | **热榜简报** | 30 天按日归档回看、304 命中与源健康监测、RSS 在线试抓与预设包管理 |
 - **运维自检一把抓**：内置 **Doctor 环境自检**（一眼排查 FFmpeg、登录态、模型与代理连通性）与 **安全临时缓存清理**，日常维护无需翻目录敲命令。
