@@ -3,8 +3,10 @@
 import asyncio
 import base64
 from io import BytesIO
+import os
 from pathlib import Path
 import re
+import tempfile
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -42,57 +44,81 @@ class _CaptionFlight:
     task: asyncio.Task[str | None]
     group: _GroupKey
     deadline: float
+    lane: asyncio.Lock
     waiters: int = 0
 
 
 @dataclass
 class GroupMessageRecord:
     text: str
-    caption_task: asyncio.Task[None] | None = None
+    caption_task: asyncio.Task[list[str]] | None = None
+    caption_count: int = 0
 
     def __str__(self):
         return self.text
+
+
+_CAPTION_BYTES = 25 * 1024 * 1024
 
 
 def _caption_input(value: str) -> str:
     """Downsample only the caption copy. Never fetch a URL or open arbitrary paths."""
     try:
         if value.startswith(("data:image/", "base64://")):
-            if len(value) > 14 * 1024 * 1024:
-                return value
+            if len(value) > 4 * ((_CAPTION_BYTES + 2) // 3) + 128:
+                return ""
             encoded = value.split(",", 1)[-1] if value.startswith("data:") else value[9:]
-            source = BytesIO(base64.b64decode(encoded, validate=True))
+            raw = base64.b64decode(encoded, validate=True)
+            size = len(raw)
+            if size > _CAPTION_BYTES:
+                return ""
+            source = BytesIO(raw)
         else:
+            if value.startswith(("https://", "http://")):
+                return value
             local = value
             if value.lower().startswith("file://"):
                 uri = urlsplit(value)
                 if uri.netloc.lower() not in ("", "localhost") or uri.path.startswith("//"):
-                    return value
+                    return ""
                 local = url2pathname(uri.path)
             path = Path(local)
             if (not path.is_absolute() or local.replace("\\", "/").startswith("//")
                     or ".." in path.parts or ":" in local[len(path.drive):]):
-                return value
+                return ""
             root = Path(get_astrbot_temp_path()).resolve()
             roots = [root]
             if len(root.parents) >= 3:
                 tmp = root.parents[2] / "WeChatBridge" / "data" / "tmp"
-                roots.extend(tmp / name for name in ("inbound_media", "emoticons"))
+                roots.extend(tmp / name for name in ("inbound_media", "emoticons", "outbound_media"))
+            # AstrBot may redirect TEMP while SnowLuma still uses the system cache.
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            system_tmp = (Path(local_app_data).resolve() / "Temp" if local_app_data
+                          else Path(tempfile.gettempdir()).resolve())
+            roots.extend(system_tmp / name for name in ("media-stage", "onebot-stream"))
             if not any(path.is_relative_to(base) and base.resolve() == base
                        and path.resolve(strict=True).is_relative_to(base) for base in roots):
-                return value
-            if path.stat().st_size > 10 * 1024 * 1024:
-                return value
+                return ""
+            size = path.stat().st_size
+            if size > _CAPTION_BYTES:
+                return ""
             source = path
-        with PILImage.open(source, formats=("JPEG", "PNG", "WEBP")) as image:
-            if max(image.size) <= 1024 or getattr(image, "is_animated", False):
+        with PILImage.open(source, formats=("JPEG", "PNG", "WEBP", "GIF", "BMP")) as image:
+            # Pillow's JPEG opener also detects multi-picture (MPO) photographs.
+            if image.width * image.height > 50_000_000:
+                return ""
+            image.seek(0)
+            if image.format in ("JPEG", "PNG") and max(image.size) <= 1024 and size <= 10 * 1024**2:
                 return value
             image.thumbnail((1024, 1024), PILImage.Resampling.LANCZOS)
             output = BytesIO()
             ImageOps.exif_transpose(image).convert("RGB").save(output, "JPEG", quality=85)
             return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+    except PILImage.UnidentifiedImageError:
+        # Leave small provider-specific inline formats to the adapter.
+        return value if value.startswith(("base64://", "data:image/")) and len(value) < 1024 * 1024 else ""
     except (OSError, ValueError, RuntimeError, PILImage.DecompressionBombError):
-        return value
+        return ""
 
 
 class GroupCaptions:
@@ -101,8 +127,9 @@ class GroupCaptions:
         self.config = config
         self._caption_cache: OrderedDict[_CaptionKey, tuple[float, str]] = OrderedDict()
         self._caption_flights: dict[object, _CaptionFlight] = {}
+        self._slots = asyncio.Semaphore(_CAPTION_CONCURRENCY)
         self._closed = False
-        self._caption_tasks: set[asyncio.Task[None]] = set()
+        self._caption_tasks: set[asyncio.Task[list[str]]] = set()
         self._caption_starts: deque[tuple[float, _GroupKey]] = deque()
 
     def prepare(self, event, cfg, parts, images):
@@ -193,9 +220,9 @@ class GroupCaptions:
                 event.get_platform_id(),
                 str(event.get_group_id() or event.unified_msg_origin),
             )
-            if len(self._caption_flights) >= _CAPTION_CONCURRENCY or any(
-                flight.group == group for flight in self._caption_flights.values()
-            ):
+            flights = self._caption_flights.values()
+            lanes = [item.lane for item in flights if item.group == group]
+            if len(lanes) >= 3 or len(flights) >= 3 * _CAPTION_CONCURRENCY:
                 return None
             while (
                 self._caption_starts
@@ -212,12 +239,17 @@ class GroupCaptions:
                 return None
 
             self._caption_starts.append((now, group))
-            task = asyncio.create_task(
-                self._request_caption(provider, model, image_url, prompt)
-            )
-            flight = self._caption_flights[flight_key] = _CaptionFlight(
-                task, group, loop.time() + _CAPTION_TIMEOUT
-            )
+            lane = lanes[0] if lanes else asyncio.Lock()
+            deadline = loop.time() + _CAPTION_TIMEOUT
+
+            async def run():
+                async with lane, self._slots:
+                    if loop.time() < deadline:
+                        return await self._request_caption(provider, model, image_url, prompt)
+                return None
+
+            task = asyncio.create_task(run())
+            flight = self._caption_flights[flight_key] = _CaptionFlight(task, group, deadline, lane)
 
             def release(_task: asyncio.Task) -> None:
                 # Release an orphan even if the task was cancelled before it ran.
@@ -269,6 +301,8 @@ class GroupCaptions:
             options["require_image"] = True
         try:
             image_url = await asyncio.to_thread(_caption_input, image_url)
+            if not image_url:
+                return None
             response = await provider.text_chat(
                 prompt=prompt,
                 model=model,
@@ -289,11 +323,12 @@ class GroupCaptions:
             return None
         return text.strip()[:_CAPTION_MAX_LENGTH]
 
-    async def _fill_captions(self, event, cfg, record, parts, images) -> None:
+    async def _fill_captions(self, event, cfg, record, parts, images) -> list[str]:
         """Backfill the record in component order."""
         # The main reply can share the caption provider's serialized lane.
         if current_message_event.get() is event:
             await event.wait_for_execution_end()
+        captions = []
         for index, image in images:
             try:
                 caption = await self.get_image_caption(
@@ -307,7 +342,10 @@ class GroupCaptions:
                 continue
             if caption:
                 parts[index] = f" [Image: {caption}]"
+                captions.append(caption)
+                record.caption_count = len(captions)
                 record.text = "".join(parts)
+        return captions
 
     async def terminate(self) -> None:
         """Cancel and reap caption workers and their provider requests."""

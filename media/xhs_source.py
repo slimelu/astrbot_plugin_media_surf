@@ -29,7 +29,7 @@ _NOTE_PATH = re.compile(r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})/?")
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
 _HEADERS = {"User-Agent": _UA, "Referer": "https://www.xiaohongshu.com/"}
 _IMAGE_LIMIT = 6
-_IMAGE_BYTES = 3 * 1024 * 1024
+_IMAGE_BYTES = 12 * 1024 * 1024
 _STATE_TOKEN = re.compile(
     r'''"(?:[^"\\]++|\\.)*+"|'(?:[^'\\]++|\\.)*+'|,(?=\s*[\]}])'''
     r'|(?<=[{,])\s*(?P<key>[A-Za-z_$][\w$]*)\s*(?=:)'

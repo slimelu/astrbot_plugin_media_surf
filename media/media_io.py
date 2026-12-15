@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 import aiohttp
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .core.logging import get_logger
 from .core.tasks import drain, finish_thread
@@ -31,9 +31,14 @@ class VisualReadError(Exception):
 
 def _verified_image(data):
     with Image.open(io.BytesIO(data), formats=["JPEG", "PNG", "WEBP", "GIF"]) as image:
-        if image.width * image.height > 20_000_000:
+        if image.width * image.height > 50_000_000:
             return ""
-        mime = Image.MIME[image.format]
+        if len(data) > 3 * 1024 * 1024 or max(image.size) > 2048:
+            image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            ImageOps.exif_transpose(image).convert("RGB").save(output, "JPEG", quality=82)
+            return image_data_url(output.getvalue())
+        mime = "image/jpeg" if image.format == "MPO" else Image.MIME[image.format]
         image.verify()
     return image_data_url(data, mime)
 
@@ -42,12 +47,24 @@ async def download_image(session, url, limit):
     if not url:
         return ""
     try:
-        async with session.get(public_target(url), allow_redirects=False) as response:
-            if response.status != 200 or not response.content_type.startswith("image/"):
-                return ""
-            data = bytearray()
-            async for chunk in bounded_chunks(response, limit):
-                data.extend(chunk)
+        async with asyncio.timeout(12):
+            for hop in range(4):
+                target = public_target(url)
+                if target.raw_host.rstrip(".").lower() == "localhost":
+                    return ""
+                async with session.get(target, allow_redirects=False) as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("Location")
+                        if not location or hop == 3:
+                            return ""
+                        url = urljoin(url, location)
+                        continue
+                    if response.status != 200 or not response.content_type.startswith("image/"):
+                        return ""
+                    data = bytearray()
+                    async for chunk in bounded_chunks(response, min(limit, 12 * 1024 * 1024)):
+                        data.extend(chunk)
+                    break
         return await finish_thread(_verified_image, data)
     except (aiohttp.ClientError, TimeoutError, ValueError, OSError, SyntaxError,
             Image.DecompressionBombError, VisualReadError):

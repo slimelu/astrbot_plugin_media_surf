@@ -136,7 +136,7 @@ def _open_graph_record(page, url, kind):
 def _record(item, url, kind):
     caption = str(item.get("desc") or "").strip()
     images = as_list(item.get("images")) or as_list(item.get("slides"))
-    pictures = list(filter(None, map(_picture, images)))
+    pictures = list(map(_picture, images))  # Keep empty slots for numbered follow-ups.
     is_video = kind == "video" and not images
     if is_video:
         video = as_dict(item.get("video"))
