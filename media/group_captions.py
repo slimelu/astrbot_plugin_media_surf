@@ -1,6 +1,9 @@
 """Bounded group image captions, scoped to the selected media plugin groups."""
 
 import asyncio
+import base64
+from io import BytesIO
+from pathlib import Path
 import re
 import uuid
 from collections import OrderedDict, deque
@@ -8,6 +11,10 @@ from dataclasses import dataclass
 from hashlib import sha256
 from time import monotonic
 from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+from PIL import Image as PILImage, ImageOps
+from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
@@ -45,6 +52,47 @@ class GroupMessageRecord:
 
     def __str__(self):
         return self.text
+
+
+def _caption_input(value: str) -> str:
+    """Downsample only the caption copy. Never fetch a URL or open arbitrary paths."""
+    try:
+        if value.startswith(("data:image/", "base64://")):
+            if len(value) > 14 * 1024 * 1024:
+                return value
+            encoded = value.split(",", 1)[-1] if value.startswith("data:") else value[9:]
+            source = BytesIO(base64.b64decode(encoded, validate=True))
+        else:
+            local = value
+            if value.lower().startswith("file://"):
+                uri = urlsplit(value)
+                if uri.netloc.lower() not in ("", "localhost") or uri.path.startswith("//"):
+                    return value
+                local = url2pathname(uri.path)
+            path = Path(local)
+            if (not path.is_absolute() or local.replace("\\", "/").startswith("//")
+                    or ".." in path.parts or ":" in local[len(path.drive):]):
+                return value
+            root = Path(get_astrbot_temp_path()).resolve()
+            roots = [root]
+            if len(root.parents) >= 3:
+                tmp = root.parents[2] / "WeChatBridge" / "data" / "tmp"
+                roots.extend(tmp / name for name in ("inbound_media", "emoticons"))
+            if not any(path.is_relative_to(base) and base.resolve() == base
+                       and path.resolve(strict=True).is_relative_to(base) for base in roots):
+                return value
+            if path.stat().st_size > 10 * 1024 * 1024:
+                return value
+            source = path
+        with PILImage.open(source, formats=("JPEG", "PNG", "WEBP")) as image:
+            if max(image.size) <= 1024 or getattr(image, "is_animated", False):
+                return value
+            image.thumbnail((1024, 1024), PILImage.Resampling.LANCZOS)
+            output = BytesIO()
+            ImageOps.exif_transpose(image).convert("RGB").save(output, "JPEG", quality=85)
+            return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+    except (OSError, ValueError, RuntimeError, PILImage.DecompressionBombError):
+        return value
 
 
 class GroupCaptions:
@@ -188,6 +236,7 @@ class GroupCaptions:
                 {flight.task}, timeout=max(0, flight.deadline - loop.time())
             )
             if not done or loop.time() >= flight.deadline:
+                logger.warning("Group image caption timed out after %ss", _CAPTION_TIMEOUT)
                 return None
             caption = flight.task.result()
             if (
@@ -219,6 +268,7 @@ class GroupCaptions:
         if getattr(type(provider), "supports_required_image", False):
             options["require_image"] = True
         try:
+            image_url = await asyncio.to_thread(_caption_input, image_url)
             response = await provider.text_chat(
                 prompt=prompt,
                 model=model,
