@@ -374,7 +374,7 @@
     searchTimer: null,
     qr: {
       open: false,
-      mode: "bili", // bili | tieba
+      mode: "bili", // bili | tieba | douyin | xhs
       pollTimer: null,
       countdownTimer: null,
       expiresLeft: 0,
@@ -678,7 +678,7 @@
       const token = getDirectToken();
       if (token) headers.Authorization = `Bearer ${token}`;
       const resp = await fetch(`/api/v1/plugins/extensions/astrbot_plugin_media_surf/${path}`, {
-        method: "POST", redirect: "error",
+        method: "POST", redirect: "error", keepalive: path.endsWith("/qr/cancel"),
         headers,
         body: JSON.stringify(body || {}),
       });
@@ -1664,7 +1664,7 @@
     const hintEl = $("dyGuideHint");
     hintEl.textContent = isPaused
       ? `暂停原因：${d.pause_reason || "触发登录或风控校验，完成后可点击右侧按钮恢复。"}`
-      : d.pause_reason || (d.enabled ? "登录资料已就绪，按计划自动冲浪。资料仅保存在本机。" : "定时冲浪已关闭，可在分享设置里开启。");
+      : !isReady ? "扫码后登录资料仅保存在本机。" : d.pause_reason || (d.enabled ? "登录资料已就绪，按计划自动冲浪。资料仅保存在本机。" : "定时冲浪已关闭，可在分享设置里开启。");
     hintEl.classList.toggle("st-warn-text", isPaused);
 
     $("btnDyUnpause").hidden = !isPaused;
@@ -5073,6 +5073,12 @@
     }
   }
 
+  function renderXhsLogin(status) {
+    $("xhsLoginDot").classList.toggle("is-ok", Boolean(status?.logged_in));
+    $("xhsLoginState").textContent = !status ? "状态未知" : !status.logged_in ? "未登录" :
+      status.mode === "memory" ? "已登录 · 仅本次运行" : "已登录 · 本机加密保存";
+  }
+
   async function loadMediaStage() {
     const ticket = ++state.mediaRequest;
     const [diag, feeds, doctor, storage] = await Promise.all([
@@ -5083,6 +5089,7 @@
     ]);
     if (ticket !== state.mediaRequest) return;
     renderDoctor(doctor);
+    renderXhsLogin(doctor?.xhs);
     if (!state.cleaning) renderStorage(storage);
     state.mediaDiag = diag;
     state.feedError = !Array.isArray(feeds?.items);
@@ -5229,85 +5236,109 @@
     });
   }
 
+  const qrSites = {
+    bili: ["B 站手机客户端扫码登录", "哔哩哔哩", "bili/qr_"],
+    tieba: ["百度贴吧扫码登录 / 换号", "手机百度或贴吧", "tieba/auth/qr_"],
+    douyin: ["扫码登录抖音", "抖音", "douyin/qr/"],
+    xhs: ["扫码登录小红书", "小红书", "xhs/qr/"],
+  };
+
+  function cancelBrowserQr(qr) {
+    if (qr.attempt) apiPost(qr.path + "cancel", { attempt: qr.attempt }).catch(() => {});
+  }
+
   function closeQrModal() {
     stopQrTimers();
+    if (state.qr.open) cancelBrowserQr(state.qr);
     state.qr.open = false;
     $("qrModal").hidden = true;
+    $("qrFrame").textContent = "";
   }
 
   async function openQrModal(mode) {
-    stopQrTimers();
-    state.qr.open = true;
-    state.qr.mode = mode === "tieba" ? "tieba" : "bili";
-    state.qr.phase = "loading";
+    if (state.qr.open) closeQrModal();
+    const [title, app, path] = qrSites[mode];
+    const browser = mode === "douyin" || mode === "xhs";
+    const attempt = browser ? String(Date.now()) + "-" + Math.floor(Math.random() * 1e9) : "";
+    const qr = state.qr = { open: true, mode, path, attempt, phase: "loading" };
     $("qrModal").hidden = false;
-    $("qrModalTitle").textContent = state.qr.mode === "tieba" ? "百度贴吧扫码登录 / 换号" : "B 站手机客户端扫码登录";
+    $("qrModalTitle").textContent = title;
     setQrStep(1);
-    $("qrFrame").innerHTML = `<span class="s-hint">生成二维码中…</span>`;
+    $("qrFrame").textContent = "生成二维码中…";
     $("qrMsg").textContent = "正在申请登录二维码…";
-    $("qrSub").textContent = state.qr.mode === "tieba" ? "请使用手机百度或贴吧 App 扫一扫" : "请使用哔哩哔哩手机客户端扫一扫";
-
+    $("qrSub").textContent = "请使用" + app + " App 扫一扫";
     try {
-      const startEndpoint = state.qr.mode === "tieba" ? "tieba/auth/qr_start" : "bili/qr_start";
-      const res = await apiPost(startEndpoint, {});
-      if (!state.qr.open) return;
-      const src = rasterImage(res?.qr_data_url);
-      if (!src) throw new Error("未拿到有效的二维码图片");
-      $("qrFrame").innerHTML = `<img src="${esc(src)}" alt="扫码登录二维码" />`;
-      state.qr.expiresLeft = Math.max(30, num(res?.expires_in, 150));
-      state.qr.phase = "waiting";
-      $("qrMsg").textContent = "等待手机扫码";
-
-      state.qr.countdownTimer = setInterval(() => {
-        if (!state.qr.open) return;
-        state.qr.expiresLeft = Math.max(0, state.qr.expiresLeft - 1);
-        if (state.qr.phase === "waiting" || state.qr.phase === "scanned") {
-          $("qrSub").textContent =
-            state.qr.expiresLeft > 0 ? `有效期剩余 ${state.qr.expiresLeft} 秒` : "二维码可能已过期，请点击「重新生成」";
-        }
-      }, 1000);
-
-      pollQrStatus();
+      const res = await apiPost(path + "start", attempt ? { attempt } : {});
+      if (!qr.open) return cancelBrowserQr(qr);
+      updateQr(qr, res);
     } catch (err) {
-      if (!state.qr.open) return;
-      $("qrFrame").innerHTML = `<span class="st-qr-err">${esc(err?.message || "获取失败")}</span>`;
+      if (!qr.open) return;
+      cancelBrowserQr(qr);
+      stopQrTimers();
+      $("qrFrame").innerHTML = '<span class="st-qr-err">' + esc(err?.message || "获取失败") + '</span>';
       $("qrMsg").textContent = "无法获取二维码";
+      $("qrSub").textContent = "请点击「重新生成」重试";
     }
   }
 
-  async function pollQrStatus() {
-    if (!state.qr.open) return;
-    const pollEndpoint = state.qr.mode === "tieba" ? "tieba/auth/qr_poll" : "bili/qr_poll";
-    try {
-      const res = await apiGet(pollEndpoint);
-      if (!state.qr.open) return;
-      const phase = String(res?.phase || "waiting").toLowerCase();
-      if (phase === "scanned" || phase === "confirm") {
-        state.qr.phase = "scanned";
-        setQrStep(2);
-        $("qrMsg").textContent = res?.message || "已扫码，请在手机端确认登录";
-      } else if (phase === "success" || phase === "confirmed" || phase === "ok") {
-        state.qr.phase = "success";
-        stopQrTimers();
-        setQrStep(3);
-        $("qrMsg").textContent = res?.account_name ? `登录成功 · ${res.account_name}` : "登录成功，凭据已保存";
-        showToast(state.qr.mode === "tieba" ? "贴吧账号登录成功" : "B 站账号登录成功");
-        await Promise.all([loadOverview(), loadTiebaOverview().catch(() => {})]);
-        if (state.settingsOpen) renderSettingsPane();
-        setTimeout(() => { if (state.qr.open && state.qr.phase === "success") closeQrModal(); }, 900);
-        return;
-      } else if (phase === "expired" || phase === "error") {
-        state.qr.phase = phase;
-        stopQrTimers();
-        $("qrMsg").textContent = res?.message || (phase === "expired" ? "二维码已过期" : "扫码登录失败");
-        $("qrSub").textContent = "请点击「重新生成」重试";
-        return;
-      }
-    } catch (err) {
-      if (!state.qr.open) return;
-      $("qrMsg").textContent = "未能获取登录状态，正在重试…";
+  function updateQr(qr, res) {
+    const phase = String(res?.phase || "waiting").toLowerCase();
+    if (["success", "confirmed", "ok"].includes(phase)) {
+      qr.phase = "success";
+      stopQrTimers();
+      setQrStep(3);
+      $("qrFrame").textContent = "登录成功";
+      const message = qr.mode === "douyin" ? "抖音登录成功，已解除暂停" :
+        qr.mode === "xhs" ? "小红书登录成功" : qr.mode === "tieba" ? "贴吧账号登录成功" : "B 站账号登录成功";
+      $("qrMsg").textContent = res?.account_name ? "登录成功 · " + res.account_name : message;
+      $("qrSub").textContent = "";
+      showToast(message);
+      const refresh = qr.mode === "douyin" ? loadDouyin() :
+        qr.mode === "xhs" ? loadMediaStage() : loadTiebaOverview();
+      Promise.allSettled([loadOverview(), refresh]).then(() => {
+        if (state.settingsOpen && !qr.attempt) renderSettingsPane();
+      });
+      qr.pollTimer = setTimeout(() => { if (qr.open) closeQrModal(); }, 900);
+      return;
     }
-    state.qr.pollTimer = setTimeout(pollQrStatus, 1800);
+    if (!["starting", "waiting", "scanned", "confirm"].includes(phase)) {
+      stopQrTimers();
+      qr.phase = phase;
+      $("qrFrame").textContent = phase === "captcha_required" ? "请改用桌面浏览器" : "扫码已结束";
+      $("qrMsg").textContent = res?.message || (phase === "expired" ? "二维码已过期" : "扫码登录失败");
+      $("qrSub").textContent = phase === "captcha_required" ? "" : "请按提示处理后重新生成";
+      return;
+    }
+    if (phase === "waiting" && qr.phase === "loading") {
+      const src = rasterImage(res?.qr_data_url);
+      if (!src) throw new Error("未拿到有效的二维码图片");
+      $("qrFrame").innerHTML = '<img src="' + esc(src) + '" alt="扫码登录二维码" />';
+      qr.expiresLeft = Math.max(1, num(res?.expires_in, 150));
+      qr.phase = "waiting";
+      $("qrMsg").textContent = "等待手机扫码";
+      qr.countdownTimer = setInterval(() => {
+        if (!qr.open) return;
+        qr.expiresLeft = Math.max(0, qr.expiresLeft - 1);
+        $("qrSub").textContent = qr.expiresLeft > 0 ? "有效期剩余 " + qr.expiresLeft + " 秒" : "二维码可能已过期，请点击「重新生成」";
+      }, 1000);
+    } else if (phase === "scanned" || phase === "confirm") {
+      qr.phase = "scanned";
+      setQrStep(2);
+      $("qrMsg").textContent = res?.message || "已扫码，请在手机端确认登录";
+    }
+    qr.pollTimer = setTimeout(() => pollQrStatus(qr), phase === "starting" ? 600 : 1800);
+  }
+
+  async function pollQrStatus(qr) {
+    if (!qr.open) return;
+    try {
+      const res = await apiGet(qr.path + "poll", qr.attempt ? { attempt: qr.attempt } : {});
+      if (qr.open) updateQr(qr, res);
+    } catch (err) {
+      if (!qr.open) return;
+      $("qrMsg").textContent = "未能获取登录状态，正在重试…";
+      qr.pollTimer = setTimeout(() => pollQrStatus(qr), 1800);
+    }
   }
 
   /* ───────────────────── Tieba Manual Post Modal ───────────────────── */
@@ -5850,6 +5881,9 @@
     });
 
     // QR Modal controls
+    $("btnDyQr").addEventListener("click", () => openQrModal("douyin"));
+    $("btnXhsQr").addEventListener("click", () => openQrModal("xhs"));
+    window.addEventListener("pagehide", () => { if (state.qr.open) closeQrModal(); });
     $("btnCloseQr").addEventListener("click", closeQrModal);
     $("btnCloseQrX").addEventListener("click", closeQrModal);
     $("btnRefreshQr").addEventListener("click", () => openQrModal(state.qr.mode));

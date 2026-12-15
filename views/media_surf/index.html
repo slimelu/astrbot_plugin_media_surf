@@ -525,6 +525,7 @@
             <span id="dyGuideHint" class="card-sub st-guide-hint" role="status">登录资料只保存在本机。</span>
           </div>
           <div class="st-head-actions">
+            <button id="btnDyQr" type="button" class="btn btn-primary">扫码登录抖音</button>
             <button id="btnDyUnpause" type="button" class="btn btn-warn st-unpause-btn" hidden>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polygon points="5 3 19 12 5 21 5 3"></polygon>
@@ -535,33 +536,36 @@
           </div>
         </div>
 
-        <div class="st-dy-wizard-body">
-          <ol class="login-steps">
-            <li class="ui-inset">
-              <strong>打开独立登录窗口</strong>
-              <span>在机器人所在电脑的 AstrBot 目录运行下方命令。</span>
-            </li>
-            <li class="ui-inset">
-              <strong>用抖音扫码</strong>
-              <span>按页面提示确认登录，完成可能出现的验证。</span>
-            </li>
-            <li class="ui-inset">
-              <strong>回车保存并刷新</strong>
-              <span>保持登录窗口打开，在终端按回车。回到这里刷新，如仍暂停可手动解除。</span>
-            </li>
-          </ol>
+        <details class="dy-desktop">
+          <summary>遇到人机验证时，改用桌面浏览器</summary>
+          <div class="st-dy-wizard-body">
+            <ol class="login-steps">
+              <li class="ui-inset">
+                <strong>打开独立登录窗口</strong>
+                <span>在机器人所在电脑的 AstrBot 目录运行下方命令。</span>
+              </li>
+              <li class="ui-inset">
+                <strong>用抖音扫码</strong>
+                <span>按页面提示确认登录，完成可能出现的验证。</span>
+              </li>
+              <li class="ui-inset">
+                <strong>回车保存并刷新</strong>
+                <span>保持登录窗口打开，在终端按回车。回到这里刷新，如仍暂停可手动解除。</span>
+              </li>
+            </ol>
 
-          <div class="st-cmd-bar ui-inset">
-            <code class="login-command mono">.\.venv\Scripts\python.exe .\data\plugins\astrbot_plugin_media_surf\media\douyin_surf\login.py</code>
-            <button type="button" class="btn btn-sm st-cmd-copy" data-ui-copy-cmd aria-label="复制抖音登录命令">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-              </svg>
-              <span>复制命令</span>
-            </button>
+            <div class="st-cmd-bar ui-inset">
+              <code class="login-command mono">.\.venv\Scripts\python.exe .\data\plugins\astrbot_plugin_media_surf\media\douyin_surf\login.py</code>
+              <button type="button" class="btn btn-sm st-cmd-copy" data-ui-copy-cmd aria-label="复制抖音登录命令">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+                <span>复制命令</span>
+              </button>
+            </div>
           </div>
-        </div>
+        </details>
       </article>
 
       <article class="surface-card list-surface st-stream-card">
@@ -605,6 +609,18 @@
         </summary>
         <div id="doctorChecks" class="doctor-checks"></div>
       </details>
+
+      <section class="surface-card xhs-login" aria-label="小红书登录">
+        <div class="st-title-row">
+          <h2 class="card-title">小红书登录态</h2>
+          <span class="st-title-row card-sub" role="status">
+            <i id="xhsLoginDot" class="dot" aria-hidden="true"></i>
+            <span id="xhsLoginState">检查中…</span>
+          </span>
+          <span class="card-sub">可选 · 仅游客受限时回退</span>
+        </div>
+        <button id="btnXhsQr" type="button" class="btn btn-sm">扫码登录小红书</button>
+      </section>
 
       <!-- 2 & 3. 平台能力矩阵（通栏）+ 画面 / 转写管线双卡 -->
       <section id="mediaDiagGrid" class="media-diag-grid" aria-label="媒体能力矩阵与音画管线诊断"></section>
@@ -885,7 +901,7 @@
     </aside>
   </div>
 
-  <!-- ══════════════════ B站 / 贴吧统一扫码登录弹窗 ══════════════════ -->
+  <!-- ══════════════════ 统一扫码登录弹窗 ══════════════════ -->
   <div id="qrModal" class="modal-mask" hidden role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
     <div class="modal-panel modal-qr">
       <div class="modal-head">
@@ -899,7 +915,7 @@
       </div>
       <div class="qr-stage">
         <div id="qrFrame" class="qr-frame"></div>
-        <div id="qrMsg" class="qr-msg">正在申请登录二维码…</div>
+        <div id="qrMsg" class="qr-msg" role="status">正在申请登录二维码…</div>
         <div id="qrSub" class="qr-sub tnum"></div>
       </div>
       <div class="modal-foot">

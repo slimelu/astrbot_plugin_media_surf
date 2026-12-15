@@ -404,6 +404,13 @@ class WebUI:
             ("overview", "GET", self.overview),
             ("douyin/overview", "GET", self.douyin_overview),
             ("douyin/unpause", "POST", self.douyin_unpause),
+            ("douyin/qr/start", "POST", self.douyin_qr_start),
+            ("douyin/qr/poll", "GET", self.douyin_qr_poll),
+            ("douyin/qr/cancel", "POST", self.douyin_qr_cancel),
+            ("xhs/qr/start", "POST", self.xhs_qr_start),
+            ("xhs/qr/poll", "GET", self.xhs_qr_poll),
+            ("xhs/qr/cancel", "POST", self.xhs_qr_cancel),
+            ("xhs/login/status", "GET", self.xhs_login_status),
             ("brief/overview", "GET", self.brief_overview),
             ("brief/day", "GET", self.brief_day),
             ("brief/rss/test", "POST", self.brief_rss_test),
@@ -797,6 +804,35 @@ class WebUI:
         name = persona_name(getattr(self.plugin, "context", None))
         return _ok({"persona_name": name, "account": bili, "surf": surf_data, "tieba": tieba, "clock": clock,
                     "media": media, "providers": providers, "douyin": douyin})
+
+    async def _browser_action(self, site, action):
+        body = await request.json()
+        if (not isinstance(body, dict) or body.keys() - {"attempt"}
+                or not isinstance(body.get("attempt", ""), str)
+                or not re.fullmatch(r"[0-9-]{0,48}", body.get("attempt", ""))):
+            return error_response("扫码请求无效", status_code=400)
+        return _ok(await action(site, body.get("attempt", "")), no_store=True)
+
+    async def douyin_qr_start(self):
+        return await self._browser_action("douyin", self.plugin.browser_qr.start)
+
+    async def douyin_qr_poll(self):
+        return _ok(self.plugin.browser_qr.poll("douyin", _query_param("attempt")), no_store=True)
+
+    async def douyin_qr_cancel(self):
+        return await self._browser_action("douyin", self.plugin.browser_qr.cancel)
+
+    async def xhs_qr_start(self):
+        return await self._browser_action("xhs", self.plugin.browser_qr.start)
+
+    async def xhs_qr_poll(self):
+        return _ok(self.plugin.browser_qr.poll("xhs", _query_param("attempt")), no_store=True)
+
+    async def xhs_qr_cancel(self):
+        return await self._browser_action("xhs", self.plugin.browser_qr.cancel)
+
+    async def xhs_login_status(self):
+        return _ok(self.plugin.browser_qr.status(), no_store=True)
 
     async def douyin_overview(self):
         return _ok(await finish_thread(self._douyin_snapshot, True, hot_only=_query_param("hot_only") == "1"),
@@ -1311,7 +1347,10 @@ class WebUI:
             check("douyin", "抖音登录", "info", "本地资料已就绪，未联网验证")
         else:
             check("douyin", "抖音登录", "warn" if status else "info", "待扫码" if status else "暂无状态")
-        return _ok({"checks": checks}, no_store=True)
+        xhs = self.plugin.browser_qr.status()
+        check("xhs", "小红书登录", "ok" if xhs["logged_in"] else "info",
+              "本地登录资料可用，未联网验证" if xhs["logged_in"] else "可选，仅游客受限时使用")
+        return _ok({"checks": checks, "xhs": xhs}, no_store=True)
 
     async def _tieba_summary(self, dive):
         if dive is None:

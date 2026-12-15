@@ -255,11 +255,15 @@ class XhsSource:
         self.get_config = get_config
         self.cookie_path = Path(data_dir) / "xhs_login.dpapi"
         self._cookies: list[dict] = []
+        self._qr_saved = False
         if sys.platform != "win32":
             return
         try:
             if self.cookie_path.is_file() and self.cookie_path.stat().st_size <= 128_000:
                 rows = json.loads(_unprotect(self.cookie_path.read_bytes()))
+                if isinstance(rows, dict) and rows.get("source") == "qr":
+                    self._qr_saved = True
+                    rows = rows.get("cookies")
                 if isinstance(rows, list):
                     self._cookies = rows[:100]
         except (OSError, ValueError, TypeError):
@@ -267,6 +271,8 @@ class XhsSource:
 
     async def refresh_cookies(self) -> int:
         """Read only Xiaohongshu cookies from the already-running bot browser."""
+        if self._qr_saved and self.logged_in():
+            return len(self._cookies)
         module = sys.modules.get("browser_agent_tools")
         manager = getattr(module, "_browser", None)
         context = getattr(manager, "_context", None)
@@ -276,49 +282,70 @@ class XhsSource:
             except Exception:  # Browser shutdown may race an extraction.
                 rows = None
             if isinstance(rows, list):
-                retained = []
-                for row in rows[:100]:
-                    if not isinstance(row, dict):
-                        continue
-                    domain = str(row.get("domain") or "").lower()
-                    name, value = row.get("name"), row.get("value")
-                    try:
-                        expiry = float(row.get("expires", -1))
-                    except (TypeError, ValueError):
-                        continue
-                    if (
-                        domain.lstrip(".") not in _HOSTS
-                        or not isinstance(name, str)
-                        or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
-                        or not isinstance(value, str)
-                        or not value
-                        or len(value) > 12000
-                        or any(c in value for c in "\r\n;")
-                        or not math.isfinite(expiry)
-                        or (expiry > 0 and expiry <= time.time())
-                    ):
-                        continue
-                    retained.append(
-                        {
-                            "name": name,
-                            "value": value,
-                            "domain": domain,
-                            "path": str(row.get("path") or "/"),
-                            "expires": expiry,
-                        }
-                    )
-                # An explicit browser logout invalidates the saved fallback too.
-                self._cookies = retained if any(r["name"] == "web_session" for r in retained) else []
-                if sys.platform != "win32":
-                    return len(self._cookies)
-                payload = _protect(json.dumps(self._cookies).encode("utf-8"))
-                self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = self.cookie_path.with_suffix(".tmp")
-                temporary.write_bytes(payload)
-                os.replace(temporary, self.cookie_path)
+                # A separate browser logging out must not erase a WebUI login.
+                if not (self._qr_saved and self.logged_in()):
+                    self.save_cookies(rows)
         return len(self._cookies)
 
-    def _cookie_header(self, url: str) -> str:
+    @staticmethod
+    def _validated(rows):
+        retained = []
+        for row in rows[:100]:
+            if not isinstance(row, dict):
+                continue
+            domain = str(row.get("domain") or "").lower()
+            name, value = row.get("name"), row.get("value")
+            try:
+                expiry = float(row.get("expires", -1))
+            except (TypeError, ValueError):
+                continue
+            if (
+                domain.lstrip(".") not in _HOSTS
+                or not isinstance(name, str)
+                or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                or not isinstance(value, str)
+                or not value
+                or len(value) > 12000
+                or any(c in value for c in "\r\n;")
+                or not math.isfinite(expiry)
+                or (expiry > 0 and expiry <= time.time())
+            ):
+                continue
+            retained.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "domain": domain,
+                    "path": str(row.get("path") or "/"),
+                    "expires": expiry,
+                }
+            )
+        return retained
+
+    def logged_in(self, rows=None):
+        header = self._cookie_header("https://www.xiaohongshu.com/explore", rows=rows)
+        names = {part.partition("=")[0] for part in header.split("; ") if part.partition("=")[2]}
+        return {"web_session", "a1"} <= names
+
+    def save_cookies(self, rows, *, qr=False):
+        retained = self._validated(rows)
+        if qr:
+            if not self.logged_in(retained):
+                raise ValueError("invalid login")
+        elif not any(row["name"] == "web_session" for row in retained):
+            retained = []  # Explicit logout in the original browser.
+        if sys.platform == "win32":
+            data = {"source": "qr", "cookies": retained} if qr else retained
+            payload = _protect(json.dumps(data).encode("utf-8"))
+            if len(payload) > 128_000:
+                raise ValueError("credential vault too large")
+            self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.cookie_path.with_suffix(".tmp")
+            temporary.write_bytes(payload)
+            os.replace(temporary, self.cookie_path)
+        self._cookies, self._qr_saved = retained, qr
+
+    def _cookie_header(self, url: str, *, rows=None) -> str:
         """Build credentials only for the exact HTTPS Xiaohongshu destination."""
         try:
             parsed = urlsplit(url)
@@ -333,7 +360,7 @@ class XhsSource:
         except ValueError:
             return ""
         values = []
-        for row in self._cookies:
+        for row in self._cookies if rows is None else rows:
             try:
                 domain = str(row["domain"]).lower()
                 matches = parsed.hostname == domain or (

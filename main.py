@@ -23,6 +23,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_config_path, get_astrbot
 from mcp.types import CallToolResult
 
 from .media.bili_surf.service import BiliSurf
+from .media.browser_qr import BrowserQR
 from .media.douyin_surf.service import DouyinSurf
 from .media.channels import ChannelsTurns
 from .media import companion_bridge
@@ -145,6 +146,7 @@ class MediaSurfPlugin(Star):
         self._services.douyin_surf = DouyinSurf(self)
         self.tieba_dive = TiebaDive(context, config, host_data=get_astrbot_data_path(), media_data=data_dir,
                                    bili_rows=self.surf.db.material_rows, share_gate=self.share_gate)
+        self.browser_qr = BrowserQR(self._services)
         self._webui = WebUI(self, foreground=self.run_foreground)
         self._image_url_reader = ImageUrlReader(context, lambda: self._services.config, self._services.record_media)
         self._owner_document_ingress = None
@@ -752,6 +754,8 @@ class MediaSurfPlugin(Star):
             cleanup.push_async_callback(self.surf.stop)
             if douyin := getattr(self._services, "douyin_surf", None):
                 cleanup.push_async_callback(douyin.terminate)
+            if browser_qr := getattr(self, "browser_qr", None):
+                await browser_qr.close_all()
             if (loading := getattr(self, "_initializing", None)) and not loading.done() and loading is not caller:
                 await cancel_tasks(loading)
             if captions := getattr(self, "_group_captions", None):
