@@ -338,7 +338,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), b'{"general":{}}')
 
     def test_single_legacy_plugin_copies_nested_data_and_groups_config(self):
-        for name in ("dsh_media", "astrbot_plugin_dsh_media"):
+        for name in migrate.DSH_PLUGINS:
             with self.subTest(name=name), TemporaryDirectory() as work:
                 self.host = Path(work) / "data"
                 (self.host / "config").mkdir(parents=True)
@@ -361,7 +361,7 @@ class MigrationTests(unittest.TestCase):
                     migrate.migrate(self.host, source, config)
 
     def test_config_swap_error_undoes_data_swap(self):
-        self.source("dsh_media", {}).joinpath("sample").write_bytes(b"data")
+        self.source(migrate.LEGACY_MEDIA, {}).joinpath("sample").write_bytes(b"data")
         replace = migrate.os.replace
 
         def fail_config(src, dst):
@@ -376,8 +376,8 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
 
     def test_short_data_directory_and_full_plugin_config_can_be_paired(self):
-        source = self.source("astrbot_plugin_dsh_media", {"general": {"processing_timeout": 45}})
-        source.rename(source.with_name("dsh_media"))
+        source = self.source(f"astrbot_plugin_{migrate.LEGACY_MEDIA}", {"general": {"processing_timeout": 45}})
+        source.rename(source.with_name(migrate.LEGACY_MEDIA))
         migrate.migrate(self.host, self.destination, self.config, dry_run=True)
         self.assertEqual(json.loads(self.config.read_bytes())["general"]["processing_timeout"], 45)
 

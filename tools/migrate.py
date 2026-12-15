@@ -1,4 +1,4 @@
-"""Migrate an offline dsh_media installation or the Bilibili + Tieba pair."""
+"""Migrate an offline legacy media installation or the Bilibili + Tieba pair."""
 import argparse
 from collections import defaultdict
 from contextlib import closing
@@ -23,7 +23,9 @@ else:
     from media.bili_surf.store import COMPLETE, SurfStore, encoded
 
 
-DSH_PLUGINS = ("astrbot_plugin_dsh_media", "dsh_media")
+LEGACY_NAMESPACE = "dsh"
+LEGACY_MEDIA = f"{LEGACY_NAMESPACE}_media"
+DSH_PLUGINS = (f"astrbot_plugin_{LEGACY_MEDIA}", LEGACY_MEDIA)
 LEGACY_FILES = ("seen_videos.json", "video_memory.json", "watch_log.json", "taste_profile.json")
 LEGACY_PLUGIN = "astrbot_plugin_bili_scroll"
 TIEBA_PLUGIN = "astrbot_plugin_tieba_dive"

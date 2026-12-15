@@ -526,6 +526,7 @@
           </div>
           <div class="st-head-actions">
             <button id="btnDyQr" type="button" class="btn btn-primary">扫码登录抖音</button>
+            <button id="btnDyWindow" type="button" class="btn" hidden>打开独立登录窗口</button>
             <button id="btnDyUnpause" type="button" class="btn btn-warn st-unpause-btn" hidden>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polygon points="5 3 19 12 5 21 5 3"></polygon>
@@ -619,7 +620,10 @@
           </span>
           <span class="card-sub">可选 · 仅游客受限时回退</span>
         </div>
-        <button id="btnXhsQr" type="button" class="btn btn-sm">扫码登录小红书</button>
+        <div class="st-head-actions">
+          <button id="btnXhsQr" type="button" class="btn btn-sm">扫码登录小红书</button>
+          <button id="btnXhsWindow" type="button" class="btn btn-sm" hidden>打开独立登录窗口</button>
+        </div>
       </section>
 
       <!-- 2 & 3. 平台能力矩阵（通栏）+ 画面 / 转写管线双卡 -->
@@ -919,6 +923,7 @@
         <div id="qrSub" class="qr-sub tnum"></div>
       </div>
       <div class="modal-foot">
+        <button id="btnQrWindow" class="btn" type="button" hidden>改用独立登录窗口</button>
         <button id="btnRefreshQr" class="btn" type="button">重新生成</button>
         <button id="btnCloseQr" class="btn btn-primary" type="button">关闭</button>
       </div>

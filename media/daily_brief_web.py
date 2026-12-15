@@ -36,7 +36,7 @@ DEFAULT_RSS_FEEDS = (
     "IT之家 https://www.ithome.com/rss/",
     "少数派 https://sspai.com/feed",
     "Solidot https://www.solidot.org/index.rss",
-    "极客公园 https://www.geekpark.net/rss",
+    "机核 https://www.gcores.com/rss",
     "Hacker News https://hnrss.org/frontpage",
 )
 

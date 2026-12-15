@@ -242,14 +242,16 @@ class Dashboard(unittest.IsolatedAsyncioTestCase):
         foreground = AsyncMock(return_value=NS(status_code=200))
         ui = webui.WebUI(plugin, foreground=foreground)
         ui.register()
-        self.assertEqual(len(registered), 50)
+        route_count = len(ui.routes)
+        self.assertGreaterEqual(route_count, 57)
+        self.assertEqual(len(registered), route_count)
         with patch.object(webui, "error_response", lambda message, status_code: NS(status_code=status_code)), \
                 patch.object(webui, "request", NS()) as request:
             for username, scope, status in (("", None, 401), ("admin", "other", 403), ("admin", webui.PLUGIN, 200)):
                 request.username, request.plugin_name = username, scope
                 observed = [(await handler()).status_code for _, handler, *_ in registered]
-                self.assertEqual(observed, [status] * 50)
-            self.assertEqual(foreground.await_count, 50)
+                self.assertEqual(observed, [status] * route_count)
+            self.assertEqual(foreground.await_count, route_count)
             stale = registered[0][1]
             ui.unregister()
             self.assertEqual(registered, [])

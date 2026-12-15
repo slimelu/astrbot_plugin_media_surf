@@ -1619,6 +1619,7 @@
   async function loadDouyin() {
     const d = await apiGet("douyin/overview");
     state.douyin = d;
+    $("btnDyWindow").hidden = !d.desktop_available;
     $("dySummary").innerHTML = d.available ? douyinSummary(d, false) : "";
     $("dySummary").hidden = !d.available;
 
@@ -5074,9 +5075,10 @@
   }
 
   function renderXhsLogin(status) {
+    $("btnXhsWindow").hidden = !status?.desktop_available;
     $("xhsLoginDot").classList.toggle("is-ok", Boolean(status?.logged_in));
     $("xhsLoginState").textContent = !status ? "状态未知" : !status.logged_in ? "未登录" :
-      status.mode === "memory" ? "已登录 · 仅本次运行" : "已登录 · 本机加密保存";
+      (status.storage_mode || status.mode) === "memory" ? "已登录 · 仅本次运行" : "已登录 · 本机加密保存";
   }
 
   async function loadMediaStage() {
@@ -5255,20 +5257,25 @@
     $("qrFrame").textContent = "";
   }
 
-  async function openQrModal(mode) {
+  async function openQrModal(mode, headed = false) {
     if (state.qr.open) closeQrModal();
     const [title, app, path] = qrSites[mode];
     const browser = mode === "douyin" || mode === "xhs";
     const attempt = browser ? String(Date.now()) + "-" + Math.floor(Math.random() * 1e9) : "";
-    const qr = state.qr = { open: true, mode, path, attempt, phase: "loading" };
+    const qr = state.qr = { open: true, mode, path, attempt, headed, phase: "loading" };
     $("qrModal").hidden = false;
-    $("qrModalTitle").textContent = title;
+    $("qrModalTitle").textContent = headed ? app + "独立窗口登录" : title;
+    $("qrModal").querySelector(".modal-qr").classList.toggle("is-window", headed);
+    $("qrFrame").hidden = headed;
+    $("btnQrWindow").hidden = true;
+    $("btnRefreshQr").hidden = headed;
+    $("btnCloseQr").textContent = headed ? "取消并关闭窗口" : "关闭";
     setQrStep(1);
     $("qrFrame").textContent = "生成二维码中…";
-    $("qrMsg").textContent = "正在申请登录二维码…";
-    $("qrSub").textContent = "请使用" + app + " App 扫一扫";
+    $("qrMsg").textContent = headed ? "正在本机打开独立登录窗口…" : "正在申请登录二维码…";
+    $("qrSub").textContent = headed ? "请在 5 分钟内完成登录" : "请使用" + app + " App 扫一扫";
     try {
-      const res = await apiPost(path + "start", attempt ? { attempt } : {});
+      const res = await apiPost(path + "start", attempt ? { attempt, mode: headed ? "window" : "qr" } : {});
       if (!qr.open) return cancelBrowserQr(qr);
       updateQr(qr, res);
     } catch (err) {
@@ -5276,6 +5283,12 @@
       cancelBrowserQr(qr);
       stopQrTimers();
       $("qrFrame").innerHTML = '<span class="st-qr-err">' + esc(err?.message || "获取失败") + '</span>';
+      if (headed) {
+        $("qrMsg").textContent = err?.message || "无法打开独立登录窗口";
+        $("qrSub").textContent = "";
+        $("btnCloseQr").textContent = "关闭";
+        return;
+      }
       $("qrMsg").textContent = "无法获取二维码";
       $("qrSub").textContent = "请点击「重新生成」重试";
     }
@@ -5286,6 +5299,7 @@
     if (["success", "confirmed", "ok"].includes(phase)) {
       qr.phase = "success";
       stopQrTimers();
+      $("btnCloseQr").textContent = "关闭";
       setQrStep(3);
       $("qrFrame").textContent = "登录成功";
       const message = qr.mode === "douyin" ? "抖音登录成功，已解除暂停" :
@@ -5304,12 +5318,25 @@
     if (!["starting", "waiting", "scanned", "confirm"].includes(phase)) {
       stopQrTimers();
       qr.phase = phase;
+      $("btnCloseQr").textContent = "关闭";
+      if (qr.headed) {
+        $("qrMsg").textContent = res?.message || "独立窗口登录已结束";
+        $("qrSub").textContent = "";
+        return;
+      }
+      const offerWindow = phase === "captcha_required" && qr.attempt && res?.desktop_available &&
+        !$(qr.mode === "douyin" ? "btnDyWindow" : "btnXhsWindow").hidden;
+      $("btnQrWindow").hidden = !offerWindow;
+      $("btnRefreshQr").hidden = Boolean(offerWindow);
       $("qrFrame").textContent = phase === "captcha_required" ? "请改用桌面浏览器" : "扫码已结束";
       $("qrMsg").textContent = res?.message || (phase === "expired" ? "二维码已过期" : "扫码登录失败");
       $("qrSub").textContent = phase === "captcha_required" ? "" : "请按提示处理后重新生成";
       return;
     }
-    if (phase === "waiting" && qr.phase === "loading") {
+    if (qr.headed) {
+      $("qrMsg").textContent = phase === "starting" ? "正在本机打开独立登录窗口…" :
+        "已在本机打开独立登录窗口，请在弹出的浏览器中扫码并完成验证。登录成功后将自动保存并关闭窗口。";
+    } else if (phase === "waiting" && qr.phase === "loading") {
       const src = rasterImage(res?.qr_data_url);
       if (!src) throw new Error("未拿到有效的二维码图片");
       $("qrFrame").innerHTML = '<img src="' + esc(src) + '" alt="扫码登录二维码" />';
@@ -5881,6 +5908,9 @@
     });
 
     // QR Modal controls
+    $("btnDyWindow").addEventListener("click", () => openQrModal("douyin", true));
+    $("btnXhsWindow").addEventListener("click", () => openQrModal("xhs", true));
+    $("btnQrWindow").addEventListener("click", () => openQrModal(state.qr.mode, true));
     $("btnDyQr").addEventListener("click", () => openQrModal("douyin"));
     $("btnXhsQr").addEventListener("click", () => openQrModal("xhs"));
     window.addEventListener("pagehide", () => { if (state.qr.open) closeQrModal(); });

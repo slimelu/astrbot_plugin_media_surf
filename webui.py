@@ -38,6 +38,7 @@ from .media.core import share_gate
 from .media.media_io import find_ffmpeg
 from .media.public_http import public_target
 from .media.auth.qrlogin import LoginStatus
+from .media.browser_qr import desktop_available
 from .media.core.config import (LEGACY_SWITCHES, MEDIA_BOUNDS, PLATFORMS as PLATFORM_LABELS, PluginConfig, _coerce_int,
                                 _flatten_groups, persona_name, platform_enabled, platform_key, resolve_visual_provider)
 from .media.core.llm_client import CODEX_PORT, OPENCLAW_PORT, is_codex_gateway, is_openclaw_gateway
@@ -189,6 +190,15 @@ def _page(default, maximum=100):
     except ValueError:
         offset = 0
     return limit, offset
+
+
+def _local_dashboard():
+    local = ("127.0.0.1", "::1")
+    return request.client_host in local and all(
+        address.strip() in local
+        for value in request.headers.getlist("x-forwarded-for")
+        for address in value.split(",")
+    )
 
 
 def _query_param(name: str, default: str = "") -> str:
@@ -805,16 +815,25 @@ class WebUI:
         return _ok({"persona_name": name, "account": bili, "surf": surf_data, "tieba": tieba, "clock": clock,
                     "media": media, "providers": providers, "douyin": douyin})
 
-    async def _browser_action(self, site, action):
-        body = await request.json()
-        if (not isinstance(body, dict) or body.keys() - {"attempt"}
+    async def _browser_action(self, site, action, *, start=False):
+        body = await request.json() if await request.body() else {}
+        allowed = {"attempt", "mode"} if start else {"attempt"}
+        if (not isinstance(body, dict) or body.keys() - allowed
                 or not isinstance(body.get("attempt", ""), str)
                 or not re.fullmatch(r"[0-9-]{0,48}", body.get("attempt", ""))):
             return error_response("扫码请求无效", status_code=400)
-        return _ok(await action(site, body.get("attempt", "")), no_store=True)
+        attempt = body.get("attempt", "")
+        if not start:
+            return _ok(await action(site, attempt), no_store=True)
+        mode = body.get("mode", _query_param("mode", "qr"))
+        if mode not in ("qr", "window"):
+            return error_response("登录方式无效", status_code=400)
+        if mode == "window" and not _local_dashboard():
+            return error_response("请在 AstrBot 本机通过回环地址打开独立登录窗口", status_code=403)
+        return _ok(await action(site, attempt, mode=mode), no_store=True)
 
     async def douyin_qr_start(self):
-        return await self._browser_action("douyin", self.plugin.browser_qr.start)
+        return await self._browser_action("douyin", self.plugin.browser_qr.start, start=True)
 
     async def douyin_qr_poll(self):
         return _ok(self.plugin.browser_qr.poll("douyin", _query_param("attempt")), no_store=True)
@@ -823,7 +842,7 @@ class WebUI:
         return await self._browser_action("douyin", self.plugin.browser_qr.cancel)
 
     async def xhs_qr_start(self):
-        return await self._browser_action("xhs", self.plugin.browser_qr.start)
+        return await self._browser_action("xhs", self.plugin.browser_qr.start, start=True)
 
     async def xhs_qr_poll(self):
         return _ok(self.plugin.browser_qr.poll("xhs", _query_param("attempt")), no_store=True)
@@ -835,8 +854,9 @@ class WebUI:
         return _ok(self.plugin.browser_qr.status(), no_store=True)
 
     async def douyin_overview(self):
-        return _ok(await finish_thread(self._douyin_snapshot, True, hot_only=_query_param("hot_only") == "1"),
-                   no_store=True)
+        data = await finish_thread(self._douyin_snapshot, True, hot_only=_query_param("hot_only") == "1")
+        data["desktop_available"] = _local_dashboard() and desktop_available()
+        return _ok(data, no_store=True)
 
     async def douyin_unpause(self):
         if await request.json() != {}:
@@ -1348,6 +1368,7 @@ class WebUI:
         else:
             check("douyin", "抖音登录", "warn" if status else "info", "待扫码" if status else "暂无状态")
         xhs = self.plugin.browser_qr.status()
+        xhs["desktop_available"] = xhs["desktop_available"] and _local_dashboard()
         check("xhs", "小红书登录", "ok" if xhs["logged_in"] else "info",
               "本地登录资料可用，未联网验证" if xhs["logged_in"] else "可选，仅游客受限时使用")
         return _ok({"checks": checks, "xhs": xhs}, no_store=True)

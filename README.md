@@ -6,7 +6,7 @@
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-4.30%2B-5865F2?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Release](https://img.shields.io/badge/Release-v3.2.0-10B981?style=flat-square)](https://github.com/slimelu/astrbot_plugin_media_surf/releases)
+[![Release](https://img.shields.io/badge/Release-v3.2.1-10B981?style=flat-square)](https://github.com/slimelu/astrbot_plugin_media_surf/releases)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
 [核心亮点](#-核心亮点一览) · [系统架构](#-系统架构) · [快速安装](#-3-分钟快速安装与配置) · [WebUI 预览](#-界面预览) · [安全边界](#-安全与隐私边界) · [FAQ](#-常见问题-faq)
@@ -142,7 +142,7 @@ python -m pip install -r data/plugins/astrbot_plugin_media_surf/requirements.txt
 
 ### 旧版数据迁移
 
-[`tools/migrate.py`](tools/migrate.py) 用于离线迁移旧 `dsh_media`（含 `astrbot_plugin_dsh_media`）的数据目录与配置，也支持合并旧版 B 站和贴吧两个插件的数据。新安装无需运行。
+[`tools/migrate.py`](tools/migrate.py) 用于离线迁移旧版媒体插件（兼容全名与短名）的数据目录与配置，也支持合并旧版 B 站和贴吧两个插件的数据。新安装无需运行。
 
 先备份并停止旧插件及目标插件的写入。在 AstrBot 根目录执行以下命令，将演练结果写入 `data` 目录外的空目录和新配置文件。
 
@@ -158,7 +158,7 @@ python data/plugins/astrbot_plugin_media_surf/tools/migrate.py --host-data data 
 3. **避让同类插件**：若已安装其他平台解析插件，在 **链接解析 → 跳过这些平台** 勾选对应平台即可和平共处。
 4. **按需解锁冲浪与主动分享**：
    - 先在 **使用范围与主人会话** 填写完整的私聊会话标识（UMO）；
-   - 在工作台对应页签完成扫码登录（抖音定时冲浪需在宿主根目录执行 `python data/plugins/astrbot_plugin_media_surf/media/douyin_surf/login.py`）；
+   - 在工作台对应页签完成扫码登录。在有桌面的 AstrBot 主机上通过回环地址访问 WebUI 时，可一键打开抖音或小红书独立登录窗口，登录成功后自动保存并关窗。
    - 最后按需开启对应平台的定时浏览与分享开关。
 
 > **常用快捷指令**（前缀跟随 AstrBot 设置）：`/简报`（别名：早报 / 热榜 / 新闻）、`/读图 <图片链接>`、`/B站登录`、`/B站登出`、`/tieba`；聊天中直接说「帮我回看刚才视频 01:10 到 01:30」即可触发局部重看。
