@@ -435,6 +435,16 @@ class BilibiliEvidence:
         finally:
             self._active.discard(task)
 
+    def _transcript_pending(self, record):
+        visual = record.get("visual") or {}
+        if record.get("transcript_pending") or visual.get("transcript_pending"):
+            return True
+        # The shared pipeline can finish ASR after returning a snapshot without a pending flag.
+        # Only its own cache gets that update. Let the next read pick it up.
+        return (record.get("evidence_level") == "visual_only" and not visual.get("transcript")
+                and visual.get("route") != "videoshot"
+                and getattr(self.services.config, "discussion_allow_audio_asr", False))
+
     async def read_video(self, reference: str, umo: str = "", *, scope: str = "", event=None,
                          detail: bool = False, strategy="always_visual", force_visual=False,
                          frame_limit=None, max_duration=None, surf=False, storyboard_path=None) -> dict[str, Any]:
@@ -523,6 +533,7 @@ class BilibiliEvidence:
             await self._run_active(self.discussion.prepare_text(record, umo=umo))
         record["visual_umo"] = umo
         if (use_recent and scope and record.get("basis") not in {"metadata_only", "unavailable"}
+                and not self._transcript_pending(record)
                 and not (self._closed or self.discussion.closed)):
             self._recent[recent_key] = (time.monotonic(), record)
             if len(self._recent) > 30:
@@ -659,7 +670,7 @@ class BilibiliEvidence:
         }
         if storyboard_path is not None:
             record["official_summary"] = summary_text
-        if cache_key and cid and evidence_level != "metadata_only":
+        if cache_key and cid and evidence_level != "metadata_only" and not self._transcript_pending(record):
             # Share only source evidence. Conversation notes and file paths belong to the caller.
             shared = deepcopy(record)
             shared.pop("_video_scope")

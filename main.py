@@ -11,6 +11,7 @@ from datetime import datetime
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing
 from functools import wraps
+from pathlib import Path
 from weakref import WeakSet
 
 from astrbot.api import logger
@@ -18,7 +19,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.provider.register import llm_tools
-from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+from astrbot.core.utils.astrbot_path import get_astrbot_config_path, get_astrbot_data_path
 from mcp.types import CallToolResult
 
 from .media.bili_surf.service import BiliSurf
@@ -38,12 +39,50 @@ from .media.parsing import card_unpacker
 from .media.services import MediaSurfServices
 from .media.tieba_dive.service import TiebaDive
 from .media.tools import register_ai_tools
-from .media.tools.owner_documents import OwnerDocumentIngress
+from .media.tools.registry import OWNER_DOCUMENT_TOOLS
 from .media.tools.vision_url import ImageUrlReader
 from .media.tools.wechat_read import read_wechat_article
 from .media.tools.xhs_read import read_xiaohongshu
 from .media.tools.zhihu_read import read_zhihu
 from .webui import WebUI
+
+
+def _legacy_settings(path):
+    # AstrBot 4.30 imports main before pruning keys missing from the new schema.
+    # Retain only settings which need moving, never the entire on-disk config.
+    if not path.is_file():
+        return {}
+    from .tools.migrate import group_legacy_config
+
+    raw = json.loads(path.read_text("utf-8-sig"))
+    changes = {}
+    for group, values in group_legacy_config(raw).items():
+        if isinstance(values, dict):
+            old = raw[group] if isinstance(raw.get(group), dict) else {}
+            moved = {key: value for key, value in values.items() if old.get(key) != value}
+            if moved:
+                changes[group] = moved
+    return changes
+
+
+_pending_settings = _legacy_settings(
+    Path(get_astrbot_config_path()) / f"{__package__.split('.')[-1]}_config.json"
+) if __package__.startswith("data.plugins.") else {}
+
+
+def _plugin_config(config):
+    if _pending_settings:
+        for group, moved in _pending_settings.items():
+            config.setdefault(group, {}).update(moved)
+        if callable(save := getattr(config, "save_config", None)):
+            save()
+        _pending_settings.clear()
+    # The document tool is opt-in even when the host passes a sparse config.
+    if not isinstance(config.get("discussion"), dict):
+        config["discussion"] = {}
+    discussion = config["discussion"]
+    discussion["enable_owner_documents"] = discussion.get("enable_owner_documents") is True
+    return PluginConfig.from_mapping(config)
 
 
 def _foreground(method):
@@ -81,12 +120,13 @@ class MediaSurfPlugin(Star):
     def __init__(self, context: Context, config: dict) -> None:
         super().__init__(context)
 
-        plugin_config = PluginConfig.from_mapping(config or {})
+        config = config if config is not None else {}
+        plugin_config = _plugin_config(config)
         self._raw_config = config
         data_dir = str(StarTools.get_data_dir("astrbot_plugin_media_surf"))
 
         self._tag = get_logger("MediaSurf", debug_enabled=plugin_config.debug_mode)
-        self._tag.info(f"loading plugin (data_dir={data_dir})")
+        self._tag.info("loading plugin")
 
         self._services = MediaSurfServices(
             config=plugin_config,
@@ -107,7 +147,7 @@ class MediaSurfPlugin(Star):
                                    bili_rows=self.surf.db.material_rows, share_gate=self.share_gate)
         self._webui = WebUI(self, foreground=self.run_foreground)
         self._image_url_reader = ImageUrlReader(context, lambda: self._services.config, self._services.record_media)
-        self._owner_document_ingress = OwnerDocumentIngress(lambda: self._services.config, self._services.record_media)
+        self._owner_document_ingress = None
         self._media_requests: set[asyncio.Task] = set()
         self._rewatch_requests: set[asyncio.Task] = set()
         self._rewatch_gate = asyncio.Lock()
@@ -422,15 +462,32 @@ class MediaSurfPlugin(Star):
 
         event._media_surf_deliver_chart = deliver_result
         event._media_surf_video_request = request
+        try:
+            await companion_bridge.attach_host_videos(self._services, event, request)
+        except Exception as exc:
+            self._tag.debug(f"Video attachment unavailable: {type(exc).__name__}")
         if handles_video(event):
             strip_video_media(request)
-        await self._owner_document_ingress.add_verified_attachment(event, request)
+        config = self._services.config
+        if config.enable_owner_documents:
+            if self._owner_document_ingress is None:
+                from .media.tools.owner_documents import OwnerDocumentIngress
+
+                self._owner_document_ingress = OwnerDocumentIngress(
+                    lambda: self._services.config, self._services.record_media
+                )
+            await self._owner_document_ingress.add_verified_attachment(event, request)
+        else:
+            self._owner_document_ingress = None
+            event._media_surf_owner_document_umo = None
+            event._media_surf_can_read_owner_document = None
         tools = request.func_tool
         if tools:
             from astrbot.core.agent.tool import ToolSet
 
-            config = self._services.config
             disabled = set()
+            if not config.enable_owner_documents:
+                disabled.update(OWNER_DOCUMENT_TOOLS)
             if not config.enable_read_image_url:
                 disabled.add("read_image_url")
             if not config.enable_video_rewatch:
@@ -606,6 +663,10 @@ class MediaSurfPlugin(Star):
                 self._services.record_media("card", platform, "", "card_unpacker", started)
         except Exception as exc:
             self._tag.debug(f"Card materialization failed: {type(exc).__name__}")
+        try:
+            await companion_bridge.prepare_host_videos(self._services, event)
+        except Exception as exc:
+            self._tag.debug(f"Video intake unavailable: {type(exc).__name__}")
 
     @filter.on_llm_request(priority=900_000)
     @_foreground

@@ -8,6 +8,8 @@ from PIL import Image
 
 from astrbot.core.agent.runners import tool_loop_agent_runner as runner
 
+from ..core.llm_client import supports_images
+
 MAX_IMAGE_PIXELS = 24_000_000
 _MAX_ATTACHMENT_BYTES = 512 * 1024
 _MAX_IMAGE_EDGE = 2048
@@ -22,13 +24,17 @@ def supports_tool_images(provider) -> bool:
     Returns:
         Whether the provider accepts images, including legacy unset modalities.
     """
-    current = runner.tool_image_supported.get()
-    if current is not None:
+    capability = getattr(runner, "tool_image_supported", None)
+    if isinstance(capability, bool):
+        return capability
+    getter = getattr(capability, "get", None)
+    try:
+        current = getter() if callable(getter) else None
+    except (LookupError, TypeError):
+        current = None
+    if isinstance(current, bool):
         return current
-    if provider is None:
-        return False
-    modalities = getattr(provider, "provider_config", {}).get("modalities")
-    return not modalities or "image" in modalities
+    return provider is not None and supports_images(provider)
 
 
 def image_content(data: bytes | str) -> ImageContent | None:

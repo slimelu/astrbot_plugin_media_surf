@@ -1,7 +1,6 @@
 """Attest owner uploads for the existing 15-minute MarkItDown MCP tool."""
 
 import asyncio
-import json
 from pathlib import Path
 from time import monotonic
 
@@ -11,15 +10,13 @@ from astrbot.core.agent.tool import ToolSet
 from astrbot.core.message.components import File
 from astrbot.core.utils.astrbot_path import (
     get_astrbot_plugin_data_path,
-    get_astrbot_root,
     get_astrbot_temp_path,
 )
 from astrbot.core.agent.message import TextPart
 
 from ..core.owner import is_owner_private, owner_sessions
 from .owner_attachment import INBOX, TTL, qq_source, stash, wechat_source
-
-OWNER_DOCUMENT_TOOL = "media_surf_read_owner_document"
+from .registry import OWNER_DOCUMENT_TOOLS
 
 
 class OwnerDocumentIngress:
@@ -28,7 +25,6 @@ class OwnerDocumentIngress:
         self._get_config = get_config
         self._record_media = record_media
         self.inbox = Path(get_astrbot_plugin_data_path()) / INBOX
-        self.wechat_bridge = Path(get_astrbot_root()).parent / "WeChatBridge"
 
     def _wechat_document(self, path):
         if not isinstance(path, str) or not path:
@@ -36,20 +32,12 @@ class OwnerDocumentIngress:
         home = Path.home()
         roots = [home / "Documents/xwechat_files", home / "xwechat_files",
                  home / "Documents/WeChat Files"]
-        try:
-            settings = json.loads((self.wechat_bridge / "config.json").read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            settings = {}
-        configured = settings.get("xwechat_files_dir") if isinstance(settings, dict) else None
-        if isinstance(configured, str) and configured.strip():
-            roots.insert(0, self.wechat_bridge / Path(configured.strip()).expanduser())
         for root in roots:
             if document := wechat_source(root, path):
                 return document
         return None
 
     def _active(self, umo):
-        # The customized 4.29.4 dispatcher reads its own registry.
         if hasattr(mcp_client, "active_owner_documents"):
             return mcp_client.active_owner_documents(umo)
         now = monotonic()
@@ -76,7 +64,7 @@ class OwnerDocumentIngress:
         tools = req.func_tool
         if not tools:
             return
-        names = {OWNER_DOCUMENT_TOOL, f"mcp__markitdown-mcp__{OWNER_DOCUMENT_TOOL}"}
+        names = OWNER_DOCUMENT_TOOLS
         tool_name = next((name for name in tools.names() if name in names), None)
         if not tool_name:
             return

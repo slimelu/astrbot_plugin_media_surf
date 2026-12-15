@@ -142,7 +142,7 @@ class PluginConfig:
     enable_forward_video: bool = True
     enable_video_rewatch: bool = True
     enable_read_image_url: bool = True
-    enable_owner_documents: bool = True
+    enable_owner_documents: bool = False
     forward_video_limit: int = 2
     rewatch_ttl_minutes: int = 30
     long_image_slice_height: int = 2000

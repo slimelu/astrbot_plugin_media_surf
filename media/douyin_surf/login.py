@@ -7,11 +7,16 @@ import uuid
 HOME = "https://www.douyin.com/"
 
 
+def _has_cookie_store(profile):
+    default = profile / "Default"
+    return (default / "Network/Cookies").is_file() or (default / "Cookies").is_file()
+
+
 def diagnostics(directory, *, failed=False, reason=""):
     """Only check marker existence. Never open the profile or read credentials."""
     directory = Path(directory)
     profile = directory / "douyin_profile"
-    ready = (profile / "Default/Network/Cookies").is_file()
+    ready = _has_cookie_store(profile)
     paused = failed or (directory / "douyin_paused").exists()
     if failed:
         message = "无法保存暂停状态，请检查数据目录权限。"
@@ -52,7 +57,8 @@ def _cleanup(marker):
 
 
 async def session(directory, *, interactive=False):
-    if not interactive and not (directory / "douyin_profile/Default/Network/Cookies").is_file():
+    directory = Path(directory)
+    if not interactive and not _has_cookie_store(directory / "douyin_profile"):
         return None
     marker = "--media-surf-session=" + uuid.uuid4().hex
     try:

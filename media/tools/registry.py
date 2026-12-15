@@ -16,6 +16,8 @@ from ..video_routes import mark_video_turn, protect_video_reply
 logger = get_logger("MediaSurf/Tools")
 _VIDEO_TOOL_TIMEOUT = 115
 _VIDEO_EVIDENCE_LIMIT = 6000
+OWNER_DOCUMENT_TOOL = "media_surf_read_owner_document"
+OWNER_DOCUMENT_TOOLS = frozenset({OWNER_DOCUMENT_TOOL, f"mcp__markitdown-mcp__{OWNER_DOCUMENT_TOOL}"})
 
 try:  # pragma: no cover - depends on installed AstrBot version
     from astrbot.core.agent.tool import FunctionTool  # type: ignore[import]

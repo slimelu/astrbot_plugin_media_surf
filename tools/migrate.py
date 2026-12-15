@@ -1,19 +1,29 @@
-"""Migrate legacy Bilibili and Tieba data from read-only snapshots."""
+"""Migrate an offline dsh_media installation or the Bilibili + Tieba pair."""
 import argparse
+from collections import defaultdict
 from contextlib import closing
 from datetime import datetime
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from .media.bili_surf.settings import normalize_settings
-from .media.bili_surf.store import COMPLETE, SurfStore, encoded
+ROOT = Path(__file__).resolve().parents[1]
+if __package__ and "." in __package__:
+    from ..media.bili_surf.settings import normalize_settings
+    from ..media.bili_surf.store import COMPLETE, SurfStore, encoded
+else:
+    sys.path.insert(0, str(ROOT))
+    from media.bili_surf.settings import normalize_settings
+    from media.bili_surf.store import COMPLETE, SurfStore, encoded
 
 
+DSH_PLUGINS = ("astrbot_plugin_dsh_media", "dsh_media")
 LEGACY_FILES = ("seen_videos.json", "video_memory.json", "watch_log.json", "taste_profile.json")
 LEGACY_PLUGIN = "astrbot_plugin_bili_scroll"
 TIEBA_PLUGIN = "astrbot_plugin_tieba_dive"
@@ -54,6 +64,39 @@ class SourceChanged(RuntimeError):
 
 def read_json(raw):
     return json.loads(raw.decode("utf-8-sig"))
+
+
+def group_legacy_config(raw):
+    """Move recognized flat keys and case aliases before the host prunes them."""
+    if not isinstance(raw, dict):
+        raise ValueError("expected a plugin configuration object")
+    schema = read_json((ROOT / "_conf_schema.json").read_bytes())
+    result = dict(raw)
+    for section, spec in schema.items():
+        items = spec["items"]
+        keys = {name.lower(): name for name in items}
+        grouped = dict(raw[section]) if isinstance(raw.get(section), dict) else {}
+        for source in (grouped, result):
+            for old in list(source):
+                key = keys.get(old.lower())
+                if not key or (source is grouped and key == old):
+                    continue
+                if source is result and section not in ("general", "discussion", "access", "summary", "search"):
+                    if not (section == "hot_topics" and key == "fallback_proxy"):
+                        continue
+                value = source.pop(old)
+                if key == "enable_owner_documents" and key in grouped:
+                    # 3.1.0 generated two hidden True defaults on a fresh install.
+                    # Preserve a single explicit setting, require opt-in for that pair.
+                    if grouped[key] is True and value is True:
+                        grouped[key] = False
+                    continue
+                # The old schema also populated empty/default aliases.
+                if value is not None and grouped.get(key) in (None, "", [], items[key].get("default")):
+                    grouped[key] = value
+        if grouped:
+            result[section] = grouped
+    return result
 
 
 def source_paths(host_data):
@@ -233,6 +276,19 @@ def import_history(db, seen, memory, watches, actions):
     return canonical.keys() | latest.keys(), active_seen
 
 
+def _verify_search(db, queries):
+    for query, expected in queries.items():
+        offset = 0
+        while expected:
+            hits = db.recall(query=query, limit=200, offset=offset)
+            expected.difference_update((row["bvid"], row["page"]) for row in hits)
+            if len(hits) < 200 or offset >= 1_000_000:
+                break
+            offset += len(hits)
+        if expected:
+            raise ValueError("full-text reconciliation failed")
+
+
 def verify_migration(db, snapshot, cookies, seen, memory, watches, actions, canonical, expected_seen):
     expected = {"seen_videos": seen, "video_memory": memory,
                 "watch_log": {str(i): row for i, row in enumerate(watches)}}
@@ -248,17 +304,19 @@ def verify_migration(db, snapshot, cookies, seen, memory, watches, actions, cano
     if active_seen != expected_seen:
         raise ValueError("seen evidence reconciliation failed")
     memory_rows = {(row[0], row[1]) for row in db.conn.execute("SELECT bvid,page FROM watch_memory")}
-    if memory_rows != canonical or db.conn.execute("SELECT count(*) FROM watch_fts").fetchone()[0] != len(canonical):
+    if memory_rows != canonical:
         raise ValueError("memory reconciliation failed")
+    if getattr(db, "_has_fts5", True) and db.conn.execute("SELECT count(*) FROM watch_fts").fetchone()[0] != len(canonical):
+        raise ValueError("full-text index size mismatch")
+    queries = defaultdict(set)
     for bvid, page in canonical:
-        if not any(row["bvid"] == bvid and row["page"] == page for row in db.recall(query=bvid, limit=200)):
-            raise ValueError("BV full-text reconciliation failed")
+        queries[bvid].add((bvid, page))
     chinese = 0
     for row in db.conn.execute("SELECT bvid,page,title FROM watch_memory ORDER BY watched_at DESC"):
         if match := re.search(r"[\u3400-\u9fff]{2,}", row[2]):
-            if not any((hit["bvid"], hit["page"]) == (row[0], row[1]) for hit in db.recall(query=match[0], limit=200)):
-                raise ValueError("Chinese full-text reconciliation failed")
+            queries[match[0]].add((row[0], row[1]))
             chinese += 1
+    _verify_search(db, queries)
     root = db.data_dir
     if ((root / "watch_log.json").read_bytes() != snapshot["watch_log.json"][1]
             or (root / "taste_profile.json").read_bytes() != snapshot["taste_profile.json"][1]
@@ -273,7 +331,7 @@ def verify_migration(db, snapshot, cookies, seen, memory, watches, actions, cano
             "credentials_match": True, "taste_exact": True, "watch_log_exact": True}
 
 
-def migrate_bili(host_data, destination, target_config, *, dry_run, snapshot=None):
+def _migrate_bili(host_data, destination, target_config, *, dry_run, snapshot=None):
     paths = source_paths(host_data)
     source_dir = paths["seen_videos.json"].parent
     if (destination.is_relative_to(source_dir) or target_config.is_relative_to(source_dir)
@@ -302,7 +360,7 @@ def migrate_bili(host_data, destination, target_config, *, dry_run, snapshot=Non
         current_config = target_config if target_config.is_file() else paths["media_config"]
         if current_config.is_file():
             existing = current_config.read_bytes()
-    config = read_json(existing) if existing else {}
+    config = group_legacy_config(read_json(existing)) if existing else {}
     access = config.setdefault("access", {})
     for field, legacy in (("owner_qq_umo", "OWNER_QQ_UMO"), ("owner_wechat_umo", "OWNER_WECHAT_UMO")):
         existing_owner = (access.get(legacy) or config.get(field) or config.get(legacy)
@@ -414,7 +472,7 @@ def migrate_tieba(host_data, destination, target_config, snapshot):
             raise SourceChanged("Tieba source changed during verification")
         return existing, True
 
-    config = tieba_config(snapshot)
+    config = group_legacy_config({"tieba_dive": tieba_config(snapshot)})["tieba_dive"]
     gallery_files = sorted(name for name in snapshot if name.startswith("drawn_gallery/"))
     with TemporaryDirectory(prefix="tieba-migration-", dir=destination) as folder:
         scratch = Path(folder)
@@ -461,34 +519,144 @@ def migrate_tieba(host_data, destination, target_config, snapshot):
     return result, False
 
 
-def migrate(host_data, destination, target_config, *, dry_run=False):
-    host_data, destination, target_config = (Path(path).resolve() for path in (host_data, destination, target_config))
-    for plugin in (LEGACY_PLUGIN, TIEBA_PLUGIN):
-        source_dir = (host_data / "plugin_data" / plugin).resolve()
-        source_config = (host_data / "config" / f"{plugin}_config.json").resolve()
-        if (destination.is_relative_to(source_dir) or source_dir.is_relative_to(destination)
-                or target_config.is_relative_to(source_dir) or target_config == source_config):
-            raise ValueError("migration would write to the source")
-    if dry_run and (destination.is_relative_to(host_data) or target_config.is_relative_to(host_data)):
-        raise ValueError("dry run destination must be outside the host data tree")
-    bili_before = fingerprint(source_paths(host_data)) if dry_run else None
+def _migrate_pair(host_data, destination, target_config, *, dry_run):
+    bili_before = fingerprint(source_paths(host_data))
     snapshot = fingerprint(tieba_sources(host_data))
     for name in ("config", TIEBA_DB, *TIEBA_FILES):
         if snapshot[name][0] is None:
             raise FileNotFoundError("legacy Tieba data is incomplete")
     tieba_config(snapshot)
     previous_tieba_migration(destination / "tieba_dive", target_config)
-    bili = migrate_bili(host_data, destination, target_config, dry_run=dry_run, snapshot=bili_before)
+    bili = _migrate_bili(host_data, destination, target_config, dry_run=dry_run, snapshot=bili_before)
     tieba, already_migrated = migrate_tieba(host_data, destination, target_config, snapshot)
-    if bili_before is not None:
-        current = fingerprint(source_paths(host_data))
-        if any(entry[0] != current[key][0] for key, entry in bili_before.items()):
-            raise SourceChanged("Bilibili source changed during dual-source verification")
+    current = fingerprint(source_paths(host_data))
+    if any(entry[0] != current[key][0] for key, entry in bili_before.items()):
+        raise SourceChanged("Bilibili source changed during dual-source verification")
     bili_migrated = bili.pop("already_migrated", False)
     result = {**bili, "tieba": tieba}
     if bili_migrated and already_migrated:
         result["already_migrated"] = True
     return result
+
+
+def _tree(directory):
+    """Compare regular files without loading whole browser profiles into memory."""
+    result = {}
+    for path in directory.rglob("*"):
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError("linked migration entry")
+        name = path.relative_to(directory)
+        if path.is_dir():
+            result[name] = None
+        elif path.is_file():
+            with path.open("rb") as stream:
+                result[name] = file_digest(stream, "sha256").digest()
+        else:
+            raise ValueError("unsupported migration entry")
+    return result
+
+
+def _migrate_dsh(source, config, destination, target_config):
+    if not source.is_dir() or not config.is_file():
+        raise FileNotFoundError("legacy media data or configuration missing")
+    before = _tree(source)
+    original = config.read_bytes()
+    old = read_json(original)
+    settings = group_legacy_config(old)
+    result = {"source_unchanged": True, "source_files": sum(v is not None for v in before.values())}
+    if target_config.exists() or any(destination.iterdir()):
+        if target_config.is_file() and read_json(target_config.read_bytes()) == settings and _tree(destination) == before:
+            return {**result, "already_migrated": True}
+        raise FileExistsError("media destination already contains different data")
+    shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=True)
+    replace_bytes(target_config, original if old == settings else encoded(settings).encode())
+    if _tree(destination) != before or read_json(target_config.read_bytes()) != settings:
+        raise ValueError("media snapshot reconciliation failed")
+    if _tree(source) != before or config.read_bytes() != original:
+        raise SourceChanged("media source changed during migration")
+    return result
+
+
+def _staged(host_data, destination, target_config, *, dry_run, bili_only=False, snapshot=None):
+    host_data, destination, target_config = (Path(path).resolve() for path in (host_data, destination, target_config))
+    dsh_dirs, dsh_configs = [], []
+    for plugin in (LEGACY_PLUGIN, TIEBA_PLUGIN, *DSH_PLUGINS):
+        source_dir = (host_data / "plugin_data" / plugin).resolve()
+        source_config = (host_data / "config" / f"{plugin}_config.json").resolve()
+        if (destination.is_relative_to(source_dir) or source_dir.is_relative_to(destination)
+                or source_config.is_relative_to(destination) or target_config.is_relative_to(source_dir)
+                or target_config == source_config):
+            raise ValueError("migration would write to the source")
+        if plugin in DSH_PLUGINS:
+            if source_dir.exists():
+                dsh_dirs.append(source_dir)
+            if source_config.exists():
+                dsh_configs.append(source_config)
+    if dry_run and (destination.is_relative_to(host_data) or target_config.is_relative_to(host_data)):
+        raise ValueError("dry run destination must be outside the host data tree")
+    if target_config.is_relative_to(destination) or destination.is_relative_to(target_config):
+        raise ValueError("use separate plugin data and config paths")
+    if not bili_only and (dsh_dirs or dsh_configs):
+        if not (dsh_dirs and dsh_configs):
+            raise FileNotFoundError("incomplete legacy media source")
+        if len(dsh_dirs) > 1 or len(dsh_configs) > 1:
+            raise ValueError("multiple legacy media sources")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    target_config.parent.mkdir(parents=True, exist_ok=True)
+    with (TemporaryDirectory(prefix=".migration-", dir=destination.parent) as work,
+          TemporaryDirectory(prefix=".migration-", dir=target_config.parent) as settings):
+        pending = Path(work) / "data"
+        # Keep the previous tree outside automatic cleanup until the swap or
+        # rollback succeeds, even when a second filesystem operation fails.
+        backup = Path(work).with_suffix(".previous")
+        config = Path(settings) / "config.json"
+        previous = _tree(destination) if destination.exists() else None
+        previous_config = target_config.read_bytes() if target_config.exists() else None
+        if previous is not None:
+            shutil.copytree(destination, pending, symlinks=True)
+        else:
+            pending.mkdir()
+        if previous_config is not None:
+            replace_bytes(config, previous_config)
+        if bili_only:
+            result = _migrate_bili(host_data, pending, config, dry_run=dry_run, snapshot=snapshot)
+        elif dsh_dirs:
+            result = _migrate_dsh(dsh_dirs[0], dsh_configs[0], pending, config)
+        else:
+            result = _migrate_pair(host_data, pending, config, dry_run=dry_run)
+        if result.get("already_migrated"):
+            return result
+        if (previous != (_tree(destination) if destination.exists() else None)
+                or previous_config != (target_config.read_bytes() if target_config.exists() else None)):
+            raise SourceChanged("destination changed during migration")
+        # Each rename stays on the target filesystem. If the config swap fails,
+        # undo the directory swap before disposing of the staging area.
+        if previous is not None:
+            os.replace(destination, backup)
+        try:
+            os.replace(pending, destination)
+            try:
+                os.replace(config, target_config)
+            except BaseException:
+                os.replace(destination, pending)
+                raise
+        except BaseException:
+            if previous is not None:
+                os.replace(backup, destination)
+            raise
+        if previous is not None:
+            os.replace(backup, Path(work) / "previous")
+        return result
+
+
+def migrate_bili(host_data, destination, target_config, *, dry_run, snapshot=None):
+    return _staged(host_data, destination, target_config, dry_run=dry_run, bili_only=True, snapshot=snapshot)
+
+
+def migrate(host_data, destination, target_config, *, dry_run=False):
+    return _staged(host_data, destination, target_config, dry_run=dry_run)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

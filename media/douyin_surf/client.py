@@ -48,23 +48,33 @@ def check_headers(r):
 
 
 def check_json(d):
+    _check_status(d, envelope=True)
+
+
+def _check_status(d, *, envelope=False):
     if isinstance(d, list):
         for sub in d:
-            check_json(sub)
+            _check_status(sub)
     if not isinstance(d, dict):
         return
+    failed = d.get("status_code", d.get("error_code", 0)) not in (0, "0", None)
     for k, v in d.items():
         if k in ("is_login", "is_logged_in", "login_status") and v in (False, "0", "false", "logout"):
             raise Stop("logout")
         if k in ("login_required", "need_login", "need_verify", "need_captcha",
                  "verify_required", "verify_url", "verify_center_decision_conf",
-                 "captcha", "verify_info", "verify_data") and v:
+                 "captcha", "verify_info", "verify_data") and v and v not in ("0", "false"):
             raise Stop("verification")
-        if k in ("status_msg", "message", "error", "error_msg", "redirect_url",
-                 "description", "status_message", "type", "reason", "err_msg") and isinstance(v, str) and RISK.search(v):
+        # Generic description/message fields also occur in successful video and author records.
+        diagnostic = k in ("status_msg", "error", "error_msg", "redirect_url", "status_message", "err_msg")
+        if (envelope or failed) and "aweme_id" not in d and k in ("message", "type", "reason"):
+            diagnostic = True
+        if failed and k == "description" and "aweme_id" not in d:
+            diagnostic = True
+        if diagnostic and isinstance(v, str) and RISK.search(v):
             raise Stop("challenge-or-login")
         if isinstance(v, (list, dict)):
-            check_json(v)
+            _check_status(v, envelope=k in ("error", "status"))
 
 
 def request_parts(kind, cookies, ua, keyword="猫咪"):

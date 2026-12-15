@@ -146,7 +146,7 @@ async def test_pausing_all_shares_stops_pending_delivery_before_reservation(tmp_
 
 
 def test_upgrade_preserves_manual_schedule_custom_values_and_opt_out():
-    from astrbot_plugin_media_surf.migrate import legacy_settings
+    from astrbot_plugin_media_surf.tools.migrate import legacy_settings
 
     current = {"schedule_mode": "manual", "manual_times": "18:45", "strategy": "subtitle_only",
                "pm_enabled": False, "chat_topics": False, "watchlist_callback_enabled": False,

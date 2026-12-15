@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import tempfile
@@ -16,7 +15,10 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 from uuid import uuid4
 
+from .access.control import is_auto_read_allowed
+from .core.host_bridge import find_star
 from .core.tasks import finish_thread
+from .public_http import anonymous_session, bounded_chunks, public_target
 from .video_routes import MAX_VIDEO_BYTES, VideoPipeline, render_evidence, strip_video_media
 
 logger = logging.getLogger(__name__)
@@ -73,22 +75,6 @@ def _video_enabled(services):
             and (services.config.enable_video_visual_understanding or services.config.discussion_allow_audio_asr))
 
 
-def _wechat_data_roots():
-    home = Path.home()
-    roots = [home / "Documents/xwechat_files", home / "xwechat_files"]
-    # Read only the bridge's location settings, which also cover relocated WeChat data.
-    config_path = Path(__file__).resolve().parents[5] / "WeChatBridge" / "config.json"
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8-sig"))
-        configured = config.get("xwechat_files_dir")
-        if configured:
-            roots.append(Path(configured))
-        account = config.get("account_folder")
-    except (OSError, ValueError, AttributeError, TypeError):
-        account = None
-    return roots, account
-
-
 def wechat_video_path(event, value, *, quoted=False):
     """Check a direct or quoted attachment attested by this bridge event."""
     if _platform(event) not in _WECHAT_PLATFORMS:
@@ -120,9 +106,9 @@ def wechat_video_path(event, value, *, quoted=False):
                 or not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", path.parent.name)):
             return None
         account = path.parents[3]
-        roots, selected = _wechat_data_roots()
-        if (account.name.startswith("wxid_") and (not selected or account.name == selected)
-                and (account / "db_storage").is_dir()
+        home = Path.home()
+        roots = (home / "Documents/xwechat_files", home / "xwechat_files")
+        if (account.name.startswith("wxid_") and (account / "db_storage").is_dir()
                 and any(account.parent == root.resolve() for root in roots)):
             return path
     except (OSError, ValueError, RuntimeError):
@@ -150,6 +136,113 @@ def _video_pipeline(services):
     return VideoPipeline(services.astrbot_context, cache=services.video_cache, config=lambda: services.config)
 
 
+def _host_locator(part, *, forwarded):
+    """Forward nodes may only supply public URLs. Limit local files to host-owned attachments."""
+    from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+    for field in ("url", "path", "file"):
+        value = part.get(field) if isinstance(part, Mapping) else getattr(part, field, None)
+        if not isinstance(value, str) or not value or len(value) > 16384:
+            continue
+        try:
+            if value.startswith(("https://", "http://")):
+                public_target(value)
+                return value
+            if forwarded or isinstance(part, Mapping) or field == "url":
+                continue
+            path = Path(value)
+            if (path.is_absolute() and not value.startswith(("\\", "//"))
+                    and path.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"}
+                    and path.parent == Path(get_astrbot_temp_path()).resolve()
+                    and path.resolve(strict=True) == path and path.is_file()
+                    and 0 < path.stat().st_size <= MAX_VIDEO_BYTES):
+                return path
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return None
+
+
+async def _fetch_public_video(locator, *, maximum_bytes):
+    async with anonymous_session().get(public_target(locator), allow_redirects=False) as response:
+        if response.status != 200:
+            raise ValueError("video unavailable")
+        data = bytearray()
+        async for chunk in bounded_chunks(response, maximum_bytes):
+            data.extend(chunk)
+        return data
+
+
+def _host_allowed(services, event):
+    origin = getattr(event, "unified_msg_origin", "")
+    return (origin and _video_enabled(services) and is_auto_read_allowed(origin, config=services.config)
+            and not getattr(event, "_media_surf_companion_video", False))
+
+
+async def prepare_host_videos(services, event):
+    """Let stock AstrBot see forward-only turns before its empty-message check."""
+    from .parsing.card_unpacker import event_videos
+
+    if not _host_allowed(services, event):
+        return
+    direct, forwarded = await event_videos(event, services.config)
+    if not (direct or forwarded) or await find_star(services.astrbot_context, "astrbot_plugin_private_companion"):
+        return
+    sources = {}
+    for is_forward, parts, limit in ((False, direct, 2), (True, forwarded, services.config.forward_video_limit)):
+        count = 0
+        for part in parts:
+            locator = _host_locator(part, forwarded=is_forward)
+            if locator and locator not in sources:
+                sources[locator] = is_forward
+                count += 1
+                if count >= limit:
+                    break
+    if not sources:
+        return
+    event._media_surf_host_videos = sources
+    if not str(getattr(event, "message_str", "") or "").strip():
+        event.message_str = VIDEO_PLACEHOLDER
+        event.message_obj.message_str = VIDEO_PLACEHOLDER
+
+
+async def attach_host_videos(services, event, request):
+    """Run the existing evidence pipeline only for an awakened, allowed host request."""
+    from astrbot.core.agent.message import TextPart
+
+    sources = getattr(event, "_media_surf_host_videos", None)
+    if not sources or not _host_allowed(services, event):
+        return
+    event._media_surf_host_videos = None
+    origin = event.unified_msg_origin
+    parts = request.extra_user_content_parts
+    if False in sources.values():
+        parts[:] = [p for p in parts if not getattr(p, "text", "").startswith("[Video Attachment: ")]
+    async with asyncio.timeout(services.config.processing_timeout):
+        for locator, forwarded in sources.items():
+            if not _host_allowed(services, event) or origin != event.unified_msg_origin:
+                break
+            if forwarded and not services.config.enable_forward_video:
+                continue
+            title = "合并转发视频" if forwarded else "聊天视频"
+            try:
+                if isinstance(locator, Path):
+                    started = time.monotonic()
+                    result = await _video_pipeline(services).describe(
+                        locator, event=event, allow_visual=services.config.enable_video_visual_understanding,
+                        allow_audio=services.config.discussion_allow_audio_asr, max_chars=2400,
+                    )
+                    _record_media(services, event, title, result, started)
+                    evidence = render_evidence(result)
+                else:
+                    evidence = await _read_forward_video(services, event, locator, _fetch_public_video,
+                                                         forwarded=forwarded)
+            except Exception as error:
+                logger.info("Host video unavailable (%s)", type(error).__name__)
+                continue
+            if evidence and _host_allowed(services, event) and origin == event.unified_msg_origin:
+                parts.append(TextPart(text=f"[{title}资料]\n{evidence}").mark_as_temp())
+
+
 def _record_media(services, event, title, result, started_at, *, detail=False):
     recorder = getattr(services, "record_media", None)
     if callable(recorder) and (result.get("text") or result.get("transcript")):
@@ -172,7 +265,7 @@ async def _describe_forward_video(event, locator):
     return await _read_forward_video(services, event, locator, fetch_placeholder_ref_video_bytes)
 
 
-async def _read_forward_video(services, event, locator, fetch):
+async def _read_forward_video(services, event, locator, fetch, *, forwarded=True):
     started_at = time.monotonic()
     pipeline = _video_pipeline(services)
     options = {"event": event, "allow_visual": services.config.enable_video_visual_understanding,
@@ -197,7 +290,9 @@ async def _read_forward_video(services, event, locator, fetch):
     result = await pipeline.describe(None, source_key=key, load=load, **options)
     if not (result.get("text") or result.get("transcript")):
         return ""
-    _record_media(services, event, "合并转发视频", result, started_at)
+    _record_media(services, event, "合并转发视频" if forwarded else "聊天视频", result, started_at)
+    if not forwarded:
+        return render_evidence(result)[:2400]
     return render_evidence({**result, "text": result.get("text", "")[:135],
                             "transcript": result.get("transcript", "")[:76]})
 

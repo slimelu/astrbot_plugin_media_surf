@@ -4,14 +4,14 @@
     "persona_id": {"type": "string", "default": "", "_special": "select_persona", "description": "AstrBot 人设", "hint": "仅 AstrBot 人设模式生效，留空跟随全局默认人设。"},
     "custom_prompt": {"type": "text", "default": "", "description": "自定义人设", "hint": "仅自定义模式生效，最多 2000 字。", "maxLength": 2000}
   }},
-  "discussion": {"type": "object", "description": "链接解析 · 默认全部开启", "items": {
+  "discussion": {"type": "object", "description": "链接解析与附件", "items": {
     "disabled_platforms": {"type": "list", "default": [], "description": "跳过这些平台", "options": ["B站", "小红书", "抖音", "快手", "视频号", "公众号", "知乎", "微博", "贴吧", "YouTube", "TikTok", "X", "Reddit"], "render_type": "checkbox", "hint": "默认自动解析所有已支持平台；仅当你装了其他同类解析插件产生重复回复时，在此勾选避让即可。"},
     "enable_card_unpacker": {"type": "bool", "default": true, "invisible": true},
     "enable_forward_video": {"type": "bool", "default": true, "invisible": true},
     "enable_video_rewatch": {"type": "bool", "default": true, "invisible": true},
     "enable_read_image_url": {"type": "bool", "default": true, "invisible": true},
     "image_caption_group_ids": {"type": "list", "default": [], "invisible": true},
-    "enable_owner_documents": {"type": "bool", "default": true, "invisible": true},
+    "enable_owner_documents": {"type": "bool", "default": false, "description": "允许读取主人私聊文档", "hint": "仅在配置主人会话并接入相应文档工具后生效。"},
     "forward_video_limit": {"type": "int", "default": 2, "invisible": true},
     "rewatch_ttl_minutes": {"type": "int", "default": 30, "invisible": true},
     "long_image_slice_height": {"type": "int", "default": 2000, "invisible": true},
@@ -34,9 +34,7 @@
     "access_mode": {"type": "string", "default": "blacklist", "description": "群聊访问模式", "options": ["blacklist", "whitelist"], "hint": "blacklist 表示排除列表中的群，whitelist 表示只允许列表中的群。列表为空时不限制。"},
     "group_list": {"type": "string", "default": "", "description": "群号或群聊会话列表", "hint": "多项用英文逗号分隔。只作用于群聊。"},
     "owner_qq_umo": {"type": "string", "default": "", "description": "主人私聊会话（QQ 或其他平台）", "hint": "需要主动分享或主人指令时再填。示例 qq:FriendMessage:用户号。"},
-    "owner_wechat_umo": {"type": "string", "default": "", "description": "主人微信私聊会话", "hint": "可留空。填入 AstrBot 中对应的完整私聊会话标识。"},
-    "OWNER_QQ_UMO": {"type": "string", "default": "", "invisible": true},
-    "OWNER_WECHAT_UMO": {"type": "string", "default": "", "invisible": true}
+    "owner_wechat_umo": {"type": "string", "default": "", "description": "主人微信私聊会话", "hint": "可留空。填入 AstrBot 中对应的完整私聊会话标识。"}
   }},
   "general": {"type": "object", "description": "模型 · 留空跟随 AstrBot", "items": {
     "video_visual_provider_id": {"type": "string", "default": "", "description": "视频理解模型", "hint": "留空时依次尝试宿主识图模型、当前会话和默认模型。纯文本模型使用已有字幕或正文。"},
@@ -120,8 +118,7 @@
     "explore_seeds": {"type": "list", "default": [], "invisible": true},
     "blocked_words": {"type": "list", "default": [], "invisible": true},
     "blocked_uids": {"type": "list", "default": [], "invisible": true},
-    "extra_prompt": {"type": "string", "default": "", "invisible": true},
-    "OWNER_UMO": {"type": "string", "default": "", "invisible": true}
+    "extra_prompt": {"type": "string", "default": "", "invisible": true}
   }},
   "douyin_surf": {"type": "object", "description": "抖音冲浪", "items": {
     "enabled": {"type": "bool", "default": false, "description": "定时浏览抖音", "hint": "可选，需要独立浏览器登录。关闭不影响普通分享链接的公开内容解析。"},
@@ -172,11 +169,7 @@
     "ENABLE_SIGN": {"type": "bool", "default": false, "description": "允许自动签到"},
     "ENABLE_LIKE": {"type": "bool", "default": false, "description": "允许自动点赞"},
     "ENABLE_REPLY": {"type": "bool", "default": false, "description": "允许自动回复帖子和通知"},
-    "share_enabled": {"type": "bool", "default": false, "description": "允许主动私聊推荐帖子"},
-    "owner_qq_umo": {"type": "string", "default": "", "invisible": true},
-    "owner_wechat_umo": {"type": "string", "default": "", "invisible": true},
-    "provider_id": {"type": "string", "default": "", "invisible": true},
-    "bars": {"type": "list", "default": [], "invisible": true}
+    "share_enabled": {"type": "bool", "default": false, "description": "允许主动私聊推荐帖子"}
   }},
   "hot_topics": {"type": "object", "description": "热点简报与外站访问", "items": {
     "enabled": {"type": "bool", "default": false, "description": "定时整理热榜与简报"},
@@ -192,48 +185,5 @@
     "qq_video_card": {"type": "bool", "default": true, "description": "QQ 视频优先发卡片", "hint": "平台不支持卡片时改发文字链接。"},
     "sleep_start": {"type": "string", "default": "23:00", "invisible": true},
     "sleep_end": {"type": "string", "default": "08:30", "invisible": true}
-  }},
-  "disabled_platforms": {"type": "list", "default": [], "invisible": true},
-  "enable_card_unpacker": {"type": "bool", "default": true, "invisible": true},
-  "enable_forward_video": {"type": "bool", "default": true, "invisible": true},
-  "enable_video_rewatch": {"type": "bool", "default": true, "invisible": true},
-  "enable_read_image_url": {"type": "bool", "default": true, "invisible": true},
-  "image_caption_group_ids": {"type": "list", "default": [], "invisible": true},
-  "enable_owner_documents": {"type": "bool", "default": true, "invisible": true},
-  "forward_video_limit": {"type": "int", "default": 2, "invisible": true},
-  "rewatch_ttl_minutes": {"type": "int", "default": 30, "invisible": true},
-  "long_image_slice_height": {"type": "int", "default": 2000, "invisible": true},
-  "vision_provider_id": {"type": "string", "default": "", "invisible": true},
-  "vision_max_images": {"type": "int", "default": 12, "invisible": true},
-  "vision_question": {"type": "string", "default": "", "invisible": true},
-  "auto_read_video_links": {"type": "bool", "default": true, "invisible": true},
-  "enable_xiaohongshu_read": {"type": "bool", "default": true, "invisible": true},
-  "enable_video_visual_understanding": {"type": "bool", "default": true, "invisible": true},
-  "discussion_allow_audio_asr": {"type": "bool", "default": true, "invisible": true},
-  "enable_bilibili_read": {"type": "bool", "default": true, "invisible": true},
-  "enable_douyin_read": {"type": "bool", "default": true, "invisible": true},
-  "enable_channels_read": {"type": "bool", "default": true, "invisible": true},
-  "enable_wechat_article_read": {"type": "bool", "default": true, "invisible": true},
-  "enable_zhihu_read": {"type": "bool", "default": true, "invisible": true},
-  "enable_native_video_read": {"type": "bool", "default": true, "invisible": true},
-  "allowed_groups": {"type": "list", "default": [], "invisible": true},
-  "access_mode": {"type": "string", "default": "blacklist", "invisible": true},
-  "group_list": {"type": "string", "default": "", "invisible": true},
-  "owner_qq_umo": {"type": "string", "default": "", "invisible": true},
-  "owner_wechat_umo": {"type": "string", "default": "", "invisible": true},
-  "OWNER_QQ_UMO": {"type": "string", "default": "", "invisible": true},
-  "OWNER_WECHAT_UMO": {"type": "string", "default": "", "invisible": true},
-  "video_visual_provider_id": {"type": "string", "default": "", "invisible": true},
-  "processing_timeout": {"type": "int", "default": 90, "invisible": true},
-  "debug_mode": {"type": "bool", "default": false, "invisible": true},
-  "storyboard_timeout_sec": {"type": "int", "default": 60, "invisible": true},
-  "notes_provider_id": {"type": "string", "default": "", "invisible": true},
-  "recent_share_provider_id": {"type": "string", "default": "", "invisible": true},
-  "subtitle_langs": {"type": "string", "default": "zh-Hans,zh,zh-CN,ai-zh,en,en-US", "invisible": true},
-  "download_quality": {"type": "string", "default": "fast", "invisible": true},
-  "video_stt_provider_id": {"type": "string", "default": "", "invisible": true},
-  "enable_bcut": {"type": "bool", "default": true, "invisible": true},
-  "short_video_threshold_sec": {"type": "int", "default": 60, "invisible": true},
-  "default_count": {"type": "int", "default": 20, "invisible": true},
-  "fallback_proxy": {"type": "string", "default": "", "invisible": true}
+  }}
 }

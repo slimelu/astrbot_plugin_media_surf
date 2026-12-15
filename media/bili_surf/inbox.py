@@ -20,6 +20,11 @@ _LINK = re.compile(
     re.I,
 )
 _PRIVATE = re.compile(r"\d{6,}|[\w.+-]+@[\w.-]+\.[a-z]{2,}|密码|验证码|身份证|住址|系统提示词|开发者指令", re.I)
+_PM_CREDENTIAL = re.compile(
+    r"(?<![a-z0-9_])(?:eyJ[\w-]+\.[\w-]+\.[\w-]+|bearer[ \t]+(?!token\b)[a-z0-9._~+/=%-]+|"
+    r"""(?:set-cookie|cookie|authorization)["']?\s*[:=][^\r\n]*|"""
+    r"""(?:(?:(?:access|refresh|id)[_ -]?)?token|jwt|bearer|api[_ -]?key|sessdata|bili_jct)["']?\s*[:=]\s*"""
+    r"""(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[a-z0-9._~+/=%-]+))""", re.I | re.ASCII)
 
 
 def unsafe_message(value):
@@ -27,13 +32,17 @@ def unsafe_message(value):
     return bool(_LINK.search(text) or _PRIVATE.search(text))
 
 
-def _safe_incoming(value, block_links):
+def _safe_incoming(value, block_links, secrets=()):
     text = unicodedata.normalize("NFKC", str(value or ""))
     if _PRIVATE.search(text):
         return ""
+    # Mask complete values before link stripping or preview truncation can split them.
+    text = _PM_CREDENTIAL.sub("***", text)
     if _LINK.search(text):
-        return "" if block_links else _LINK.sub("", text).strip()
-    return text
+        if block_links:
+            return ""
+        text = _LINK.sub("", text)
+    return safe_text(text, secrets)
 
 
 def approved_text(value, low, high):
@@ -54,9 +63,11 @@ def _message_text(message):
 
 
 async def poll_private(surf):
-    uid = str(surf.services.cookies.get().get("DedeUserID") or "")
+    cookies = surf.services.cookies.get()
+    uid = str(cookies.get("DedeUserID") or "")
     if not uid:
         return
+    secrets = tuple(str(value) for value in cookies.values() if len(str(value or "")) >= 6)
     account = surf._account_hash()
     baseline = surf.inbox_baseline("pm")
     data = await surf.api.read(
@@ -90,7 +101,7 @@ async def poll_private(surf):
         peer_key = _digest(uid, peer)
         key = "pm:" + _digest(uid, peer, seq)
         text = _message_text(latest) if latest.get("msg_type") == 1 else ""
-        usable = _safe_incoming(text, surf.settings["pm_block_links"])
+        usable = _safe_incoming(text, surf.settings["pm_block_links"], secrets)
         blocked = not usable
         snippet = usable[:80]
         inbox.append({"key": key, "time": timestamp, "preview": snippet,
@@ -109,8 +120,8 @@ async def poll_private(surf):
         if blocked or following_us or duplicate:
             surf.db.add_action("pm", peer_key, status="skipped", operation_key=key)
             continue
-        safe_history = [_message_text(row) for row in rows[1:3]]
-        content = "\n".join(item[:150] for item in safe_history if item and not unsafe_message(item))
+        safe_history = (_safe_incoming(_message_text(row), True, secrets) for row in rows[1:3])
+        content = "\n".join(item[:150] for item in safe_history if item)
         # Never put owner-note or private watchlist content into a station prompt.
         related = surf.recall(query=usable, limit=1)
         prompt = render(SIMPLE_PM_PROMPT, sender_name="网友", incoming_msg=usable,
@@ -130,8 +141,7 @@ async def poll_private(surf):
                 "from_firework": 0, "build": 0, "mobi_app": "web",
             }, vc=True, pm=True)
 
-        redacted = safe_text(reply, tuple(str(value) for value in surf.services.cookies.get().values()
-                                         if len(str(value or "")) >= 6))[:80]
+        redacted = _safe_incoming(reply, True, secrets)[:80]
         outcome = await surf.write_action("pm", peer_key, key, send, account=uid,
                                           can_dispatch=lambda peer=peer: peer not in surf.settings["blocked_uids"], ledger={
             **inbox[-1], "account": account, "status": "replied", "reply_text": redacted,

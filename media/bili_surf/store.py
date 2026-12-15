@@ -1,13 +1,15 @@
 """SQLite queue, action ledger and searchable viewing memory."""
 
+import errno
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import time
 from datetime import datetime
-from threading import Lock, RLock
 from pathlib import Path
+from threading import Lock, RLock
 from urllib.parse import urlsplit
 
 from ..core.sqlite import connect
@@ -38,7 +40,6 @@ CREATE TABLE IF NOT EXISTS watch_memory(
     payload TEXT NOT NULL, migrated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(bvid,page)
 );
 CREATE INDEX IF NOT EXISTS watch_memory_time ON watch_memory(watched_at DESC);
-CREATE VIRTUAL TABLE IF NOT EXISTS watch_fts USING fts5(terms, tokenize='unicode61');
 CREATE TABLE IF NOT EXISTS actions(
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL,
     at REAL NOT NULL, payload TEXT NOT NULL, operation_key TEXT UNIQUE
@@ -79,8 +80,20 @@ def _terms(text, searching=False):
     return words
 
 
-def _query(text):
-    return " AND ".join(f'"{term}"' for term in dict.fromkeys(_terms(str(text)[:180], True)))
+def _search(query, has_fts5):
+    if not query:
+        return "", [], []
+    terms = dict.fromkeys(_terms(str(query)[:180], True))
+    if not terms:
+        return "", ["0"], []
+    if has_fts5:
+        phrase = " AND ".join(f'"{term}"' for term in terms)
+        return " JOIN watch_fts ON watch_fts.rowid=m.rowid", ["watch_fts MATCH ?"], [phrase]
+    # _terms keeps only letters and digits, so LIKE metacharacters never reach the pattern.
+    text = """(m.bvid || ' ' || m.title || ' ' || m.author || ' ' || m.objective_fact || ' ' ||
+              m.comment_vibe || ' ' || m.my_reaction || ' ' ||
+              COALESCE(json_extract(m.payload,'$.tags'),''))"""
+    return "", [f"{text} LIKE ?"] * len(terms), [f"%{term}%" for term in terms]
 
 
 def cover_url(value):
@@ -106,9 +119,22 @@ class SurfStore:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._export_lock = Lock()
+        self._queue_lease = None
+        self._standby = False
         self.conn = connect(self.data_dir / "bili_surf.sqlite3", shared=True)
         try:
             self.conn.executescript(_SCHEMA)
+            try:
+                self.conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS watch_fts USING fts5(terms, tokenize='unicode61')"
+                )
+                # IF NOT EXISTS can succeed for a database moved from an FTS-enabled build.
+                self.conn.execute("SELECT rowid FROM watch_fts LIMIT 0")
+                self._has_fts5 = True
+            except sqlite3.OperationalError as error:
+                if "no such module: fts5" not in str(error).lower():
+                    raise
+                self._has_fts5 = False
             self.backfill_watch_metadata(force=False)
         except BaseException:
             self.conn.close()
@@ -122,6 +148,12 @@ class SurfStore:
             for column in ("pic", "tname"):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE watch_memory ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if self._has_fts5 and self.conn.execute("DELETE FROM state WHERE key='watch_fts_dirty'").rowcount:
+                for row in self.conn.execute("""
+                    SELECT rowid,bvid,objective_fact,comment_vibe,my_reaction,title,author,
+                           COALESCE(json_extract(payload,'$.tags'),'') FROM watch_memory
+                """):
+                    self._index_watch(*row)
             marker = "watch_metadata_v31"
             if not force and self.conn.execute("SELECT 1 FROM state WHERE key=?", (marker,)).fetchone():
                 return 0
@@ -162,9 +194,8 @@ class SurfStore:
             self.conn.execute("""UPDATE watch_memory SET pic=?,tname=?,objective_fact=?,comment_vibe=?,
                               my_reaction=?,payload=? WHERE rowid=?""", (*updated, row["rowid"]))
             if (fact, vibe, reaction) != (row["objective_fact"], row["comment_vibe"], row["my_reaction"]):
-                terms = " ".join(_terms(" ".join((row["bvid"], fact, vibe, reaction,
-                                                  row["title"], row["author"], str(data.get("tags") or [])))))
-                self.conn.execute("UPDATE watch_fts SET terms=? WHERE rowid=?", (terms, row["rowid"]))
+                self._index_watch(row["rowid"], row["bvid"], fact, vibe, reaction,
+                                  row["title"], row["author"], data.get("tags") or [])
             changed += 1
         return changed
 
@@ -176,7 +207,12 @@ class SurfStore:
 
     def close(self):
         with self._lock:
-            self.conn.close()
+            try:
+                self.conn.close()
+            finally:
+                if self._queue_lease is not None:
+                    self._queue_lease.close()
+                    self._queue_lease = None
 
     def get(self, key, default=None):
         with self._lock:
@@ -204,6 +240,13 @@ class SurfStore:
         with self._lock:
             return self.conn.execute("SELECT 1 FROM seen_videos WHERE bvid=? AND page=?", (bvid, page)).fetchone() is not None
 
+    def _index_watch(self, rowid, *fields):
+        if not self._has_fts5:
+            self.conn.execute("INSERT OR IGNORE INTO state VALUES('watch_fts_dirty','true')")
+            return
+        terms = " ".join(_terms(" ".join(map(str, fields))))
+        self.conn.execute("INSERT OR REPLACE INTO watch_fts(rowid,terms) VALUES(?,?)", (rowid, terms))
+
     def record_watch(self, record, *, migrated=False):
         level = record.get("evidence_level")
         if level not in COMPLETE and not migrated:
@@ -216,7 +259,6 @@ class SurfStore:
         data.update(bvid=bvid, page=page, watched_at=watched_at)
         level = level if level in EVIDENCE_CN else "metadata_only"
         tags = data.get("tags") or []
-        terms = " ".join(_terms(" ".join((bvid, fact, vibe, reaction, title, author, str(tags)))))
         with self._lock, self.conn:
             row = self.conn.execute("""
                 INSERT INTO watch_memory(bvid,page,watched_at,evidence_level,objective_fact,comment_vibe,
@@ -234,8 +276,7 @@ class SurfStore:
                   float(data.get("score") or 0), encoded(data), int(migrated),
                   cover_url(data.get("pic")), str(data.get("tname") or ""))).fetchone()
             if row:
-                self.conn.execute("DELETE FROM watch_fts WHERE rowid=?", (row[0],))
-                self.conn.execute("INSERT INTO watch_fts(rowid,terms) VALUES(?,?)", (row[0], terms))
+                self._index_watch(row[0], bvid, fact, vibe, reaction, title, author, tags)
             if level in COMPLETE and not migrated:
                 self._seen(bvid, page, watched_at, level)
         return True
@@ -256,17 +297,10 @@ class SurfStore:
                 offset = min(1000000, max(0, int(offset)))
             except (TypeError, ValueError, OverflowError):
                 offset = 0
-            args, where, join = [], [], ""
+            join, where, args = _search("" if bvid else query, self._has_fts5)
             if bvid:
                 where.append("m.bvid=?")
                 args.append(str(bvid).strip())
-            if query and not bvid:
-                phrase = _query(query)
-                if not phrase:
-                    return []
-                join = " JOIN watch_fts ON watch_fts.rowid=m.rowid"
-                where.append("watch_fts MATCH ?")
-                args.append(phrase)
             if evidence in EVIDENCE_CN:
                 where.append("m.evidence_level=?")
                 args.append(evidence)
@@ -279,14 +313,7 @@ class SurfStore:
         return [self._memory(row) for row in rows]
 
     def watch_page(self, query, evidence, min_score, action, limit, offset):
-        where, args, join = [], [], ""
-        if query:
-            phrase = _query(query)
-            if not phrase:
-                return [], 0, {}, []
-            join = " JOIN watch_fts ON watch_fts.rowid=m.rowid"
-            where.append("watch_fts MATCH ?")
-            args.append(phrase)
+        join, where, args = _search(query, self._has_fts5)
         if evidence in EVIDENCE_CN:
             where.append("m.evidence_level=?")
             args.append(evidence)
@@ -466,8 +493,35 @@ class SurfStore:
                 self.conn.execute("INSERT OR REPLACE INTO state VALUES('plan_signature',?)", (encoded(signature),))
 
     def reset_running(self):
-        with self._lock, self.conn:
-            self.conn.execute("UPDATE jobs SET status='pending' WHERE status='running'")
+        """Recover once per scheduler lease, including after an overlapping hot reload."""
+        with self._lock:
+            if self._queue_lease is not None:
+                return
+            lease = (self.data_dir / ".bili_surf.lock").open("a+b")
+            try:
+                lease.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                lease.close()
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                self._standby = True
+                return
+            try:
+                with self.conn:
+                    self.conn.execute("UPDATE jobs SET status='pending' WHERE status='running'")
+            except BaseException:
+                lease.close()
+                raise
+            self._queue_lease = lease
+            self._standby = False
 
     def mark(self, key, status, *, result="", due_at=None):
         with self._lock, self.conn:
@@ -476,6 +530,9 @@ class SurfStore:
 
     def claim(self, key):
         with self._lock, self.conn:
+            self.reset_running()
+            if self._standby:
+                return False
             return self.conn.execute("UPDATE jobs SET status='running' WHERE key=? AND status='pending'", (key,)).rowcount == 1
 
     def running(self, key):
@@ -490,6 +547,10 @@ class SurfStore:
 
     def due(self, now, *, verify=None):
         with self._lock:
+            if self._standby:
+                self.reset_running()
+                if self._standby:
+                    return []
             rows = self.conn.execute(
                 "SELECT * FROM jobs WHERE status='pending' AND due_at<=? AND (? IS NULL OR (kind='verify')=?)"
                 " ORDER BY due_at LIMIT 20",

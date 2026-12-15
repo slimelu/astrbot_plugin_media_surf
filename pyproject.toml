@@ -1,21 +1,18 @@
 [project]
 name = "astrbot_plugin_media_surf"
-description = "AstrBot media reader and workbench for shared links, video storyboards and optional scheduled browsing"
-dynamic = ["version"]
+description = "Media reader for 13 platforms with optional scheduled browsing for AstrBot 4.30+"
+version = "3.1.1"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 readme = "README.md"
 authors = [{ name = "slimelu" }]
 dependencies = [
-  "aiocqhttp>=1.4",
   "aiohttp>=3.10",
   "aiohttp-socks>=0.10",
   "httpx[socks]>=0.28",
   "yarl>=1.9",
   "cryptography>=42",
-  "openai>=1.50",
-  "mcp>=1.2",
-  "yt-dlp>=2024.1.0",
+  "yt-dlp>=2025.03.31",
   "imageio-ffmpeg>=0.4",
   "segno>=1.5",
   "requests>=2.31",
@@ -61,9 +58,6 @@ asyncio_mode = "auto"
 
 [tool.setuptools.packages.find]
 include = ["media*"]
-
-[tool.setuptools.dynamic]
-version = { attr = "media.__version__" }
 
 [tool.mypy]
 python_version = "3.11"

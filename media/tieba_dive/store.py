@@ -1,20 +1,26 @@
+import asyncio
 import json
+import logging
 import math
-from array import array
-from hashlib import sha256
 import os
 import re
+import sqlite3
 import time
-from threading import Lock
 import unicodedata
 import uuid
+from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
+from functools import wraps
+from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 
 from ..core.sqlite import connect
 
 
+logger = logging.getLogger(__name__)
 DAILY_MODEL_LIMIT = 240
 NEW_THREAD_GAP_SECONDS = 10800
 _ACTION_FIELDS = """a.rowid AS row_id, a.tid, a.bar, a.title, a.day, a.due,
@@ -94,6 +100,30 @@ def cosine(left, right):
     return sum(a * b for a, b in zip(left, right)) / norm if norm else 0.0
 
 
+class _WriteBusyError(sqlite3.OperationalError):
+    """The event loop could not begin a transaction. No statements have run."""
+
+
+def _report_write(future):
+    if error := future.exception():
+        logger.warning("Tieba deferred write failed (%s)", type(error).__name__)
+
+
+def _write(*, on_busy=...):
+    """Defer bookkeeping in order. A declined reservation must never run later."""
+    def decorate(method):
+        @wraps(method)
+        def call(self, *args, **kwargs):
+            try:
+                return method(self, *args, **kwargs)
+            except _WriteBusyError:
+                if on_busy is not ...:
+                    return on_busy
+                self._submit(method, self, *args, **kwargs).add_done_callback(_report_write)
+        return call
+    return decorate
+
+
 class Store:
     def __init__(self, directory, config):
         directory = Path(directory)
@@ -112,12 +142,19 @@ class Store:
             self.cuid = uuid.uuid4().hex.upper() + '|0'
             atomic_json(device_path, {'cuid': self.cuid})
         self._lock = Lock()
+        self._loop_lock = Lock()
+        self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tieba-db")
+        self._pending = None
         self._last_health = (float("-inf"), None)
         self._db = connect(self.path, shared=True)
+        self._loop_db = None
         try:
+            # A blocked worker must not hold the connection or mutex used by the event loop.
+            self._loop_db = connect(self.path, shared=True)
+            self._loop_db.execute("PRAGMA busy_timeout=0")
             self._initialize()
         except BaseException:
-            self._db.close()
+            self.close()
             raise
 
     def _initialize(self):
@@ -150,7 +187,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS digests (
                     id INTEGER PRIMARY KEY, ts REAL NOT NULL, text TEXT NOT NULL);
             ''')
-        with self.database(write=True) as db:
+            # Reopening a current schema needs no writer reservation.
+            db.execute("BEGIN")
             for table, columns in (
                 ('action', {'bar': "TEXT NOT NULL DEFAULT ''", 'title': "TEXT NOT NULL DEFAULT ''",
                             'ts': 'REAL NOT NULL DEFAULT 0', 'error_detail': "TEXT NOT NULL DEFAULT ''",
@@ -168,7 +206,8 @@ class Store:
             db.execute('CREATE INDEX IF NOT EXISTS digests_tid_ts ON digests(tid, ts DESC)')
             db.execute('CREATE INDEX IF NOT EXISTS action_ts ON action(ts DESC)')
             db.execute('CREATE INDEX IF NOT EXISTS digests_ts ON digests(ts DESC, id DESC)')
-            db.execute('INSERT OR IGNORE INTO state VALUES (?, ?)', ('baseline', time.time()))
+            if not db.execute("SELECT 1 FROM state WHERE key='baseline'").fetchone():
+                self._set_state(db, 'baseline', time.time())
 
     def __enter__(self):
         return self
@@ -177,15 +216,50 @@ class Store:
         self.close()
 
     def close(self):
-        with self._lock:
+        self._writer.shutdown(wait=True)
+        with self._lock, self._loop_lock:
+            if self._loop_db is not None:
+                self._loop_db.close()
             self._db.close()
+
+    def _submit(self, method, /, *args, **kwargs):
+        future = self._writer.submit(method, *args, **kwargs)
+        self._pending = future
+        return future
+
+    async def run_write(self, method, /, *args, **kwargs):
+        """Await a committed result, including any SQLite busy wait, off the event loop."""
+        return await asyncio.wrap_future(self._submit(method, *args, **kwargs))
 
     @contextmanager
     def database(self, write=False):
-        with self._lock, self._db as db:
-            if write:
-                db.execute('BEGIN IMMEDIATE')
-            yield db
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop = False
+        else:
+            on_loop = True
+
+        # Existing synchronous callers in coroutines require an immediate bool/id.
+        # Never wait for another writer or jump ahead of previously deferred writes.
+        lock, connection = (self._loop_lock, self._loop_db) if on_loop else (self._lock, self._db)
+        if on_loop and write and self._pending is not None and not self._pending.done():
+            raise _WriteBusyError("writer busy")
+        if not lock.acquire(blocking=not on_loop):
+            raise _WriteBusyError("connection busy")
+        try:
+            with connection as db:
+                if write:
+                    try:
+                        db.execute('BEGIN IMMEDIATE')
+                    except sqlite3.OperationalError as error:
+                        code = getattr(error, "sqlite_errorcode", 0) & 0xff
+                        if not on_loop or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                            raise
+                        raise _WriteBusyError("database busy") from error
+                yield db
+        finally:
+            lock.release()
 
     def material_rows(self, since):
         with self.database() as db:
@@ -219,6 +293,7 @@ class Store:
             return {}
         return plan if isinstance(plan, dict) else {}
 
+    @_write()
     def save_daily_plan(self, now, plan):
         with self.database(write=True) as db:
             self._set_state(db, f'daily_plan:{day_at(now)}', json.dumps(plan, ensure_ascii=False))
@@ -232,6 +307,7 @@ class Store:
     def breaker_until(self):
         return self.state('breaker_until')
 
+    @_write()
     def breaker(self, until, reason=''):
         with self.database(write=True) as db:
             self._breaker(db, until, reason)
@@ -243,6 +319,7 @@ class Store:
         if not until:
             self._set_state(db, 'shadow_streak', 0)
 
+    @_write()
     def mark_write(self, now, sign):
         with self.database(write=True) as db:
             self._set_state(db, 'last_write_at', now)
@@ -252,6 +329,7 @@ class Store:
         with self.database() as db:
             return self._state(db, 'last_write_at'), bool(self._state(db, 'last_write_sign'))
 
+    @_write(on_busy=False)
     def queue_notice(self, target, now, due):
         with self.database(write=True) as db:
             db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, 0)',
@@ -260,6 +338,7 @@ class Store:
                              ('notice', target)).fetchone()
             return not row['handled'] and row['due'] <= now
 
+    @_write(on_busy=False)
     def claim(self, kind, target, now):
         with self.database(write=True) as db:
             if kind == 'notice':
@@ -269,6 +348,7 @@ class Store:
             return bool(db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, 0, 1)',
                                    (kind, target, day_at(now))).rowcount)
 
+    @_write(on_busy=False)
     def claim_round(self, target, now, *, gap=0, maximum=None):
         day = day_at(now)
         with self.database(write=True) as db:
@@ -280,6 +360,7 @@ class Store:
             return bool(db.execute("INSERT OR IGNORE INTO seen VALUES ('round', ?, ?, ?, 1)",
                                    (target, day, now)).rowcount)
 
+    @_write()
     def unclaim(self, kind, target):
         with self.database(write=True) as db:
             if kind == 'notice':
@@ -287,6 +368,7 @@ class Store:
             else:
                 db.execute('DELETE FROM seen WHERE kind=? AND target=?', (kind, target))
 
+    @_write()
     def finish_sign(self, key, started, success):
         with self.database(write=True) as db:
             if success:
@@ -311,10 +393,12 @@ class Store:
         with self.database() as db:
             return self._count(db, day_at(now), kind)
 
+    @_write()
     def increment(self, kind, now):
         with self.database(write=True) as db:
             self._increment(db, day_at(now), kind)
 
+    @_write()
     def refund(self, kind, now):
         with self.database(write=True) as db:
             db.execute('UPDATE counters SET count=MAX(0, count-1) WHERE day=? AND kind=?',
@@ -325,11 +409,13 @@ class Store:
             row = db.execute('SELECT * FROM bar_rules WHERE bar=?', (bar,)).fetchone()
         return dict(row) if row else dict(bar=bar, rules_text='', custom_rules='', source_tid='', updated_at=0)
 
+    @_write()
     def save_custom_rules(self, bar, text):
         with self.database(write=True) as db:
             db.execute("""INSERT INTO bar_rules(bar, custom_rules) VALUES (?, ?)
                 ON CONFLICT(bar) DO UPDATE SET custom_rules=excluded.custom_rules""", (bar, text))
 
+    @_write()
     def save_bar_rules(self, bar, text, source_tid, now):
         with self.database(write=True) as db:
             db.execute("""INSERT INTO bar_rules(bar, rules_text, source_tid, updated_at) VALUES (?, ?, ?, ?)
@@ -339,6 +425,7 @@ class Store:
     def reserve_model(self, now):
         return self.reserve_count('model', now, DAILY_MODEL_LIMIT)
 
+    @_write(on_busy=False)
     def reserve_count(self, kind, now, limit, *, also=None):
         day = day_at(now)
         with self.database(write=True) as db:
@@ -362,6 +449,7 @@ class Store:
         with self.database() as db:
             return self._reply_capacity(db, tid, uid, limits, day_at(now))
 
+    @_write(on_busy=False)
     def reserve_reply(self, key, tid, uid, limits, now, text='', *, bar='', title='',
                       reply_to_text='', peer_name='', drawn_id='', drawn_kind='', is_sub_reply=False):
         day = day_at(now)
@@ -385,6 +473,7 @@ class Store:
         with self.database() as db:
             return self._thread_available(db, bar, now, limit)
 
+    @_write(on_busy=None)
     def reserve_thread(self, bar, title, text, now, limit, *, drawn_id='', drawn_kind=''):
         day = day_at(now)
         with self.database(write=True) as db:
@@ -403,6 +492,7 @@ class Store:
             row = db.execute('SELECT status FROM action WHERE id=?', (key,)).fetchone()
             return row[0] if row else None
 
+    @_write()
     def finish_reply(self, key, status, text='', pid='', spid='', due=0, *,
                      error_detail='', breaker_until=0, tid=None, lookup_author='',
                      material_id='', finished_at=None, image_attached=None):
@@ -433,15 +523,18 @@ class Store:
             return db.execute('''SELECT id, tid, pid, spid, content, ts, lookup_author FROM action WHERE status='sent' AND due<=?
                 ORDER BY due, rowid''', (now,)).fetchall()
 
+    @_write()
     def defer_verify(self, key, due):
         with self.database(write=True) as db:
             db.execute('UPDATE action SET due=? WHERE id=? AND status=\'sent\'', (due, key))
 
+    @_write()
     def expire_verification(self, key):
         with self.database(write=True) as db:
             db.execute("""UPDATE action SET status='unknown', error_detail=?, lookup_author=''
                 WHERE id=? AND status='sent'""", ('超时未能确认公开可见', key))
 
+    @_write()
     def verify(self, key, visible, breaker_until, *, pid=None, spid=None):
         status = 'verified_public' if visible else 'shadowbanned'
         with self.database(write=True) as db:
@@ -483,6 +576,7 @@ class Store:
             return db.execute('SELECT 1 FROM digests WHERE tid=? AND ts>=? LIMIT 1',
                               (tid, since_ts)).fetchone() is not None
 
+    @_write()
     def save_digest(self, now, text, *, bar='', tid='', title=''):
         with self.database(write=True) as db:
             return db.execute('INSERT INTO digests(ts, text, bar, tid, title) VALUES (?, ?, ?, ?, ?)',
@@ -495,6 +589,7 @@ class Store:
                 WHERE v.digest_id IS NULL ORDER BY d.id DESC LIMIT ?""",
                               (model, max(0, min(20, limit)))).fetchall()
 
+    @_write()
     def save_digest_vector(self, digest_id, model, vector):
         data = array('f', vector)
         if data and all(math.isfinite(value) for value in data) and any(data):
@@ -529,6 +624,7 @@ class Store:
             results.append({**entry, 'similarity': similarity, 'score': max(similarity, 0.8 if lexical else 0) * weight})
         return sorted(results, key=lambda row: row['score'], reverse=True)[:limit]
 
+    @_write()
     def upsert_peer(self, uid, *, self_uid, name='', bar='', title='', reply='', tid='', impression='', now=None):
         key = peer_key(uid)
         if not uid or not key or not self_uid or str(uid) == str(self_uid):
@@ -612,6 +708,7 @@ class Store:
             ''', {**params, 'limit': 6 if query or tid else 5}).fetchall()
             return ([shared] if shared else []) + rows
 
+    @_write()
     def mark_owner_recommended(self, tid, now):
         with self.database(write=True) as db:
             db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, ?)',

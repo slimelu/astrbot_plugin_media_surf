@@ -365,15 +365,14 @@ class ShareGate:
                         routes[umo] = (session.runtime.database_path, context.key)
             except Exception as error:
                 logger.debug("Share route unavailable (%s)", type(error).__name__)
+        target = qq if private_target(qq) or self.route_mode == "qq_only" else wechat
         if not routes:
-            target = qq if private_target(qq) or self.route_mode == "qq_only" else wechat
             return target, 0.0, []
         try:
             incoming, recent_at, topics = await finish_thread(_companion_history, routes, targets, now)
         except (OSError, ValueError, sqlite3.Error) as error:
             logger.warning("Share companion history unavailable (%s)", type(error).__name__)
-            return qq, 0.0, []
-        target = qq
+            return target, 0.0, []
         if self.route_mode != "qq_only" and wechat in routes:
             if incoming.get(wechat, 0) > incoming.get(qq, 0):
                 target = wechat

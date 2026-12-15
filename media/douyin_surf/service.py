@@ -282,8 +282,12 @@ class DouyinSurf:
         for key in sorted(picks, key=lambda k: -picks[k][0])[:self.limit]:
             if not self.active or await self.bili._quiet():
                 break
-            async with asyncio.timeout(150):
-                row = await self.watch(picks[key][1], picks[key][2].get("desc", ""), clip_id=key)
+            try:
+                async with asyncio.timeout(150):
+                    row = await self.watch(picks[key][1], picks[key][2].get("desc", ""), clip_id=key)
+            except TimeoutError:
+                log.warning("Douyin video timed out, skipping this clip")
+                continue
             if row and self.active:
                 if json.loads(self.file.read_text("utf8"))["started"] != state["started"]:
                     return

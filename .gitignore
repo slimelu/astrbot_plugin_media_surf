@@ -19,10 +19,11 @@ bili_cookies.json
 !_conf_schema.json
 !.astrbot-plugin/i18n/zh-CN.json
 
-# Generated images (preserve only repo logos)
+# Generated images (preserve logos, assets and documentation screenshots)
 *.png
 !logo.png
 !assets/*.png
+!docs/screenshots/*.png
 
 # Audio cache
 *.mp3

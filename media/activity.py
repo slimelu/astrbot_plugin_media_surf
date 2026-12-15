@@ -373,9 +373,7 @@ class MediaActivity:
 
     def _save(self, rows):
         try:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf8")
-            tmp.replace(self.path)
+            _write_snapshot(self.path, rows)
         except OSError:
             logging.getLogger(__name__).warning("Media activity snapshot unavailable")
 

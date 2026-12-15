@@ -378,7 +378,7 @@ async def _qq_card(context, target, url, card, summary, still_owner):
         if still_owner is not None and not still_owner():
             return True
         try:
-            # aiocqhttp unwraps success data. SnowLuma tuwen succeeds with null.
+            # aiocqhttp unwraps successful responses, including null data.
             await action(name, user_id=int(peer), **kwargs)
             return True
         except Exception as error:

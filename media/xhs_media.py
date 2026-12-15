@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import shutil
 import stat
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -16,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .core.logging import get_logger
-from .core.tasks import cancel_tasks
+from .core.tasks import cancel_tasks, finish_thread
 from .core.transcript_validation import validate_transcript
 from .media_io import VisualReadError, download_cdn, find_ffmpeg, probe_local_video, run_ffmpeg
 from .timeline import normalize_segments
@@ -234,7 +236,16 @@ class XhsMediaPipeline:
 
                 @asynccontextmanager
                 async def load():
-                    yield media, await acquire(), None
+                    probe = await acquire()
+                    if not (allow_asr and allow_visual and probe[1]):
+                        yield media, probe, None
+                        return
+                    # Detached ASR pins its input with a hard link when possible. Keep the
+                    # original single-linked for OCR and the strict job-directory cleanup.
+                    with tempfile.TemporaryDirectory(prefix="xhs-video-") as work:
+                        source = Path(work) / "input.mp4"
+                        await finish_thread(shutil.copyfile, media, source)
+                        yield source, probe, None
 
                 evidence = await self.services.visual.read_local(
                     None, source_key=identity, load=load, umo=umo, event=event, detail=detail,

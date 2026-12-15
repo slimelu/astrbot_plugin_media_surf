@@ -100,6 +100,9 @@ def _parts(obj, depth=0, *, include_reply=True):
     data = _field(obj, "data")
     if kind == "reply" and not include_reply:
         return
+    if kind == "video":
+        yield kind, data if isinstance(data, Mapping) else obj
+        return
     if kind in {"json", "xml"}:
         if isinstance(data, Mapping) and set(data) == {"data"}:
             data = data["data"]
@@ -146,7 +149,7 @@ def collect_components(chain, *, include_reply=True):
     """Read native segments and OneBot node payloads, without fetching referenced nodes."""
     urls, texts = [], []
     for kind, data in _parts(chain, include_reply=include_reply):
-        if kind == "forward":
+        if kind in {"forward", "video"}:
             continue
         if isinstance(data, str):
             if len(data) > _MAX_DATA:
@@ -237,12 +240,59 @@ async def _resolve_forwards(event, parts):
     return nodes
 
 
+async def event_videos(event, config):
+    """Read typed attachments and the current message's forward nodes, never prompt text."""
+    messages, _ = _event_parts(event)
+    direct, forwards = [], []
+    for part in (messages or ())[:100]:
+        kind = _kind(part)
+        if kind == "video":
+            direct.append(_field(part, "data") or part)
+        elif kind in {"forward", "node", "nodes"}:
+            forwards.append(part)
+    if not forwards or not config.enable_forward_video or not config.forward_video_limit:
+        return direct[:2], []
+    if not config.enable_card_unpacker:
+        await _resolve_forwards(event, forwards)
+    records = list(forwards)
+    for kind, ident in _parts(forwards, include_reply=False):
+        if kind == "forward" and (nodes := forward_nodes(event, ident)):
+            records.append(nodes)
+    return direct[:2], [value for kind, value in _parts(records, include_reply=False) if kind == "video"]
+
+
+def _reply_in_conversation(scope, message_id, raw):
+    """Require an exact OneBot message, account and group or private peer."""
+    if not isinstance(raw, Mapping) or str(raw.get("message_id")) != str(message_id):
+        return False
+    account = str(_field(scope, "self_id") or "")
+    if account in {"", "0"} or str(raw.get("self_id", account)) != account:
+        return False
+    kind = _field(scope, "message_type")
+    if raw.get("message_type") != kind:
+        return False
+    if kind == "group":
+        group = str(_field(scope, "group_id") or "")
+        return group not in {"", "0"} and str(raw.get("group_id")) == group
+    if kind != "private" or any(str(_field(item, "group_id") or "0") != "0" for item in (raw, scope)):
+        return False
+    peer = str(_field(scope, "user_id") or _field(_field(scope, "sender"), "user_id") or "")
+    if peer in {"", "0", account}:
+        return False
+    user = str(raw.get("user_id") or "")
+    sender = str(_field(raw.get("sender"), "user_id") or user)
+    target = str(raw.get("target_id") or "")
+    if sender == account:
+        return target == peer and user in {"", account, peer}
+    return sender == peer and user in {"", peer} and target in {"", account}
+
+
 async def _resolve_quoted_xml(event, parts):
     """Recover OneBot XML that the adapter could not turn into a Reply component."""
     messages, scope = parts
     action = _onebot_action(event)
-    self_id = getattr(scope, "self_id", None)
-    if not callable(action) or self_id is None or not callable(getattr(scope, "get", None)):
+    self_id = _field(scope, "self_id")
+    if not callable(action) or not self_id:
         return ()
     ids = []
     for part in messages or ():
@@ -257,8 +307,6 @@ async def _resolve_quoted_xml(event, parts):
             break
     if not ids:
         return ()
-
-    from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import _reply_in_conversation
 
     async def fetch(message_id):
         try:

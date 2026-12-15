@@ -15,11 +15,13 @@ from ..api.wbi import sign_params
 from ..auth.cookies import credential_key, http_cookies
 from ..core.constants import DEFAULT_USER_AGENT
 from ..core.logging import get_logger
+from ..public_http import bounded_chunks
 
 
 API = "https://api.bilibili.com"
 VC = "https://api.vc.bilibili.com"
 _HOSTS = {"api.bilibili.com", "api.vc.bilibili.com", "passport.bilibili.com", "www.bilibili.com", "b23.tv"}
+_RESPONSE_LIMIT = 4 * 1024**2
 _BVID = re.compile(r"BV[0-9A-Za-z]{10}\Z")
 _PUBLIC_SOURCES = {"/x/web-interface/wbi/index/top/feed/rcmd", "/x/web-interface/popular",
                    "/x/space/wbi/arc/search"}
@@ -158,17 +160,18 @@ class BiliAPI:
         ) as response:
             status = response.status
             try:
-                if as_text and status == 200:
-                    body = await response.text()
-                else:
-                    body = await response.json(content_type=None)
-            except (aiohttp.ClientError, TimeoutError, ValueError):
+                # Error responses may carry a login-expired business code too.
+                raw = bytearray()
+                async for chunk in bounded_chunks(response, _RESPONSE_LIMIT):
+                    raw.extend(chunk)
+                body = raw.decode("utf8") if as_text and status == 200 else json.loads(raw)
+            except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError):
                 raise APIError(status if status != 200 else -1, http_status=status) from None
             envelope = body
             if as_text and isinstance(body, str) and body.lstrip().startswith("{"):
                 try:
                     envelope = json.loads(body)
-                except ValueError:
+                except (ValueError, RecursionError):
                     pass
             value = envelope.get("code") if isinstance(envelope, dict) else None
             code = value if type(value) is int else None

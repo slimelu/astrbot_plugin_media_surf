@@ -27,8 +27,10 @@ from ..core.constants import (
     HTTP_TIMEOUT_SECONDS,
 )
 from ..core.logging import get_logger
+from ..public_http import as_dict, read_json
 
 logger = get_logger("MediaSurf/QRLogin")
+_QR_LIMIT = 256 * 1024
 
 
 class LoginStatus(str, Enum):
@@ -82,8 +84,8 @@ class QRLoginService:
                     if resp.status != 200:
                         logger.error(f"QR generate HTTP {resp.status}")
                         return None
-                    data = await resp.json()
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    data = as_dict(await read_json(resp, _QR_LIMIT))
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError) as exc:
             logger.error(f"QR generate failed: {type(exc).__name__}")
             return None
 
@@ -91,7 +93,7 @@ class QRLoginService:
             logger.error("Bilibili rejected QR generation")
             return None
 
-        info = data.get("data") or {}
+        info = as_dict(data.get("data"))
         url = info.get("url", "")
         key = info.get("qrcode_key", "")
         if not url or not key:
@@ -106,11 +108,11 @@ class QRLoginService:
             ) as resp:
                 if resp.status != 200:
                     return LoginResult(LoginStatus.ERROR)
-                data = await resp.json()
-                bilibili_code = (data.get("data") or {}).get("code")
+                data = as_dict(await read_json(resp, _QR_LIMIT))
+                info = as_dict(data.get("data"))
+                bilibili_code = info.get("code")
 
                 if bilibili_code == 0:
-                    info = data.get("data") or {}
                     login_url = info.get("url", "")
                     cookies = _parse_cookies_from_url(login_url)
                     for cookie in resp.cookies.values():
@@ -128,7 +130,7 @@ class QRLoginService:
                 if bilibili_code == 86101:
                     return LoginResult(LoginStatus.WAITING)
                 return LoginResult(LoginStatus.ERROR)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError) as exc:
             logger.warning(f"QR poll error: {type(exc).__name__}")
             return LoginResult(LoginStatus.ERROR)
 

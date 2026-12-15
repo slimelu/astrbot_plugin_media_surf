@@ -607,16 +607,17 @@ class HotTopics(BriefArchive):
         if not row or row["shared"]:
             return
         # Douyin trends are brief-only. Only the surf service shares rated clips.
-        if urlsplit(row["url"]).hostname == "www.douyin.com":
+        url = _display_url(row["url"])
+        if not url or urlsplit(url).hostname == "www.douyin.com":
             return
         key = _operation_key(row)
         audit = dict(score=pick.get("score", row.get("score")), item_id=key)
-        eligible = await self.gate.preview("hot", operation_key=key, title=row["original_title"], url=row["url"],
+        eligible = await self.gate.preview("hot", operation_key=key, title=row["original_title"], url=url,
                                            min_score=self.share_min_score, **audit)
         if eligible is None or not can_dispatch():
             return
         target, recent = eligible
-        if any(same_topic(row["title"], row["url"], previous, url) for previous, url in recent):
+        if any(same_topic(row["title"], url, previous, link) for previous, link in recent):
             self.gate.record_skip("hot", "same_topic", title=row["title"], **audit)
             return
         summary = row["note"]
@@ -638,7 +639,7 @@ class HotTopics(BriefArchive):
             return
         if not can_dispatch():
             return
-        if await self.gate.send("hot", row["original_title"], row["url"], summary, text, key,
+        if await self.gate.send("hot", row["original_title"], url, summary, text, key,
                                 can_dispatch=can_dispatch, min_score=self.share_min_score, **audit):
             with closing(self._connect()) as db, db:
                 db.execute("UPDATE daily_briefs SET shared = 1, updated_at = ? WHERE day = ? AND item_id = ?",
@@ -735,7 +736,8 @@ class HotTopics(BriefArchive):
             row = next((row for row in rows if row["item_id"] == item_id), None)
             if row is None:
                 return BRIEF_EMPTY
-            detail = {key: row[key] for key in ("item_id", "title", "note", "source", "url")}
+            detail = {key: row[key] for key in ("item_id", "title", "note", "source")}
+            detail["url"] = _display_url(row["url"])
             if text := await self._detail(row, 2500):
                 detail["text"] = text
             return _json(detail)

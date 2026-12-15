@@ -3,14 +3,11 @@ aiohttp-socks>=0.10
 httpx[socks]>=0.28
 yarl>=1.9
 cryptography>=42
-openai>=1.50
-mcp>=1.2
-yt-dlp>=2024.1.0
+yt-dlp>=2025.03.31
 imageio-ffmpeg>=0.4
 segno>=1.5
 requests>=2.31
 Pillow>=10.0
 pywin32>=306; sys_platform == "win32"
-aiocqhttp>=1.4
 # Optional for Douyin browser login: playwright>=1.40, psutil>=5.9
 # Optional for WeChat articles: curl_cffi>=0.7

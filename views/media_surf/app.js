@@ -1174,12 +1174,25 @@
     return text.replace(/\d{6,}/g, "***").slice(0, limit);
   }
 
+  function visiblePlatforms(rows) {
+    return Array.isArray(rows) ? rows.filter((row) =>
+      row && (row.key !== "enable_owner_documents" || row.enabled === true)) : [];
+  }
+
   function publicLink(raw) {
     const link = safeUrl(raw);
     if (!link || link.length > 2048) return "";
     try {
-      const plain = decodeURIComponent(decodeURIComponent(link));
-      if (/cookie|token|sessionid|sid_tt|authorization|bearer|api[_ -]?key|secret|password|sessdata|bduss|bili_jct|[?&#/](?:key|auth|sig|signature|pwd|ticket)=/i.test(plain)) return "";
+      const decode = (value) => decodeURIComponent(decodeURIComponent(value).replace(/%(?![\da-f]{2})/gi, "%25"));
+      const url = new URL(link);
+      const credentialKey = /(?:^|[._ -])(?:(?:access|refresh|id|s|p)?token|cookie|session(?:[_-]?id)?|sid_tt|auth(?:orization)?|bearer|(?:api|access|private)?key|(?:client)?secret|password|passwd|pwd|sessdata|bduss|bili_jct|sign|sig|signature|ticket|credential)$/i;
+      if (/(?:^|[^a-z0-9_])(?:sk-[a-z0-9_-]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|bearer[ +]+(?!token\b)[\w.~+/-]+)/i.test(decode(link))) return "";
+      for (const [part, fragment] of [[url.search, false], [url.hash, true]]) {
+        for (const field of decode(part.slice(1)).split(fragment ? /[?&#;/]/ : /[?&#;]/)) {
+          const name = field.split("=", 1)[0].replace(/\+/g, " ").trim();
+          if ((!fragment || field.includes("=")) && credentialKey.test(name)) return "";
+        }
+      }
       return link;
     } catch {
       return "";
@@ -1798,8 +1811,9 @@
     // 3. 媒体解析 KPI 卡
     const tc = media.today_counts || {};
     const mediaTotal = num(tc.video) + num(tc.card) + num(tc.image_doc) + num(tc.media);
-    const enabledPlats = (media.platforms || []).filter((p) => p.enabled).length;
-    const totalPlats = (media.platforms || []).length;
+    const platforms = visiblePlatforms(media.platforms);
+    const enabledPlats = platforms.filter((p) => p.enabled).length;
+    const totalPlats = platforms.length;
     const cacheUsed = num(media.rewatch_cached_count);
     const cacheCap = num(media.rewatch_capacity, 8);
     const cachePct = cacheCap > 0 ? clamp(Math.round((cacheUsed / cacheCap) * 100), 0, 100) : 0;
@@ -3030,7 +3044,7 @@
     const rwCnt = num(rw.cached_count);
     const rwPct = rw.capacity ? Math.min(100, Math.round((rwCnt / rwCap) * 100)) : 0;
     const tc = diag.today_counts || {};
-    const platforms = Array.isArray(diag.platforms) ? diag.platforms : [];
+    const platforms = visiblePlatforms(diag.platforms);
     const enabledCount = platforms.filter((p) => p && p.enabled).length;
 
     const domesticKeys = new Set([

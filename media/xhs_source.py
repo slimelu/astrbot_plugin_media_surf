@@ -255,6 +255,8 @@ class XhsSource:
         self.get_config = get_config
         self.cookie_path = Path(data_dir) / "xhs_login.dpapi"
         self._cookies: list[dict] = []
+        if sys.platform != "win32":
+            return
         try:
             if self.cookie_path.is_file() and self.cookie_path.stat().st_size <= 128_000:
                 rows = json.loads(_unprotect(self.cookie_path.read_bytes()))
@@ -307,6 +309,8 @@ class XhsSource:
                     )
                 # An explicit browser logout invalidates the saved fallback too.
                 self._cookies = retained if any(r["name"] == "web_session" for r in retained) else []
+                if sys.platform != "win32":
+                    return len(self._cookies)
                 payload = _protect(json.dumps(self._cookies).encode("utf-8"))
                 self.cookie_path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = self.cookie_path.with_suffix(".tmp")

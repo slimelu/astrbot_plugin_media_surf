@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta
 from functools import wraps
 from importlib.util import find_spec
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
@@ -40,6 +41,7 @@ from .media.auth.qrlogin import LoginStatus
 from .media.core.config import (LEGACY_SWITCHES, MEDIA_BOUNDS, PLATFORMS as PLATFORM_LABELS, PluginConfig, _coerce_int,
                                 _flatten_groups, persona_name, platform_enabled, platform_key, resolve_visual_provider)
 from .media.core.llm_client import CODEX_PORT, OPENCLAW_PORT, is_codex_gateway, is_openclaw_gateway
+from .media.bili_surf.inbox import _safe_incoming
 from .media.bili_surf.settings import CLOCKS, CHOICES, DEFAULTS, LIMITS, manual_times, normalize_settings, schedule_times
 from .media.bili_surf.store import EVIDENCE_CN
 from .media.core.surf_clock import build_clock
@@ -66,8 +68,8 @@ _DEFAULTS = PluginConfig()
 MEDIA_BOOL_DEFAULTS = dict.fromkeys((
     "enable_bcut", "auto_read_video_links", *(key for key, _ in PLATFORM_SWITCHES),
     "enable_video_visual_understanding", "discussion_allow_audio_asr", "enable_card_unpacker",
-    "enable_forward_video", "enable_video_rewatch", "enable_read_image_url", "enable_owner_documents",
-), True)
+    "enable_forward_video", "enable_video_rewatch", "enable_read_image_url",
+), True) | {"enable_owner_documents": False}
 MEDIA_INT_LIMITS = {key: (*bounds, getattr(_DEFAULTS, key)) for key, bounds in MEDIA_BOUNDS.items()}
 MEDIA_STR_DEFAULTS = dict.fromkeys(("video_visual_provider_id", "vision_provider_id", "video_stt_provider_id"), "")
 
@@ -243,11 +245,11 @@ def _extract_video_ref(raw: str) -> tuple[str, str]:
     return reference, ""
 
 
-def _managed(handler):
+def _managed(owner, handler, foreground):
     """AstrBot authenticates extension routes and binds the verified dashboard identity."""
     @wraps(handler)
-    async def handle(self):
-        if not self._active:
+    async def handle():
+        if not owner._active:
             return error_response("插件正在重载", status_code=503)
         try:
             username = getattr(request, "username", None)
@@ -259,7 +261,8 @@ def _managed(handler):
         if scope and scope != PLUGIN:
             return error_response("工作台权限不足", status_code=403)
         try:
-            return await handler(self)
+            result = await foreground(handler) if foreground is not None else await handler()
+            return result if result is not None else error_response("插件正在重载", status_code=503)
         except TimeoutError:
             return error_response("操作超时，请刷新查看结果", status_code=504)
         except Exception:
@@ -272,6 +275,13 @@ _MISSING = object()
 _PRIVATE = re.compile(r"cookie|token|sessionid|sid_tt|authorization|bearer|api[_ -]?key|"
                       r"secret|password|sessdata|bduss|bili_jct|(?:^|[?&/#])(?:key|auth|sig|signature|pwd|ticket)="
                       r"|(?:^|[^\w])sk-[\w-]{12,}", re.I)
+_CREDENTIAL_KEY = re.compile(
+    r"(?:^|[._ -])(?:(?:access|refresh|id|s|p)?token|cookie|session(?:[_-]?id)?|sid_tt|auth(?:orization)?|"
+    r"bearer|(?:api|access|private)?key|(?:client)?secret|password|passwd|pwd|sessdata|bduss|bili_jct|"
+    r"sign|sig|signature|ticket|credential)$", re.I)
+_CREDENTIAL_VALUE = re.compile(
+    r"(?:^|[^a-z0-9_])(?:sk-[a-z0-9_-]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|bearer[ +]+(?!token\b)[\w.~+/-]+)",
+    re.I | re.ASCII)
 _SITES = {"bilibili": "B 站", "douyin": "抖音", "tieba": "贴吧", "brief": "热榜简报"}
 
 
@@ -293,9 +303,13 @@ def _public_url(value, private=()):
                 or host.endswith((".local", ".localhost", ".internal"))):
             return ""
         plain = unquote(unquote(value))
-        if (_PRIVATE.search(plain) or re.search(r"(?<![\w~+=])(?!\d+(?:[/?#]|$))[\w~+=]{32,}", plain, re.ASCII)
-                or any(secret and secret in plain for secret in private)):
+        if _CREDENTIAL_VALUE.search(plain) or any(secret and (secret in value or secret in plain) for secret in private):
             return ""
+        for part, fragment in ((target.raw_query_string, False), (target.raw_fragment, True)):
+            for field in re.split(r"[?&#;/]" if fragment else r"[?&#;]", unquote(unquote(part))):
+                name, separator, _ = field.partition("=")
+                if (separator or not fragment) and _CREDENTIAL_KEY.search(name.replace("+", " ").strip()):
+                    return ""
         return str(target)
     except (ValueError, TypeError, UnicodeError):
         return ""
@@ -427,14 +441,14 @@ class WebUI:
                 (f"tieba/{endpoint}", method, self._thread_response(handler) if endpoint in thread_routes else handler)
                 for endpoint, method, handler in self.tieba_dive.webui.routes)
 
-        if foreground is not None:
-            def track(handler):
-                async def handle():
-                    result = await foreground(handler) if self._active else None
-                    return result if result is not None else error_response("插件正在重载", status_code=503)
-                return handle
-
-            self.routes = tuple((endpoint, method, track(handler)) for endpoint, method, handler in self.routes)
+        managed = []
+        for endpoint, method, handler in self.routes:
+            secured = _managed(self, handler, foreground)
+            # Direct calls on this panel must use the same gate as the host registry.
+            if getattr(handler, "__self__", None) is self:
+                setattr(self, handler.__name__, secured)
+            managed.append((endpoint, method, secured))
+        self.routes = tuple(managed)
 
     @property
     def services(self):
@@ -446,6 +460,11 @@ class WebUI:
 
     def register(self) -> None:
         self._active = True
+        # The optional document ingress is lazy, including after a restart.
+        if data_dir := getattr(getattr(self.plugin, "_services", None), "data_dir", None):
+            from .media.tools.owner_attachment import INBOX, cleanup_inbox
+
+            cleanup_inbox(Path(data_dir).parent / INBOX, startup=True)
         register = getattr(self.plugin.context, "register_web_api", None)
         if register:
             for endpoint, method, handler in self.routes:
@@ -783,7 +802,6 @@ class WebUI:
         return _ok(await finish_thread(self._douyin_snapshot, True, hot_only=_query_param("hot_only") == "1"),
                    no_store=True)
 
-    @_managed
     async def douyin_unpause(self):
         if await request.json() != {}:
             return error_response("无需提交登录信息", status_code=400)
@@ -985,7 +1003,6 @@ class WebUI:
                 result.append({"id": key, "name": name, "count": len(sources), "sources": sources})
         return result
 
-    @_managed
     async def brief_overview(self):
         private = self._secret_values()
         today = date.today()
@@ -1023,7 +1040,6 @@ class WebUI:
                     "presets": [{k: p[k] for k in ("id", "name", "count")} for p in presets],
                     "items": [item for row in preview[:3] if (item := _article(row, private))]}, no_store=True)
 
-    @_managed
     async def brief_day(self):
         today = date.today()
         day = _query_param("date", _query_param("day", today.isoformat()))
@@ -1036,7 +1052,6 @@ class WebUI:
         return _ok({"available": data is None or _available(data), "date": day, "health": health,
                     "items": [item for row in rows[:200] if (item := _article(row, private))]}, no_store=True)
 
-    @_managed
     async def brief_rss_test(self):
         body = await request.json()
         private = self._secret_values()
@@ -1059,7 +1074,6 @@ class WebUI:
         rows = _items(result, "items", "entries", "rows", "preview")
         return _ok({"items": [item for row in rows[:3] if (item := _article(row, private))]}, no_store=True)
 
-    @_managed
     async def brief_rss_preset(self):
         body = await request.json()
         packs = await self._rss_presets(self._secret_values())
@@ -1071,7 +1085,6 @@ class WebUI:
                     return _ok(pack, no_store=True)
         return error_response("请选择已有的订阅预设包", status_code=400)
 
-    @_managed
     async def brief_rss_save(self):
         body = await request.json()
         rows = body.get("sources") if isinstance(body, dict) and set(body) == {"sources"} else None
@@ -1116,7 +1129,6 @@ class WebUI:
                 hot.rss = feeds
         return _ok({"saved": True, "sources": self._configured_sources(private)[0]}, no_store=True)
 
-    @_managed
     async def share_gate_status(self):
         snapshot = await self._capability("get_status_snapshot")
         if not isinstance(snapshot, Mapping) or not _available(snapshot):
@@ -1189,7 +1201,6 @@ class WebUI:
             str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
         return item
 
-    @_managed
     async def favorites(self):
         limit, _ = _page(100)
         data = await self._capability("list_favorites", limit=limit)
@@ -1198,7 +1209,6 @@ class WebUI:
         return _ok({"available": _available(data),
                     "items": [item for row in rows[:limit] if (item := self._favorite(row, private))]}, no_store=True)
 
-    @_managed
     async def favorites_toggle(self):
         body = await request.json()
         row = body.get("item") if isinstance(body, dict) and set(body) == {"item"} else None
@@ -1215,7 +1225,6 @@ class WebUI:
                           if type(value.get(k)) is bool), None)
         return _ok({"favorited": value if type(value) is bool else None}, no_store=True)
 
-    @_managed
     async def media_storage(self):
         data = await self._capability("scan_temp_storage")
         if not isinstance(data, Mapping) or not _available(data):
@@ -1239,7 +1248,6 @@ class WebUI:
         return _ok({"available": True, "can_clean": activity.can_clean_media(), "buckets": buckets,
                     "total_bytes": _count(total, sum(b["bytes"] for b in buckets), 2**53 - 1)}, no_store=True)
 
-    @_managed
     async def media_storage_clean(self):
         body = await request.json()
         if not isinstance(body, dict) or set(body) != {"confirm"} or body["confirm"] is not True:
@@ -1252,7 +1260,6 @@ class WebUI:
         freed = data.get("freed_bytes", data.get("cleaned_bytes")) if isinstance(data, Mapping) else data
         return _ok({"freed_bytes": _count(freed, None, 2**53 - 1)}, no_store=True)
 
-    @_managed
     async def media_doctor(self):
         # No login refresh, profile opening, remote probes or test inference.
         def tools():
@@ -1351,9 +1358,10 @@ class WebUI:
             ("enable_card_unpacker", "通用卡片", "链接解包"),
             ("enable_forward_video", "合并转发", "视频"),
             ("enable_read_image_url", "网页长图", "图片"),
-            ("enable_owner_documents", "主人文档", "附件"),
         ):
             rows.append(dict(key=key, label=label, enabled=bool(cfg[key] and (key != "enable_forward_video" or native_ready)), detail=capability))
+        if cfg.get("enable_owner_documents") is True:
+            rows.append(dict(key="enable_owner_documents", label="主人文档", enabled=True, detail="私聊附件"))
         rows.append(dict(key="web", label=PLATFORMS["web"], enabled=bool(getattr(brief, "enabled", False)),
                          detail="早报采集" if getattr(brief, "rss", None) else "早报 · RSS 空"))
         return rows
@@ -1919,6 +1927,7 @@ class WebUI:
             for item in verifications:
                 counts[f"verify_{item['status']}"] += 1
 
+        private = (*self._secret_values(), getattr(surf, "owner_umo", ""))
         for idx, row in enumerate(surf.inbox()):
             at = float(row.get("time") or 0)
             status = str(row.get("status") or "received")
@@ -1927,12 +1936,14 @@ class WebUI:
                     counts["pm_blocked"] += 1
                 elif status in {"replied", "done"}:
                     counts["pm_today"] += 1
+            # Old inbox snapshots may predate redaction at ingestion.
+            reply = _safe_incoming(row.get("reply_text"), False, private)
             pms.append({
                 "id": idx + 1,
                 "peer_masked": "B 站网友",
-                "incoming": self._scrub_text(row.get("preview") or ""),
-                "reply": self._history_text(row.get("reply_text")),
-                "reply_text": self._history_text(row.get("reply_text")),
+                "incoming": _safe_incoming(row.get("preview"), False, private),
+                "reply": reply,
+                "reply_text": reply,
                 "status": status,
                 "blocked_reason": "疑似外链或隐私内容已拦截" if status == "blocked" else "",
                 "time_str": _format_ts(at),

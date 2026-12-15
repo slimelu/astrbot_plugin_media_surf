@@ -2,11 +2,11 @@
 
 # Media Surf · 媒体冲浪工作台
 
-**让 AstrBot 真正「看得懂音画视频、自己逛社区冲浪、还能在安静仪表台里一手掌控」的多平台媒体与冲浪工作台**
+**用 AstrBot 阅读 13 个平台的图文与视频，在工作台管理定时浏览和分享。**
 
-[![AstrBot](https://img.shields.io/badge/AstrBot-v4-5865F2?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Release](https://img.shields.io/badge/Release-v3.1.0-10B981?style=flat-square)](https://github.com/slimelu/astrbot_plugin_media_surf/releases)
+[![AstrBot](https://img.shields.io/badge/AstrBot-4.30%2B-5865F2?style=flat-square)](https://github.com/AstrBotDevs/AstrBot)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Release](https://img.shields.io/badge/Release-v3.1.1-10B981?style=flat-square)](https://github.com/slimelu/astrbot_plugin_media_surf/releases)
 [![License](https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square)](LICENSE)
 
 [核心亮点](#-核心亮点一览) · [系统架构](#-系统架构) · [快速安装](#-3-分钟快速安装与配置) · [WebUI 预览](#-界面预览) · [安全边界](#-安全与隐私边界) · [FAQ](#-常见问题-faq)
@@ -15,18 +15,19 @@
 
 ---
 
-它不只是一个「丢链接吐摘要」的解析插件。
+发送分享链接、卡片或视频后，机器人可以结合正文、画面、音轨和字幕回答问题。打开工作台可查看解析记录、登录状态、分享配额和环境自检结果。
 
-发一条 B 站长片、抖音短视频、小红书图文、合并转发里的聊天视频，或是外网 YouTube / X 链接，它会自动提取可核对的画面、音轨与字幕证据，供机器人直接结合上下文自然讨论；当你按需打开冲浪模块，它还能按作息自己逛 B 站、抖音、贴吧与热榜 RSS，打分挑出真正值得聊的好内容，经过防刷屏门控后再轻声分享给你——所有记录、配额、登录与自检，都收在一张安静、克制、无外部依赖的独立仪表台里。
-
-> **开箱即安全**：新安装默认仅启用链接与媒体解析；所有定时冲浪、社区互动与主动私聊分享均为 **默认关闭**，填入会话或扫码登录也不会擅自触发，按需逐项开启即可。
+> 新安装默认开启链接与媒体解析。主人私聊文档、定时浏览、社区互动和主动分享均默认关闭，扫码登录不会开启这些功能。
 
 ---
 
 ## ✨ 核心亮点一览
 
-### 1. 19 平台全能解析 & 音画双轨看视频
-- **广泛内容覆盖**：支持国内 **B 站、抖音、小红书、快手、视频号、公众号、微博、知乎、贴吧**，海外 **YouTube / Shorts、TikTok、X (Twitter)、Reddit**，以及 **聊天原生视频、平台分享卡片、合并转发视频、网页长图（`/读图`）、文档与通用网页 / RSS**。
+### 1. 13 个平台的图文和视频解析
+
+支持 B 站、抖音、小红书、快手、视频号、公众号、微博、知乎、贴吧、YouTube（含 Shorts）、TikTok、X（Twitter）和 Reddit。
+
+另支持分享卡片、聊天原生视频、合并转发视频、网页长图（`/读图`）和 RSS。原版宿主可直接处理受信任的临时视频文件和公开媒体链接，合并转发只读取其中的公开视频链接。
 - **短片音画合看，长片分时对齐**：
   - `≤ 5 分钟` 视频支持抽取 **32kbps 单声道原生音轨** 伴随关键帧画面送入多模态理解，听得见人声、语气与 BGM，不再只靠字幕猜剧情。
   - 长片自动启用 **场景突变关键帧故事板 + 字幕 / 语音转写时间轴对齐**；B 站视频结合高能进度条峰值选帧，超长片更有官方 `videoshot` 雪碧图零下载兜底。
@@ -51,9 +52,9 @@
 - **6 大主签清晰分区**：
   | 主签 | 核心能力 |
   | :--- | :--- |
-  | **总览大厅** | **今日分享仪**（配额进度、冷却倒计时、跳过原因）、跨平台收藏夹、快捷设置抽屉 |
-  | **媒体底座** | 按来源 / 结果筛选解析流水、检查多模态模型与能力路由、运行 Doctor 与临时缓存清理 |
-  | **B 站冲浪** | 扫码登录、观影评分记录、分 P 详情、待看清单与精细化互动开关 |
+  | **冲浪总览** | **今日分享仪**（配额进度、冷却倒计时、跳过原因）、跨平台收藏夹、快捷设置抽屉 |
+  | **媒体解析** | 按来源 / 结果筛选解析流水、检查多模态模型与能力路由、运行 Doctor 与临时缓存清理 |
+  | **B站冲浪** | 扫码登录、观影评分记录、分 P 详情、待看清单与精细化互动开关 |
   | **抖音冲浪** | 登录状态巡检、低频刷流记录与高分内容归档 |
   | **贴吧冲浪** | 扫码登录、常逛贴吧列表管理、通用 / 公开发言双模型分流 |
   | **热榜简报** | 30 天按日归档回看、304 命中与源健康监测、RSS 在线试抓与预设包管理 |
@@ -125,16 +126,35 @@ python -m pip install -r data/plugins/astrbot_plugin_media_surf/requirements.txt
 
 | 依赖项 | 级别 | 用途说明 |
 | :--- | :--- | :--- |
-| **AstrBot v4 & Python 3.10+** | 必需 | 推荐 Python 3.11+；核心依赖已随 `requirements.txt` 自动安装 |
+| **Python 3.11+ / AstrBot 4.30+** | 必需 | 插件最低要求。实测 [AstrBot 4.30.4](https://pypi.org/project/AstrBot/4.30.4/) 官方包搭配 Python 3.12，安装该宿主版本需要 Python 3.12+ |
 | **FFmpeg** | 推荐必需 | 抽帧故事板与 32kbps 音轨处理；优先使用系统 `ffmpeg`，缺失时自动回退内置 `imageio-ffmpeg` |
-| **yt-dlp** | 自动安装 | 多平台公开视频元信息与媒体流获取（已包含在 `requirements.txt`） |
+| **yt-dlp ≥ 2025.03.31** | 自动安装 | 获取公开视频信息与媒体流。`aiocqhttp`、`openai`、`mcp` 使用 AstrBot 自带版本 |
 | **Playwright + Chromium** | 可选 | 仅开启 **抖音定时冲浪** 时需要：`pip install playwright psutil && playwright install chromium` |
 | **curl_cffi** | 可选 | 增强部分公众号与反爬页面的抓取稳定性：`pip install curl_cffi` |
 | **网络代理** | 可选 | 访问 YouTube / X / Reddit / 海外 RSS 时，在配置项 `hot_topics.fallback_proxy` 填入 HTTP / SOCKS5 代理，或使用宿主 `HTTPS_PROXY` 环境变量 |
 
+### 可选联动插件
+
+- 陪伴插件（`astrbot_plugin_private_companion`）可提供作息与忙闲状态，并接管聊天视频处理。未安装时由 Media Surf 处理原生视频和合并转发视频。
+- 记忆插件（`astrbot_plugin_memory_companion`）可接收冲浪精选，供后续对话回顾。
+- `meme_manager` 可管理贴吧互动用的表情包。配置生图模型后，还能生成并收藏自绘表情。
+- 主人文档需另外接入兼容的 MarkItDown 工具，配置主人私聊会话，并显式开启 `discussion.enable_owner_documents`。旧版同时存有两份默认开启值的用户，升级后需要重新开启。
+
+### 旧版数据迁移
+
+[`tools/migrate.py`](tools/migrate.py) 用于离线迁移旧 `dsh_media`（含 `astrbot_plugin_dsh_media`）的数据目录与配置，也支持合并旧版 B 站和贴吧两个插件的数据。新安装无需运行。
+
+先备份并停止旧插件及目标插件的写入。在 AstrBot 根目录执行以下命令，将演练结果写入 `data` 目录外的空目录和新配置文件。
+
+```bash
+python data/plugins/astrbot_plugin_media_surf/tools/migrate.py --host-data data --destination migration-check/media --target-config migration-check/media_config.json --dry-run
+```
+
+确认校验通过后，去掉 `--dry-run`，把两个输出位置分别改为 `data/plugin_data/astrbot_plugin_media_surf` 和 `data/config/astrbot_plugin_media_surf_config.json`。脚本先在临时目录校验，再换入数据与配置。原始数据保留，演练副本也可能含登录资料，请妥善保管。
+
 ### 最小配置起步（开箱即用）
 1. **模型零负担**：所有模型字段均可留空——插件默认自动继承 AstrBot 的识图模型与当前会话模型；如需把视频视觉理解单独分流到特定多模态模型，填入 `general.video_visual_provider_id` 即可。
-2. **立即验证**：直接给机器人发一篇公开公众号文章或一条 B 站链接，再打开插件页进入 **冲浪工作台 → 媒体底座** 查看解析证据。
+2. **立即验证**：直接给机器人发一篇公开公众号文章或一条 B 站链接，再打开插件页进入 **冲浪工作台 → 媒体解析** 查看解析证据。
 3. **避让同类插件**：若已安装其他平台解析插件，在 **链接解析 → 跳过这些平台** 勾选对应平台即可和平共处。
 4. **按需解锁冲浪与主动分享**：
    - 先在 **使用范围与主人会话** 填写完整的私聊会话标识（UMO）；
@@ -150,19 +170,19 @@ python -m pip install -r data/plugins/astrbot_plugin_media_surf/requirements.txt
 <!--
   📸 发布前截图替换区（建议放入 docs/screenshots/ 目录后取消下方注释）：
   建议优先补充以下 3 组实机截图（宽度 1280px 左右，隐藏个人账号与会话 ID）：
-  1. 总览大厅（浅色主题 + 今日分享仪 & 跨平台收藏）
-  2. 媒体底座（深色主题 + 解析记录 & Doctor 环境自检）
+  1. 冲浪总览（浅色主题 + 今日分享仪 & 跨平台收藏）
+  2. 媒体解析（深色主题 + 解析记录 & Doctor 环境自检）
   3. 热榜简报（30 天归档 + 源健康度 & RSS 试抓面板）
 
   <table>
     <tr>
       <td width="50%">
-        <img src="docs/screenshots/overview-light.png" alt="总览大厅（浅色主题）" />
-        <p align="center"><b>总览大厅 · 浅色主题与今日分享仪</b></p>
+        <img src="docs/screenshots/overview-light.png" alt="冲浪总览（浅色主题）" />
+        <p align="center"><b>冲浪总览 · 浅色主题与今日分享仪</b></p>
       </td>
       <td width="50%">
-        <img src="docs/screenshots/media-dark.png" alt="媒体底座（深色主题）" />
-        <p align="center"><b>媒体底座 · 深色主题与 Doctor 自检</b></p>
+        <img src="docs/screenshots/media-dark.png" alt="媒体解析（深色主题）" />
+        <p align="center"><b>媒体解析 · 深色主题与 Doctor 自检</b></p>
       </td>
     </tr>
     <tr>
@@ -180,7 +200,7 @@ python -m pip install -r data/plugins/astrbot_plugin_media_surf/requirements.txt
 
 ## 🔒 安全与隐私边界
 
-1. **凭据与外发显式可控**：登录态、Cookie 与浏览数据仅保存在插件本地数据目录（`data/plugin_data/astrbot_plugin_media_surf/`），不进日志、不随源码打包；缺少字幕时默认允许必剪转写，若对音频外发敏感，可在 **视频与语音** 中一键关闭 `enable_bcut`。
+1. **登录态与音频转写**。插件数据保存在 `data/plugin_data/astrbot_plugin_media_surf/`。小红书优先匿名读取，需要重试时使用已登录浏览器的会话。Windows 用 DPAPI 保存加密备份，Linux、Docker 中的 Linux 容器及 macOS 只在内存中保留登录态。缺少字幕时默认允许必剪转写，可在 **视频与语音** 中关闭 `enable_bcut`。
 2. **公网与私聊人设硬隔离**：公开发言默认启用「仅角色名」安全模式，避免私聊背景设定泄露到评论区或贴吧；跨会话证据缓存仅保留客观媒体信息，重看引用与聊天上下文严格按会话隔离。
 3. **白名单安全清理**：WebUI 临时缓存清理严格限定在受控临时媒体路径，自动跳过带运行标记的活跃目录及近 1 小时内的音轨文件，**绝不触碰数据库、配置文件与账号登录态**（Windows 下基于 `pywin32` 独占句柄校验防误删，其他系统默认仅提供统计）。
 4. **外链与 RSS 防 SSRF**：RSS 在线试抓与公开链接解析内置主机与 IP 校验，拒绝内网 / 回环 / 保留地址与非 HTTP(S) 协议，并强制限制重定向跳数与响应体上限。
@@ -204,7 +224,7 @@ python -m pip install -r data/plugins/astrbot_plugin_media_surf/requirements.txt
 <details>
 <summary><b>3. 短视频一直提示无法听音频，只看了抽帧画面怎么办？</b></summary>
 
-首先在 **媒体底座 → Doctor** 检查 FFmpeg 是否就绪；其次原生音轨合看仅对 `≤ 5 分钟` 视频且检测到兼容音画输入的模型网关时启用，普通仅支持图文的 OpenAI 兼容接口会自动走「故事板 + 字幕 / 语音转写」路径，仍能完整理解音画内容。
+首先在 **媒体解析 → Doctor** 检查 FFmpeg 是否就绪；其次原生音轨合看仅对 `≤ 5 分钟` 视频且检测到兼容音画输入的模型网关时启用，普通仅支持图文的 OpenAI 兼容接口会自动走「故事板 + 字幕 / 语音转写」路径，仍能完整理解音画内容。
 </details>
 
 <details>

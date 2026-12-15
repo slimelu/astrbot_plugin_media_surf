@@ -36,7 +36,7 @@ from .core.owner import is_owner_private
 from .xhs_source import download_images, log_xhs_failure
 
 logger = get_logger("MediaSurf/Discussion")
-_BV = re.compile(r"(?<![A-Za-z0-9])BV[0-9A-Za-z]{10}(?![A-Za-z0-9])")
+_BV = re.compile(r"(?<![A-Za-z0-9])BV[0-9A-Za-z]{10}(?:\?p=[0-9]+)?(?![A-Za-z0-9]|\?p=)")
 _PUBLIC = {"wechat": wechat, "douyin": douyin, "kuaishou": kuaishou, "tieba": tieba, "zhihu": zhihu}
 
 def _record_allowed(record, umo, config):
@@ -104,7 +104,8 @@ def _classify_links(sources, web_cards, text):
     public = _public_targets(source for source in sources if source not in web_cards)
     if text and not (bili or xhs or public):
         for match in _BV.findall(text):
-            bili[match] = match
+            if target := bili_target(match):
+                bili[target] = target
     return {note: set(urls.values()) for note, urls in xhs.items()}, bili, public
 
 
