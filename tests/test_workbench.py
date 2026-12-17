@@ -72,7 +72,7 @@ async def test_settings_are_redacted_and_only_supplied_fields_change(panel):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", [
-    {"douyin_surf": {"per_round_limit": 4}}, {"douyin_surf": {"enabled": 1}},
+    {"douyin_surf": {"per_round_limit": 9}}, {"douyin_surf": {"enabled": 1}},
     {"share_gate": {"daily_limit": -1}}, {"share_gate": {"route_mode": "group"}},
     {"hot_topics": {"fallback_proxy": "http://internal.invalid"}},
     {"media": {"disabled_platforms": ["<b>"]}}, {"media": {"access_mode": "invalid"}},

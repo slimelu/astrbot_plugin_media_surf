@@ -35,11 +35,12 @@ from astrbot.api.web import (
 from .media import activity, daily_brief_web
 from .media.activity import MediaActivity, PLATFORMS
 from .media.core import share_gate
+from .media.daily_brief_web import douyin_error
 from .media.media_io import find_ffmpeg
 from .media.public_http import public_target
 from .media.auth.qrlogin import LoginStatus
 from .media.browser_qr import desktop_available
-from .media.core.config import (LEGACY_SWITCHES, MEDIA_BOUNDS, PLATFORMS as PLATFORM_LABELS, PluginConfig, _coerce_int,
+from .media.core.config import (DOUYIN_BOUNDS, LEGACY_SWITCHES, MEDIA_BOUNDS, PLATFORMS as PLATFORM_LABELS, PluginConfig, _coerce_int,
                                 _flatten_groups, persona_name, platform_enabled, platform_key, resolve_visual_provider)
 from .media.core.llm_client import CODEX_PORT, OPENCLAW_PORT, is_codex_gateway, is_openclaw_gateway
 from .media.bili_surf.inbox import _safe_incoming
@@ -93,7 +94,7 @@ MEDIA_FIELDS = frozenset({
 
 WORKBENCH_SECTIONS = {
     "public_persona": {"mode": "name", "persona_id": "", "custom_prompt": ""},
-    "douyin_surf": {"enabled": False, "share_enabled": False, "rounds_per_day": 2, "per_round_limit": 3},
+    "douyin_surf": {"enabled": False, "share_enabled": False, "rounds_per_day": 2, "per_round_limit": 3, "min_gap_minutes": 150},
     "hot_topics": {"enabled": False, "share_enabled": False},
     "share_gate": {"route_mode": "active_recent", "daily_limit": 4, "qq_video_card": True},
 }
@@ -125,7 +126,7 @@ def _workbench_patch(body):
             if key == "route_mode" and value not in {"active_recent", "qq_only"}:
                 raise ValueError("请选择有效的私聊投递方式")
             if type(value) is int:
-                low, high = (0, 100) if key == "daily_limit" else (1, defaults[key])
+                low, high = (0, 100) if key == "daily_limit" else DOUYIN_BOUNDS.get(key, (1, defaults[key]))
                 if not low <= value <= high:
                     raise ValueError(f"请填写 {low} 到 {high} 的整数")
         if items:
@@ -383,7 +384,7 @@ def _health(rows, private):
         name = _text(row.get("name") or row.get("source"), private, 64).removeprefix("rss:")
         status = str(row.get("status") or "").lower()
         code = _count(row.get("status_code") or row.get("http_status") or row.get("http_code") or status)
-        cached = code == 304 or row.get("not_modified") is True or status == "not_modified"
+        cached = code == 304 and status != "error" or row.get("not_modified") is True or status == "not_modified"
         count = _count(row.get("count", row.get("item_count")))
         if cached:
             state = "ok"
@@ -393,7 +394,9 @@ def _health(rows, private):
             state = "warn"
         else:
             state = "ok"
-        result.append({"name": {"douyin": "抖音热榜", "zhihu": "知乎热榜", "weibo": "微博热搜"}.get(name, name),
+        result.append({"http_status": code if 100 <= code <= 599 else 0,
+                       "error": douyin_error(row.get("error")) if name == "douyin" and state == "error" else "",
+                       "name": {"douyin": "抖音热榜", "zhihu": "知乎热榜", "weibo": "微博热搜"}.get(name, name),
                        "status": state, "count": count, "not_modified": cached,
                        "latency_ms": _count(row.get("latency_ms", row.get("ms", row.get("elapsed_ms"))), None)})
     return result
@@ -910,7 +913,7 @@ class WebUI:
         session = dy.session
         if detail:
             secrets = (*self._secret_values(), getattr(self.surf, "owner_umo", ""))
-            deadline, cached = dy.hot_cache
+            deadline, cached = dy.hot_cache[:2]
             # DouyinSurf.hot stores a one-hour monotonic deadline, not a wall clock.
             fetched = time.time() + deadline - time.monotonic() - 3600
             if cached and (not hot or fetched >= hot[0][1]):
@@ -945,7 +948,7 @@ class WebUI:
         rounds = rounds if type(rounds) is int and 0 <= rounds <= dy.rounds else 0
         next_at, due = "", 0
         if not reason:
-            cfg = dict(dy.bili.settings, schedule_mode="floating", rounds_per_day=dy.rounds)
+            cfg = dy.schedule_settings()
             slots = schedule_times(now, cfg)[rounds:] or schedule_times(now + timedelta(days=1), cfg)
             if slots:
                 earliest = stamp(state.get("started")) + cfg["min_gap_minutes"] * 60

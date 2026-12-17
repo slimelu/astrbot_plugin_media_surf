@@ -215,11 +215,27 @@ def clips(d):
         yield from clips(sub)
 
 
-async def fetch(kind, jar, ua, keyword="猫咪"):
+def hot_error(exc, status):
+    if status and status != 200:
+        return f"http_{status}"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(exc, Stop):
+        return "parse_error" if str(exc) in {"empty", "non-json", "unexpected-envelope"} else "restricted"
+    if isinstance(exc, httpx.ConnectError):
+        return "connect_error"
+    if isinstance(exc, (httpx.HTTPError, OSError)):
+        return "network_error"
+    return "unavailable"
+
+
+async def fetch(kind, jar, ua, keyword="猫咪", *, request_state=None):
     url, headers, body = request_parts(kind, jar, ua, keyword)
     async with asyncio.timeout(10), direct() as c:
         c.cookies.update(jar)
         async with c.stream("POST" if body else "GET", url, headers=headers, content=body or None) as r:
+            if request_state is not None:
+                request_state.status = r.status_code
             check_headers(r)
             raw = bytearray()
             async for block in r.aiter_bytes():

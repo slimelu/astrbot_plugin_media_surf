@@ -86,11 +86,12 @@ class ApiError(Exception):
     def __init__(self, code=None, errmsg=""):
         super().__init__("贴吧接口拒绝")
         self.code = code
-        self.errmsg = safe_text(errmsg)[:120]
+        self.errmsg = safe_text(errmsg)
 
     def detail(self, secrets=()):
         code = f" code={self.code}" if self.code is not None else ""
-        message = safe_text(self.errmsg, secrets)
+        message = " ".join(safe_text(self.errmsg, secrets).split())
+        message = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+", "***", message, flags=re.I)[:120]
         return f"{type(self).__name__}{code}" + (f": {message}" if message else "")
 
 
@@ -322,10 +323,11 @@ def _json_data(raw, *, already_signed=False):
     data = _dict(payload.get("data"))
     checks = [payload, data]
     checks.extend(_dict(source.get(key)) for source in (payload, data) for key in ("info", "vcode"))
-    message = " ".join(filter(None, (_text(payload.get("error_msg")), _text(payload.get("error")),
+    message = " ".join(filter(None, (_text(payload.get("error_msg")), _text(nested_error.get("error_msg")),
+                                     _text(data.get("error_msg")), _text(payload.get("error")),
                                      _text(payload.get("errmsg")), _text(payload.get("err_msg")), _text(payload.get("msg")),
-                                     _text(nested_error.get("errmsg")), _text(nested_error.get("err_msg")), _text(nested_error.get("error_msg")),
-                                     _text(data.get("errmsg")), _text(data.get("err_msg")), _text(data.get("error_msg")),
+                                     _text(nested_error.get("errmsg")), _text(nested_error.get("err_msg")), _text(nested_error.get("msg")),
+                                     _text(data.get("errmsg")), _text(data.get("err_msg")), _text(data.get("msg")),
                                      *(_text(item.get("str_reason")) for item in checks[2:]))))
     codes = _json_codes(payload)
     code = next((value for value in codes if value and not (already_signed and value == 160002)), 0)
@@ -347,7 +349,10 @@ def _pb_data(raw, *, write=False):
             if _is_risk(code, message):
                 raise RiskError(code, message)
             if response.has_message(2):
-                _reply_risk(response.child(2), code, message)
+                data = response.child(2)
+                _reply_risk(data, code, message)
+                if code and not message.strip():
+                    message = " ".join(data.string(i) for i in (5, 6, 18))
         _check_error(code, message)
         if not response.has_message(2):
             raise ProtocolError("贴吧 protobuf 响应缺少数据结构")

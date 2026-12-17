@@ -416,7 +416,7 @@ def test_xss_and_defaults():
     code = (Path(__file__).parents[1] / "views/media_surf/app.js").read_text("utf8")
     assert "ENABLE_ROAM: false," in code
     js = ""
-    for name in ("esc", "num", "normalizeBarName", "roamRow"):
+    for name in ("esc", "num", "normalizeBarName", "safeUrl", "publicLink", "copyLinkButton", "roamRow"):
         start = code.index("  function " + name + "(")
         js += code[start:code.index("\n  }", start) + 4] + "\n"
     js += 'console.log(roamRow({bar_name: "\\"><img onerror=x>",reason:"<script>", state:"lurk"}))'
@@ -531,3 +531,20 @@ def test_visible_reply_breaks_deletion_streak(dive):
         assert row["delete_count"] == int(not visible)
         assert row["state"] == ("mingle" if visible else "cooldown")
         now += 9 * DAY
+
+
+async def test_rejected_once_with_safe_message(dive, caplog):
+    mature(dive)
+    jobs.decide.side_effect = [GOOD, verdict(like=False)]
+    payload = {"error": {"errno": 271, "error_msg": "内容未获通过 私聊词\n" + "文" * 160}}
+    with pytest.raises(tieba.ApiError) as caught:
+        tieba._json_data(json.dumps(payload).encode())
+    dive.client.reply.side_effect = caught.value
+    await dive.roam_round(manual=True)
+    dive.client.reply.assert_awaited_once()
+    row = dive.store.action_page(1, 0)[0]
+    assert row["status"] == "rejected"
+    detail = row["error_detail"]
+    assert detail.startswith("ApiError code=271: 内容未获通过") and detail in caplog.text
+    assert "私聊词" not in detail and "\n" not in detail and len(detail.split(": ", 1)[1]) <= 120
+    assert not dive.store.due(time.time() + 610)

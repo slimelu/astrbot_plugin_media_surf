@@ -12,14 +12,15 @@ from pathlib import Path
 import re
 import tempfile
 import time
+from types import SimpleNamespace
 from urllib.parse import quote
 
 from . import client, login
 from .. import video_routes as video
-from ..bili_surf.inbox import unsafe_message
+from ..bili_surf.inbox import approved_text, unsafe_message
 from ..bili_surf.settings import schedule_times
 from ..bili_surf.store import atomic_json
-from ..core.config import with_private_persona
+from ..core.config import DOUYIN_BOUNDS, with_private_persona
 from ..core.host_bridge import send_to_owner
 from ..core.owner import private_target
 from ..core.llm_client import chat_with_fallback, codex_chat, extract_json, is_codex_gateway, resolve_providers
@@ -48,8 +49,10 @@ class NativeVideo(VideoPipeline):
         return ""
 
 
-def positive_int(value, bound):
-    return min(bound, max(1, value)) if type(value) is int else bound
+def surf_int(opts, key, default):
+    value = opts.get(key)
+    low, high = DOUYIN_BOUNDS[key]
+    return min(high, max(low, value)) if type(value) is int else default
 
 
 def _transcript(value):
@@ -121,8 +124,13 @@ class DouyinSurf:
         self.enabled = opts.get("enabled") is True
         self.sharing = opts.get("share_enabled") is True
         self.provider_id = opts.get("provider_id", "")
-        self.rounds = positive_int(opts.get("rounds_per_day"), 2)
-        self.limit = positive_int(opts.get("per_round_limit"), 3)
+        self.rounds = surf_int(opts, "rounds_per_day", 2)
+        self.limit = surf_int(opts, "per_round_limit", 3)
+        self.min_gap_minutes = surf_int(opts, "min_gap_minutes", 150)
+
+    def schedule_settings(self):
+        return dict(self.bili.settings, schedule_mode="floating", rounds_per_day=self.rounds,
+                    min_gap_minutes=self.min_gap_minutes)
 
     async def apply_settings(self, settings):
         self._configure(settings)
@@ -187,7 +195,7 @@ class DouyinSurf:
         except Exception:
             log.warning("抖音暂停提醒未送达，不重试")
 
-    async def read(self, kind, value=None, path=None):
+    async def read(self, kind, value=None, path=None, *, request_state=None):
         async with self.lock:
             if not self.active:
                 return None
@@ -209,29 +217,48 @@ class DouyinSurf:
                 if kind == "mp4":
                     await client.download(value, ua, path)
                     return True
+                if request_state is not None:
+                    return await client.fetch(kind, jar, ua, value, request_state=request_state)
                 return await client.fetch(kind, jar, ua, value)
             except client.Stop as exc:
+                if request_state is not None:
+                    request_state.error = client.hot_error(exc, request_state.status)
+                    if (str(exc) in {"empty", "non-json", "unexpected-envelope"}
+                            or request_state.status >= 500 and str(exc) in {"rejected", "html"}):
+                        return None
                 await self.stop_once(str(exc))
             except Exception as exc:
+                if request_state is not None:
+                    request_state.error = client.hot_error(exc, request_state.status)
                 if not self.session or self.generation != generation:
                     await self.stop_once()
                 else:
                     log.info("Douyin read skipped (%s)", type(exc).__name__)
         return None
 
-    async def hot(self):
-        if not self.active:
-            return []
+    async def hot(self, *, request_state=None):
+        state = request_state or SimpleNamespace(status=0, error="")
         if self.hot_cache[0] > time.monotonic():
-            return self.hot_cache[1]
-        data = await self.read("hot")
+            _, rows, state.status, state.error = self.hot_cache
+            return rows if self.active else []
+        if not self.active:
+            state.error = "inactive"
+            return []
+        state.status, state.error = 0, ""
+        data = await self.read("hot", request_state=state)
+        payload = data.get("data") if isinstance(data, dict) else None
+        words = payload.get("word_list", []) if isinstance(payload, dict) else []
         rows = []
-        for item in ((data or {}).get("data") or {}).get("word_list", [])[:15]:
-            title = approved_text(item.get("word"), 2, 100)
+        if not isinstance(words, list):
+            words, state.error = [], "parse_error"
+        for item in words[:15]:
+            title = approved_text(item.get("word"), 2, 100) if isinstance(item, dict) and isinstance(item.get("word"), str) else ""
             if title:
                 rows.append(dict(source="douyin", title=title, summary="",
                                  url=client.BASE + "/search/" + quote(title, safe="")))
-        self.hot_cache = (time.monotonic() + 3600, rows)
+        if not rows and not state.error:
+            state.error = "empty_word_list" if data is not None else "unavailable"
+        self.hot_cache = (time.monotonic() + (3600 if rows else 300), rows, state.status, state.error)
         return rows
 
     async def _loop(self):
@@ -246,7 +273,7 @@ class DouyinSurf:
     async def tick(self, now):
         if not self.active:
             return
-        schedule = dict(self.bili.settings, schedule_mode="floating", rounds_per_day=self.rounds)
+        schedule = self.schedule_settings()
         due = sum(t <= now for t in schedule_times(now, schedule))
         if not due or await self.bili._quiet() or not self.active:
             return

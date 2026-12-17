@@ -737,6 +737,11 @@ class Dive:
     def write_started(self, kind):
         self.store.mark_write(time.time(), sign=kind == 'sign')
 
+    def rejection_detail(self, error):
+        detail = error.detail(self.prompt_secrets())
+        logger.warning("贴吧拒收，已跳过本次发送（%s）", detail)
+        return detail
+
     def write_rejected(self, error):
         if isinstance(error, RiskError):
             self.store.breaker(time.time() + self.breaker_seconds, error.detail(self.store.credentials.values()))
@@ -889,7 +894,7 @@ class Dive:
             except ApiError as error:
                 until = time.time() + self.breaker_seconds if isinstance(error, RiskError) else 0
                 self.store.finish_reply(key, 'rejected', content,
-                                        error_detail=error.detail(self.store.credentials.values()),
+                                        error_detail=self.rejection_detail(error),
                                         breaker_until=until, image_attached=False)
                 if isinstance(error, AuthError):
                     self.write_rejected(error)
@@ -1069,7 +1074,7 @@ class Dive:
                 self.store.block_roam(item["bar"], "吧务警告")
             until = time.time() + self.breaker_seconds if isinstance(error, RiskError) else 0
             self.store.finish_reply(key, 'rejected', cleaned,
-                                    error_detail=error.detail(self.store.credentials.values()),
+                                    error_detail=self.rejection_detail(error),
                                     breaker_until=until, image_attached=False)
             if isinstance(error, AuthError):
                 self.write_rejected(error)

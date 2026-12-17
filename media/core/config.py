@@ -11,6 +11,7 @@ from .constants import ACCESS_MODES, QUALITY_TO_KBPS
 
 
 # Settings editable in the dashboard use the same validation bounds on reload.
+DOUYIN_BOUNDS = {"rounds_per_day": (1, 6), "per_round_limit": (1, 8), "min_gap_minutes": (30, 720)}
 MEDIA_BOUNDS = {
     "short_video_threshold_sec": (10, 300),
     "storyboard_timeout_sec": (10, 150),

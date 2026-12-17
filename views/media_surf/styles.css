@@ -2276,3 +2276,22 @@ body {
     animation: none !important;
   }
 }
+
+.copy-link {
+  display: inline-block;
+  flex: none;
+  margin-inline-start: .45em;
+  padding: .12em .44em;
+  line-height: 1.5;
+  font-family: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  color: inherit;
+  background: transparent;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 6px;
+  cursor: pointer;
+  opacity: .78;
+}
+.copy-link:hover, .copy-link:focus-visible { opacity: 1; background: color-mix(in srgb, currentColor 8%, transparent); }
+.copy-field { width: min(100%, 20rem); min-width: 0; box-sizing: border-box; font-size: 14px; }

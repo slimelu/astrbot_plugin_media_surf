@@ -10,7 +10,7 @@
   };
   const EXTRA_SETTINGS = {
     public_persona: { mode: "name", persona_id: "", custom_prompt: "" },
-    douyin_surf: { enabled: false, share_enabled: false, rounds_per_day: 2, per_round_limit: 3 },
+    douyin_surf: { enabled: false, share_enabled: false, rounds_per_day: 2, per_round_limit: 3, min_gap_minutes: 150 },
     hot_topics: { enabled: false, share_enabled: false },
     share_gate: { daily_limit: 4, qq_video_card: true, route_mode: "active_recent" },
   };
@@ -1208,6 +1208,44 @@
     }
   }
 
+  function copyLinkButton(raw) {
+    const url = publicLink(raw);
+    return url ? `<button type="button" class="copy-link" data-copy-url="${esc(url)}">复制链接</button>` : "";
+  }
+
+  async function copyLink(button) {
+    const url = publicLink(button.dataset.copyUrl);
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      const field = document.createElement("textarea");
+      field.readOnly = true;
+      field.value = url;
+      field.className = "copy-field";
+      field.setAttribute("aria-label", "链接已选中，请手动复制");
+      button.after(field);
+      field.focus();
+      field.select();
+      let copied = false;
+      try { copied = document.execCommand("copy"); } catch { /* Manual copy below. */ }
+      if (!copied) {
+        button.textContent = "请手动复制";
+        field.addEventListener("blur", () => {
+          field.remove();
+          button.textContent = "复制链接";
+        }, { once: true });
+        return;
+      }
+      field.remove();
+      button.focus({ preventScroll: true });
+    }
+    button.textContent = "已复制";
+    setTimeout(() => {
+      if (button.textContent === "已复制") button.textContent = "复制链接";
+    }, 1600);
+  }
+
   function savedItem(platform, row) {
     let url = row.url;
     const bvid = safeBvid(row.bvid);
@@ -1288,7 +1326,7 @@
             </div>
             <h3 class="fav-entry-title">${
               item.url
-                ? `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}<span class="fav-ext" aria-hidden="true"> ↗</span></a>`
+                ? `<a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}<span class="fav-ext" aria-hidden="true"> ↗</span></a>${copyLinkButton(item.url)}`
                 : esc(item.title)
             }</h3>
             ${item.summary ? `<p class="fav-entry-summary">${esc(item.summary)}</p>` : ""}
@@ -1571,7 +1609,7 @@
       const safeHref = publicLink(r.url);
       const hasValidLink = /^https:\/\/www\.douyin\.com\/video\/[0-9]{5,24}$/.test(safeHref);
       const linkHtml = hasValidLink
-        ? `<a class="st-title-link" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">${title} ↗</a>`
+        ? `<a class="st-title-link" href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">${title} ↗</a>${copyLinkButton(safeHref)}`
         : `<span class="st-title-text">${title}</span>`;
 
       const scoreVal = r.score != null && Number.isFinite(Number(r.score)) ? Number(r.score) : null;
@@ -2121,7 +2159,7 @@
                 ${pic ? `<div class="watch-detail-cover"><img src="${esc(pic)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-cover-fallback="1" /></div>` : ""}
                 <div class="watch-detail-info">
                   <h4 class="watch-detail-title">
-                    ${biliUrl ? `<a href="${esc(biliUrl)}" target="_blank" rel="noopener noreferrer">${esc(row.title)} ↗</a>` : esc(row.title)}
+                    ${biliUrl ? `<a href="${esc(biliUrl)}" target="_blank" rel="noopener noreferrer">${esc(row.title)} ↗</a>${copyLinkButton(biliUrl)}` : esc(row.title)}
                   </h4>
                   <div class="watch-detail-meta tnum">
                     <span class="mono">${esc(row.bvid)}</span>
@@ -2211,7 +2249,7 @@
         const links = (item.linked_bvids || [])
           .map((bv) => safeBvid(bv))
           .filter(Boolean)
-          .map((bv) => `<a class="mono" href="https://www.bilibili.com/video/${bv}" target="_blank" rel="noopener noreferrer">${bv} ↗</a>`)
+          .map((bv) => `<a class="mono" href="https://www.bilibili.com/video/${bv}" target="_blank" rel="noopener noreferrer">${bv} ↗</a>${copyLinkButton(`https://www.bilibili.com/video/${bv}`)}`)
           .join(" ");
         return `
           <div class="flat-row">
@@ -2285,7 +2323,7 @@
                 </div>
               </div>
               <div class="flat-meta tnum">
-                ${bvidSafe ? `<a class="mono" href="https://www.bilibili.com/video/${bvidSafe}" target="_blank" rel="noopener noreferrer">${bvidSafe}</a>` : `<span class="mono">${esc(row.bvid || "")}</span>`}
+                ${bvidSafe ? `<a class="mono" href="https://www.bilibili.com/video/${bvidSafe}" target="_blank" rel="noopener noreferrer">${bvidSafe}</a>${copyLinkButton(`https://www.bilibili.com/video/${bvidSafe}`)}` : `<span class="mono">${esc(row.bvid || "")}</span>`}
                 <span>${esc(row.time_str || "")}</span>
               </div>
             </div>
@@ -2543,7 +2581,7 @@
       `;
     }
 
-    const errHtml = item.error_detail ? `<div class="floor-error">${esc(item.error_detail)}</div>` : "";
+    const errHtml = item.error_detail ? `<div class="floor-error">${item.status === "rejected" ? "贴吧拒收，已跳过本次发送。 " : ""}${esc(item.error_detail)}</div>` : "";
     const showThreadLink = opts.showThreadLink && item.title;
     const tid = safeTid(item.tid);
 
@@ -2558,7 +2596,7 @@
             ${opts.showBar && item.bar ? `<span class="bar-chip">${esc(normalizeBarName(item.bar))}</span>` : ""}
             ${showThreadLink
               ? tid
-                ? `<a class="thread-title-link st-title-sm" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">${esc(item.title)} ↗</a>`
+                ? `<a class="thread-title-link st-title-sm" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">${esc(item.title)} ↗</a>${copyLinkButton(`https://tieba.baidu.com/p/${tid}`)}`
                 : `<span class="st-title-sm">${esc(item.title)}</span>`
               : ""}
           </div>
@@ -2664,7 +2702,7 @@
                   <div class="watch-main-col">
                     <div class="watch-title-line">
                       ${tid
-                        ? `<a class="thread-title-link" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">${esc(th.title || "贴吧原帖")} ↗</a>`
+                        ? `<a class="thread-title-link" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">${esc(th.title || "贴吧原帖")} ↗</a>${copyLinkButton(`https://tieba.baidu.com/p/${tid}`)}`
                         : `<span class="thread-title-link">${esc(th.title || "贴吧原帖")}</span>`}
                     </div>
                     <div class="watch-meta-line tnum">
@@ -2798,7 +2836,7 @@
                 <div class="watch-main-col">
                   <div class="watch-title-line">
                     ${tid
-                      ? `<a class="thread-title-link st-title-sm" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">${esc(item.title || "贴吧原帖")} ↗</a>`
+                      ? `<a class="thread-title-link st-title-sm" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">${esc(item.title || "贴吧原帖")} ↗</a>${copyLinkButton(`https://tieba.baidu.com/p/${tid}`)}`
                       : item.title ? `<span class="st-title-sm">${esc(item.title)}</span>` : `<span class="st-title-sm">贴吧见闻</span>`}
                   </div>
                   <div class="watch-meta-line tnum">
@@ -2911,7 +2949,7 @@
                        .join("")}
                    </div>`
                 : ""}
-              ${tid ? `<a class="section-meta st-self-end" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">最近交集原帖 ↗</a>` : ""}
+              ${tid ? `<a class="section-meta st-self-end" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">最近交集原帖 ↗</a>${copyLinkButton(`https://tieba.baidu.com/p/${tid}`)}` : ""}
             </article>
           `;
         })
@@ -2995,7 +3033,7 @@
             <div class="rule-block">
               <div class="rule-block-head">
                 <span>置顶吧规提炼红线</span>
-                ${tid ? `<a class="mono" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">原帖 p/${tid} ↗</a>` : `<span class="s-hint">暂无原帖链接</span>`}
+                ${tid ? `<a class="mono" href="https://tieba.baidu.com/p/${tid}" target="_blank" rel="noopener noreferrer">原帖 p/${tid} ↗</a>${copyLinkButton(`https://tieba.baidu.com/p/${tid}`)}` : `<span class="s-hint">暂无原帖链接</span>`}
               </div>
               <div class="rule-auto-box ui-inset ${hasRules ? "" : "is-empty"}">${hasRules ? esc(item.rules_text) : "首次逛该吧时会自动提取置顶吧规，也可点击右上角手动提取"}</div>
             </div>
@@ -3239,7 +3277,7 @@
     if (typeof raw !== "string" || !/^https?:\/\/[a-z0-9.-]+\/$/i.test(raw)) return "";
     try {
       const url = new URL(raw);
-      return `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">平台首页</a>`;
+      return `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">平台首页</a>${copyLinkButton(url.href)}`;
     } catch {
       return "";
     }
@@ -3381,7 +3419,8 @@
           : ["warn", "is-warn", "待检查"];
       const latency = row.latency_ms == null ? "—" : `${num(row.latency_ms)} ms`;
       const countTxt = `${num(row.count)} 条`;
-      const tip = `${row.name || "未知源"} · ${label} · ${latency} · ${countTxt}${row.not_modified ? " · 304 省流" : ""}`;
+      const diagnosis = [row.http_status ? "HTTP " + num(row.http_status) : "", row.error].filter(Boolean).join(" · ");
+      const tip = `${row.name || "未知源"} · ${label}${diagnosis ? " · " + diagnosis : ""} · ${latency} · ${countTxt}${row.not_modified ? " · 304 省流" : ""}`;
       return `<div class="health-chip ${cls}" title="${esc(tip)}">
         <i class="dot is-${tone}" aria-hidden="true"></i>
         <strong class="bf-health-name">${esc(row.name)}</strong>
@@ -3397,7 +3436,9 @@
   }
 
   function renderDyHot(rows) {
-    const hot = Array.isArray(rows) ? rows : [];
+    const hot = (Array.isArray(rows) ? rows : []).map(row => ({
+      ...row, url: publicLink("https://www.douyin.com/search/" + encodeURIComponent(row.title || "").replace(/'/g, "%27")),
+    }));
     const emptyHtml = typeof emptyState === "function"
       ? emptyState("暂未采集到热榜", "完成抖音登录后，这里会同步展示热门榜单。", true)
       : '<div class="empty-state is-compact">暂未采集到热榜，完成抖音登录后再来看看。</div>';
@@ -3413,7 +3454,7 @@
       </div>
       ${hot.length ? `<ol class="bf-dy-list">${hot.map((row, index) => `<li class="bf-dy-item">
         <span class="brief-rank bf-dy-rank tnum${index < 3 ? " is-top" : ""}">${String(index + 1).padStart(2, "0")}</span>
-        <span class="bf-dy-title">${esc(row.title)}</span>
+        <span class="bf-dy-title">${row.url ? `<a href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">${esc(row.title)} ↗</a>${copyLinkButton(row.url)}` : esc(row.title)}</span>
         ${savedActions("brief", { ...row, source: "抖音热榜" }, true)}
       </li>`).join("")}</ol>` : emptyHtml}`;
   }
@@ -3459,7 +3500,7 @@
           </div>
           <div class="bf-story-foot">
             ${url
-              ? `<a class="btn btn-sm bf-read-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">阅读原文 ↗</a>`
+              ? `<a class="btn btn-sm bf-read-link" href="${esc(url)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">阅读原文 ↗</a>${copyLinkButton(url)}`
               : '<span class="section-meta">暂无可展示的原链</span>'}
             ${savedActions("brief", item)}
           </div>
@@ -3621,7 +3662,7 @@
         <ol class="bf-preview-list">${rows.map((item, idx) => {
           const link = publicLink(item.url);
           const titleHtml = link
-            ? `<a class="bf-preview-title" href="${esc(link)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(item.title)} ↗</a>`
+            ? `<a class="bf-preview-title" href="${esc(link)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(item.title)} ↗</a>${copyLinkButton(link)}`
             : `<span class="bf-preview-title">${esc(item.title)}</span>`;
           const snippetHtml = item.summary
             ? `<span class="bf-preview-snippet">${esc(item.summary)}</span>`
@@ -4448,11 +4489,12 @@
             <div class="s-row">
               <div class="s-meta">
                 <div class="s-label">浏览频率</div>
-                <div class="s-hint">需要单独完成抖音登录。每天最多 2 轮，每轮最多 3 条。</div>
+                <div class="s-hint">需要单独完成抖音登录。每天最多 6 轮，每轮最多 8 条。实际轮数取决于清醒时段和间隔。</div>
               </div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">每天 <input class="field-input" type="number" min="1" max="2" data-bind-int="douyin_surf.rounds_per_day" value="${num(d.rounds_per_day, 2)}" /> 轮</label>
-                <label class="param-pair">每轮 <input class="field-input" type="number" min="1" max="3" data-bind-int="douyin_surf.per_round_limit" value="${num(d.per_round_limit, 3)}" /> 条</label>
+                <label class="param-pair">每天 <input class="field-input" type="number" min="1" max="6" data-bind-int="douyin_surf.rounds_per_day" value="${num(d.rounds_per_day, 2)}" /> 轮</label>
+                <label class="param-pair">每轮 <input class="field-input" type="number" min="1" max="8" data-bind-int="douyin_surf.per_round_limit" value="${num(d.per_round_limit, 3)}" /> 条</label>
+                <label class="param-pair">最小间隔 <input class="field-input" type="number" min="30" max="720" data-bind-int="douyin_surf.min_gap_minutes" value="${num(d.min_gap_minutes, 150)}" /> 分</label>
               </div>
             </div>
             ${toggle("douyin_surf", "share_enabled", "私聊推荐短片", d.share_enabled)}
@@ -4889,11 +4931,15 @@
     const status = { candidate: "候选", lurk: "潜水", mingle: "可回帖", cooldown: "冷却", blocked: "已拉黑" };
     const sources = { park: "分类", mention: "读帖", hot: "热议" };
     const blocked = row.state === "blocked";
+    const fname = String(row.bar_name || "").trim();
+    const barUrl = fname ? "https://tieba.baidu.com/f?kw=" + encodeURIComponent(fname).replace(/'/g, "%27") : "";
+    const label = esc(normalizeBarName(fname));
+    const barLink = barUrl ? `<a href="${esc(barUrl)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>${copyLinkButton(barUrl)}` : label;
     const until = num(row.next_allowed_at) > 0 ? " · 至 " + new Date(row.next_allowed_at * 1000).toLocaleString() : "";
     const button = (action, label) => `<button type="button" class="btn btn-ghost btn-sm" data-roam="${action}" data-bar="${esc(row.bar_name)}">${label}</button>`;
     return `<div class="s-row">
       <div class="s-meta">
-        <div class="s-label">${esc(normalizeBarName(row.bar_name))} · ${esc(status[row.state] || "未知")} · ${esc(sources[row.source] || "其他")}</div>
+        <div class="s-label">${barLink} · ${esc(status[row.state] || "未知")} · ${esc(sources[row.source] || "其他")}</div>
         <div class="s-hint">观察 ${num(row.seen_count)} · 点赞 ${num(row.like_count)} · 回帖 ${num(row.reply_count)} · 删帖 ${num(row.delete_count)} ${esc(row.reason)}${esc(until)}</div>
       </div>
       <div class="s-ctrl inline-params">
@@ -5653,6 +5699,14 @@
       }
     });
     $("btnCloseCopy").addEventListener("click", () => $("copyDialog").close());
+    document.addEventListener("click", event => {
+      const button = event.target.closest("[data-copy-url]");
+      if (!button) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void copyLink(button);
+    }, true);
+
     document.addEventListener("click", event => {
       const action = event.target.closest("[data-lib-star], [data-lib-copy]");
       if (action && !action.disabled) libraryAction(action).catch(() => libraryNotice("操作未完成，请刷新重试"));

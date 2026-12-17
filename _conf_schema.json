@@ -136,8 +136,9 @@
   }},
   "douyin_surf": {"type": "object", "description": "抖音冲浪", "items": {
     "enabled": {"type": "bool", "default": false, "description": "定时浏览抖音", "hint": "可选，需要独立浏览器登录。关闭不影响普通分享链接的公开内容解析。"},
-    "rounds_per_day": {"type": "int", "default": 2, "description": "每天浏览轮数（1～2）"},
-    "per_round_limit": {"type": "int", "default": 3, "description": "每轮最多观看（1～3 条）"},
+    "rounds_per_day": {"type": "int", "default": 2, "description": "每天浏览轮数（1～6）"},
+    "per_round_limit": {"type": "int", "default": 3, "description": "每轮最多观看（1～8 条）"},
+    "min_gap_minutes": {"type": "int", "default": 150, "description": "抖音轮次最小间隔（30～720 分钟）"},
     "share_enabled": {"type": "bool", "default": false, "description": "允许私聊分享高分视频和登录失效提醒"},
     "provider_id": {"type": "string", "default": "", "invisible": true}
   }},

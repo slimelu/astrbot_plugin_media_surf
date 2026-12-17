@@ -455,7 +455,7 @@ class HotTopics(BriefArchive):
                 if is_rss:
                     result = await fetch_rss(rss_url, name, request_state=state, **self.web_options)
                 elif name == "douyin":
-                    result = await self.douyin_feed()
+                    result = await self.douyin_feed(request_state=state)
                 elif hot_only:
                     slot = REFRESH_BUDGET / 5
                     result = await asyncio.wait_for(
@@ -471,10 +471,13 @@ class HotTopics(BriefArchive):
             status = "304" if hit else "ok" if ok else "error"
             error = "" if ok else (f"HTTP {state.status}" if state.status and state.status != 200
                                    else "未能获取有效内容")
+            if not is_rss and name == "douyin" and not ok:
+                error = getattr(state, "error", "") or error
             health = dict(source=key, status=status, http_status=state.status, item_count=len(rows),
                           latency_ms=round((time.monotonic() - started) * 1000), not_modified=hit,
                           error=error, updated_at=self.clock())
-            logger.info("Daily brief source %s status=%s count=%s", "rss" if is_rss else name, status, len(rows))
+            logger.info("Daily brief source %s status=%s http=%s count=%s error=%s",
+                        "rss" if is_rss else name, status, state.status, len(rows), error or "-")
             return ([{**row, "rss": True} for row in rows] if is_rss else rows), health, state.saved
 
         async with httpx.AsyncClient(trust_env=False, timeout=8) as client:

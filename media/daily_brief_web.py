@@ -552,6 +552,14 @@ def _brief_item(row, index):
     }
 
 
+def douyin_error(value):
+    if isinstance(value, str) and re.fullmatch(
+            r"http_[1-5]\d\d|timeout|empty_word_list|parse_error|restricted|inactive|"
+            r"unavailable|connect_error|network_error", value):
+        return value
+    return ""
+
+
 def _health_snapshot(rounds):
     # Newest result per source. A manual hot-only refresh must not drop earlier RSS results.
     latest = {}
@@ -572,12 +580,13 @@ def _health_snapshot(rounds):
                 status = "ok" if row.get("ok") else "error"
             http = row.get("http_status", 0)
             http = http if type(http) is int and 100 <= http <= 599 else 0
+            detail = douyin_error(row.get("error")) if name == "douyin" else ""
             count = row.get("item_count", row.get("count", 0))
             latest[name] = {
                 "source": _public_label(name, 100), "status": status, "http_status": http,
                 "item_count": count if type(count) is int else 0, "latency_ms": row.get("latency_ms", 0),
                 "not_modified": status == "304", "updated_at": row.get("updated_at", stamp),
-                "error": "" if status != "error" else (f"HTTP {http}" if http and http != 200 else "未能获取有效内容"),
+                "error": "" if status != "error" else detail or (f"HTTP {http}" if http and http != 200 else "未能获取有效内容"),
             }
     return list(latest.values())
 
