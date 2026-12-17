@@ -92,7 +92,7 @@ def extract(platform, url):
             result[key] = {lang: [{"url": f.get("url"), "ext": f.get("ext")} for f in tracks
                                   if f.get("ext") in ("json3", "vtt")]
                            for lang, tracks in (data.get(key) or {}).items()
-                           if lang.split("-")[0] in ("zh", "en")}
+                           if isinstance(lang, str) and len(lang) <= 32 and lang != "live_chat"}
         return result
 
 

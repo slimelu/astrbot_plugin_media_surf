@@ -1,7 +1,7 @@
 name: astrbot_plugin_media_surf
 display_name: 媒体冲浪工作台
 desc: "读取 13 个平台的分享链接、图文和视频，按需开启定时浏览与热点分享。插件要求 Python 3.11+、AstrBot 4.30+。"
-version: 3.2.1
+version: 3.3.0
 astrbot_version: ">=4.30"
 author: slimelu
 repo: https://github.com/slimelu/astrbot_plugin_media_surf

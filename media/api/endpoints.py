@@ -99,7 +99,7 @@ async def get_video_playback(client: BilibiliHTTPClient, bvid: str, cid: str) ->
     """Fetch public DASH tracks through the shared client and guest fallback."""
     return await client.request_json(
         "GET", f"{API_BASE}/x/player/playurl",
-        params={"bvid": bvid, "cid": cid, "qn": 16, "fnval": 4048, "fnver": 0, "fourk": 0},
+        params={"bvid": bvid, "cid": cid, "qn": 64, "fnval": 4048, "fnver": 0, "fourk": 0},
     )
 
 

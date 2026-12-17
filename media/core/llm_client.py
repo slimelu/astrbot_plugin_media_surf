@@ -24,10 +24,12 @@ OPENCLAW_CHAT_TIMEOUT = 140
 _RETRYABLE_STATUS = {401, 403, 408, 429, 500, 502, 503, 504}
 _JSON_START = re.compile(r"[\[{]")
 _LOG_PURPOSES = {
+    "DECISION_API", "BILI_EARLY", "DOUYIN_PREFILTER", "BILI_AUDIT",
+    "TIEBA_DECISION", "HOT_DECISION", "RECENT_SHARE_DECISION",
     "BILI_COMMENT", "BILI_DYNAMIC", "BILI_PM", "BILI_PREFILTER", "BILI_REPLY",
     "BILI_SEARCH", "BILI_SHARE", "BILI_STORYBOARD", "BILI_WATCH", "BILI_WATCHLIST",
     "DAILY_BRIEF_CURATE", "HOT_SHARE", "DOUYIN_WATCH",
-    "MEDIA_IMAGE_URL", "MEDIA_STORYBOARD", "MEDIA_VIDEO_COVER",
+    "MEDIA_IMAGE_URL", "MEDIA_STORYBOARD", "MEDIA_VIDEO_COVER", "VIDEO_ACK",
     "TIEBA_REPLY", "TIEBA_NEW_POST", "TIEBA_RECOMMEND",
 }
 
@@ -66,16 +68,16 @@ def _is_local_gateway(provider, port):
         return False
 
 
-def _gateway_port(name):
+def _gateway_port(name, default):
     try:
-        port = int(os.getenv(name, ""))
+        port = int(os.getenv(name, str(default)))
     except ValueError:
         return None
     return port if 0 < port <= 65535 else None
 
 
-CODEX_PORT = _gateway_port("MEDIA_SURF_CODEX_PORT")
-OPENCLAW_PORT = _gateway_port("MEDIA_SURF_OPENCLAW_PORT")
+CODEX_PORT = _gateway_port("MEDIA_SURF_CODEX_PORT", 23198)
+OPENCLAW_PORT = _gateway_port("MEDIA_SURF_OPENCLAW_PORT", 23201)
 _VIDEO_CAPABILITIES = LRUTTLCache(max_size=32, ttl_seconds=3600)
 
 

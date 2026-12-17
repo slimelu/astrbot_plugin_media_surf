@@ -17,6 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from .video_ack import AckSession
 from .core.logging import get_logger
 from .core.tasks import cancel_tasks, finish_thread
 from .core.transcript_validation import validate_transcript
@@ -271,7 +272,7 @@ class XhsMediaPipeline:
                 speech = evidence.get("transcript") or ""
                 segments = timed_segments(speech, actual)
                 if speech and segments:
-                    normalized = normalize_segments(segments, actual)
+                    normalized = normalize_segments(segments, actual, text_limit=len(speech), segment_limit=len(segments))
                     validate_transcript(speech, actual)
                     result.update(
                         text=speech, segments=normalized, basis="video_asr",
@@ -293,6 +294,10 @@ class XhsMediaPipeline:
                         from .xhs_ocr import read_screen_subtitles
 
                         async def read_ocr():
+                            async with AckSession(event, services=self.services):
+                                return await extract_ocr()
+
+                        async def extract_ocr():
                             await acquire()
                             ocr = await read_screen_subtitles(
                                 media=media,
@@ -349,7 +354,7 @@ class XhsMediaPipeline:
                             )
 
                         # Only validated screen text is reusable. The video and work path stay local.
-                        screen = await self.services.video_cache.evidence(("xhs-screen", identity), read_ocr)
+                        screen = await self.services.video_cache.evidence(("xhs-screen", identity), read_ocr, event=event)
                         screen.pop("cache_hit", None)
                         result.update(deepcopy(screen))
                     except Exception as exc:

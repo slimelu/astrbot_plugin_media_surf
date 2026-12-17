@@ -7,6 +7,9 @@ import logging
 import re
 import time
 import unicodedata
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlsplit
 from urllib.parse import quote, unquote
 
 from ..public_http import anonymous_session
@@ -470,6 +473,125 @@ def _reply_notice(*, tid, source, quote, is_sub, stamp, bar, text, source_user,
                 **source_user)
 
 
+HOBBIES = {
+    "游戏": ("单机游戏", "桌游", "网络游戏", "手机游戏", "游戏综合"),
+    "动漫": ("国产动漫", "日本动漫", "动漫周边", "动漫综合"),
+    "生活": ("美食", "宠物", "旅游", "园艺"),
+    "兴趣": ("摄影", "绘画", "手工", "模型", "钓鱼", "音乐"),
+    "体育": ("羽毛球", "乒乓球", "骑行", "跑步"),
+    "科技": ("数码", "电脑", "编程"),
+}
+
+
+@dataclass(frozen=True)
+class ForumInfo:
+    fid: str
+    name: str
+    member_count: int
+    post_count: int
+    first_class: str
+    second_class: str
+    intro: str
+
+    @classmethod
+    def parse(cls, forum):
+        intro = forum.string(8) or forum.string(7)
+        if not intro.isprintable() or "�" in intro or "://" in intro:
+            intro = ""
+        return cls(_id(forum.number(1)), forum.string(2), forum.number(9), forum.number(11),
+                   forum.string(3), forum.string(4), intro[:200])
+
+
+class _Directory(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.categories = set()
+        self.names = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a":
+            return
+        url = urlsplit(dict(attrs).get("href") or "")
+        if url.netloc and url.hostname != "tieba.baidu.com":
+            return
+        query = parse_qs(url.query)
+        if any("�" in value for group in query.values() for value in group):
+            query = parse_qs(url.query, encoding="gb18030")
+
+        def value(key):
+            return query.get(key, [""])[0].strip()
+
+        if url.path.rstrip("/").split("/")[-1] == "forumpark":
+            self.categories.add((value("pcn"), value("cn")))
+        elif url.path.rstrip("/") == "/f" and value("kw"):
+            self.names.add(value("kw"))
+
+
+def _directory(raw, kind):
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("gb18030")
+    page = _Directory()
+    topics = []
+
+    def visit(node):
+        if isinstance(node, list):
+            for item in node:
+                visit(item)
+        elif isinstance(node, dict):
+            if kind == "classes":
+                page.categories.add((_text(node.get("pcn")), _text(node.get("cn"))))
+            if kind == "hot":
+                title = _text(node.get("topic_name") or node.get("topicName") or node.get("title"))
+                keyword = _text(node.get("keyword") or node.get("topic_keyword"))
+                if title or keyword:
+                    topics.append((title[:100], keyword[:40]))
+            if name := _text(node.get("forum_name") or node.get("forumName") or node.get("fname")):
+                page.names.add(name)
+            for name in _list(node.get("forum_list") or node.get("forumList")):
+                linked = _text(name.get("name")) if isinstance(name, dict) else _text(name)
+                if linked:
+                    page.names.add(linked)
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, str) and "<a" in node:
+            page.feed(node)
+
+    if text.lstrip().startswith(("{", "[")):
+        visit(json.loads(text))
+    else:
+        page.feed(text)
+    if kind == "classes":
+        result = sorted((p, c) for p, c in page.categories if c in HOBBIES.get(p, ()))
+    else:
+        result = sorted(page.names)
+    if not result and not topics:
+        raise ProtocolError("empty directory")
+    return (result, topics) if kind == "hot" else result
+
+
+async def public_directory(kind, category=None):
+    paths = {"classes": "/f/index/forumclass", "park": "/f/index/forumpark",
+             "hot": "/hottopic/browse/topicList"}
+    if kind not in paths:
+        raise ValueError("invalid directory")
+    params = {}
+    if kind == "park":
+        p, c = category
+        if c not in HOBBIES.get(p, ()):
+            raise ValueError("invalid public category")
+        params = {"pcn": p, "cn": c}
+    try:
+        async with asyncio.timeout(6):
+            raw = await _raw_request(anonymous_session({"User-Agent": WEB_UA}), "GET",
+                                     WEB_REFERER_ORIGIN + paths[kind], params=params)
+            return await asyncio.to_thread(_directory, raw, kind)
+    except Exception as exc:
+        logger.warning("Tieba public %s unavailable (%s)", kind, type(exc).__name__)
+        return ([], []) if kind == "hot" else []
+
+
 class TiebaClient:
     def __init__(self, cuid, credentials):
         self.cuid = cuid
@@ -623,14 +745,35 @@ class TiebaClient:
     async def pinned_rule_threads(self, bar):
         return sorted(await self._threads(bar, rules=True, sort_type=0), key=lambda item: rule_priority(item['title'], bar))
 
-    async def _threads(self, bar, *, rules, sort_type, page=1, stats=None):
+    async def public_forum(self, bar):
+        return await self._threads(bar, rules=None, sort_type=0, anonymous=True)
+
+    async def public_posts(self, tid):
+        posts, page, declared = await self._page(tid, session=anonymous_session(), include_title=True)
+        if declared != tid or not posts or posts[0]["floor"] != 1:
+            raise ProtocolError("incomplete public thread")
+        pages, total = page.number(5), page.number(4)
+        if not 1 <= pages <= 3 or page.number(3) not in (0, 1) or page.number(7):
+            return posts, False
+        for number in range(2, pages + 1):
+            extra, page, declared = await self._page(tid, session=anonymous_session(), page=number)
+            if (not extra or declared != tid or page.number(3) != number
+                    or page.number(4) != total or page.number(5) != pages):
+                return posts, False
+            posts.extend(extra)
+        complete = (not page.number(6) and total == len(posts)
+                    and len({post["pid"] for post in posts}) == len(posts))
+        return posts, complete
+
+    async def _threads(self, bar, *, rules, sort_type, page=1, stats=None, anonymous=False):
         # Explicit default sort returns the complete sticky list.
         request = field(1, field(1, bar) + field(2, 24) + field(3, 29)
-                        + (field(15, page) if page > 1 else b"") + field(39, self._common()) + field(47, sort_type))
-        data = await self._pb("/c/f/frs/page?cmd=301001", request)
+                        + (field(15, page) if page > 1 else b"") + field(39, self._common(anonymous=anonymous)) + field(47, sort_type))
+        data = await self._pb("/c/f/frs/page?cmd=301001", request,
+                              **({"session": anonymous_session()} if anonymous else {}))
         forum = data.child(2)
         canonical = forum.string(2) or bar
-        if fid := _id(forum.number(1)):
+        if not anonymous and (fid := _id(forum.number(1))):
             self._fids[bar] = self._fids[canonical] = fid
         users = _users(data, 17)
         result = []
@@ -652,7 +795,7 @@ class TiebaClient:
                 if not title.strip() and not info.get("user_id"):
                     continue
                 pinned = bool(_number(info.get("is_top")))
-                if pinned and _RULE_TITLE.search(title):
+                if rules is not None and pinned and _RULE_TITLE.search(title):
                     continue
                 uid = _number(_id(info.get("user_id")))
                 author = _select_user(Message(b""), users, uid)
@@ -667,7 +810,7 @@ class TiebaClient:
                                    reply_count=replies,
                                    last_time=_number(info.get("last_time")) or _number(info.get("create_time")),
                                    **author))
-            return result
+            return (ForumInfo.parse(forum), result) if anonymous else result
         for item in data.children(7):
             if stats is not None:
                 stats['raw'] += 1
@@ -676,14 +819,14 @@ class TiebaClient:
                 continue
             title = item.string(3)
             pinned = bool(item.number(9))
-            if bool(pinned and _RULE_TITLE.search(title)) != rules:
+            if rules is not None and bool(pinned and _RULE_TITLE.search(title)) != rules:
                 continue
             text, images = _message_text(item.children(142))
             result.append(dict(tid=tid, bar=canonical, title=title, text=text, images=images,
                                first_pid=_id(item.number(40)), reply_count=item.number(4), pinned=pinned,
                                last_time=item.number(7),
                                **_select_user(item.child(18), users, item.number(56))))
-        return result
+        return (ForumInfo.parse(forum), result) if anonymous else result
 
     async def _page(self, tid, *, sort=0, pid="", session=None, page=1, include_title=False, all_images=False):
         body = (field(25, self._common(anonymous=session is not None)) + field(4, _id_number(tid))
@@ -846,12 +989,12 @@ class TiebaClient:
                 "target_uid": target["uid"] or item["target_uid"],
                 "target_portrait": target["portrait"] or item["target_portrait"]}
 
-    async def agree(self, tid, pid=None, *, is_comment=False):
+    async def agree(self, tid, pid=None, *, is_comment=False, token=None):
         tid = str(_id_number(tid))
         pid = str(_id_number(pid)) if pid not in (None, '', 0, '0') else '0'
         obj_type = '3' if pid == '0' else '2' if is_comment else '1'
         result = await self._form("/c/c/agree/opAgree", thread_id=tid, post_id=pid,
-                                  obj_type=obj_type, content_type=obj_type, tbs=await self.tbs(),
+                                  obj_type=obj_type, content_type=obj_type, tbs=token if token is not None else await self.tbs(),
                                   agree_type="2", op_type="0")
         if 0 not in _json_codes(result):
             raise ProtocolError("贴吧未确认点赞成功")

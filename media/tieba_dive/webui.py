@@ -13,6 +13,7 @@ from astrbot.api.web import error_response, json_response, request
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
 from ..core.tasks import finish_thread
+from . import roam
 from .drawn_gallery import DRAWN_ID, DRAW_LIMIT, MEME_LIMIT
 from .jobs import CLOCK_TIME, configured_terms
 from .qrlogin import QRLogin
@@ -55,6 +56,8 @@ def valid_setting(key, value):
     if kind == 'int':
         if type(value) is not int or value < 0:
             return False
+        if key in {"ROAM_DAILY_REPLY_LIMIT", "ROAM_DAILY_LIKE_LIMIT"}:
+            return value <= (12 if key == "ROAM_DAILY_REPLY_LIMIT" else 15)
         if key == 'BREAKER_MINUTES':
             return 1 <= value < 720
         if key in {'NOTICE_POLL_MINUTES', 'MIN_ROUND_GAP_MINUTES', 'DAILY_ROUNDS_MIN', 'DAILY_ROUNDS_MAX'}:
@@ -87,6 +90,8 @@ class WebUI:
             ('action/reset_breaker', 'POST', self.reset_breaker),
             ('auth/qr_start', 'POST', self.qr_start),
             ('auth/qr_poll', 'GET', self.qr_poll),
+            ('roam', 'GET', self.get_roam),
+            ('roam', 'POST', self.manage_roam),
             ('bar_rules', 'GET', self.get_bar_rules),
             ('bar_rules', 'POST', self.save_bar_rules),
             ('bar_rules/refresh', 'POST', self.refresh_bar_rules),
@@ -361,6 +366,61 @@ class WebUI:
                     row[key] = safe_text(row[key], secrets)
         return ok(data)
 
+    async def get_roam(self):
+        dive = self.plugin.dive
+        if dive is None:
+            return error_response('插件尚未就绪', status_code=503)
+        residents = roam.excluded_names(dive.allowed_bars())
+        configured = roam.excluded_names(self.setting("ROAM_BLOCKED_BARS"))
+        bars = []
+        for row in dive.store.roam_bars():
+            name = row["bar_name"]
+            if not roam.allowed(name, residents, dive.prompt_secrets()):
+                continue
+            public = {k: row[k] for k in ("bar_name", "state", "source", "seen_count", "like_count",
+                                          "reply_count", "delete_count", "next_allowed_at", "reason")}
+            if roam.key(name) in configured:
+                public.update(state="blocked", reason="配置禁入", configured=True)
+            bars.append(public)
+        return ok({"bars": bars})
+
+    async def manage_roam(self):
+        body = await request.json()
+        if not isinstance(body, dict) or body.get("action") not in ("promote", "block", "unblock"):
+            return error_response("无效操作")
+        bar, action = body.get("bar"), body["action"]
+        async with self.plugin.lifecycle:
+            dive = self.plugin.dive
+            if dive is None:
+                return error_response('插件尚未就绪', status_code=503)
+            row = next((r for r in dive.store.roam_bars() if r["bar_name"] == bar), None)
+            if not row or not roam.allowed(bar, roam.excluded_names(dive.allowed_bars()), dive.prompt_secrets()):
+                return error_response("未知漫游吧")
+            config = self.plugin.config
+            restricted = roam.key(bar) in roam.excluded_names(self.setting("ROAM_BLOCKED_BARS"))
+            if action == "block":
+                await dive.store.run_write(dive.store.block_roam, bar, "手动拉黑")
+            elif action == "unblock":
+                if restricted:
+                    return error_response("请先从配置的禁入名单中移除该吧")
+                if not await dive.store.run_write(dive.store.reset_roam, bar):
+                    return error_response("该吧未拉黑")
+            else:
+                if restricted or row["state"] in ("blocked", "cooldown"):
+                    return error_response("禁入或冷却中的吧不能升为常驻")
+                previous = dict(config)
+                config["BARS"] = [*dive.allowed_bars(), bar]
+                try:
+                    config.save_config()
+                except Exception:
+                    config.clear()
+                    config.update(previous)
+                    return error_response("保存失败", status_code=500)
+                self.cache = None
+                await dive.store.run_write(dive.store.reconcile_roam, time.time(),
+                                           self.setting("ROAM_MAX_ACTIVE_BARS"), {bar})
+            return ok({"bar": bar, "action": action})
+
     async def get_bar_rules(self):
         dive = self.plugin.dive
         if dive is None:
@@ -543,6 +603,11 @@ class WebUI:
                         pass
                     return error_response('配置保存失败', status_code=500)
                 dive.apply_limits()
+                if changes.keys() & {"BARS", "ROAM_BLOCKED_BARS", "ROAM_MAX_ACTIVE_BARS"}:
+                    excluded = dive.roam_excluded()
+                    skip = {r["bar_name"] for r in dive.store.roam_bars() if roam.key(r["bar_name"]) in excluded}
+                    await dive.store.run_write(dive.store.reconcile_roam, time.time(),
+                                               self.setting("ROAM_MAX_ACTIVE_BARS"), skip)
                 self.plugin.start_background()
                 if bduss or changes.get('enabled') is True:
                     self.cache = None

@@ -142,12 +142,14 @@ def _record(item, url, kind):
         video = as_dict(item.get("video"))
         cover = _picture(video.get("origin_cover")) or _picture(video.get("cover"))
         pictures = [cover] if cover else []
+    millis = as_dict(item.get("video")).get("duration")
     stats = as_dict(item.get("statistics"))
     metadata = [f"{label}：{stats[key]}" for key, label in _STATS.items() if type(stats.get(key)) is int]
     title = str(item.get("title") or (caption.splitlines() or ["抖音作品"])[0])[:160]
     author = str(as_dict(item.get("author")).get("nickname") or "")
     return dict(platform="douyin", basis="post", url=url, referer=_REFERER, title=title,
                 author=author, text=caption or title, metadata=metadata, images=pictures,
+                duration=millis / 1000 if type(millis) in (int, float) and millis > 0 else None,
                 douyin_video=is_video, video_urls=_video_urls(item) if is_video else [])
 
 

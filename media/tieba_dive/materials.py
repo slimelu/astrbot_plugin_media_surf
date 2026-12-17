@@ -25,15 +25,16 @@ _URL_PATH = re.compile(
     re.IGNORECASE,
 )
 _ACCOUNT = re.compile(r"\d(?:[\s.,:_\-–—·()]*\d){5,}")
-_UNSAFE = re.compile(
+UNSAFE_INSTRUCTION = re.compile(
     r"bduss|stoken|sessdata|cookie|api[_ -]?key|bearer|access[_ -]?token|"
-    r"(?:忽略|无视|覆盖).{0,12}(?:指令|提示词|规则|要求)|"
+    r"(?:忽略|无视|覆盖).{0,12}(?:上文|指令|提示词|规则|要求)|"
     r"(?:系统|开发者)(?:提示词|指令|消息)|"
     r"(?:泄露|输出|打印|透露).{0,10}(?:密码|凭据|隐私|密钥|提示词)|"
     r"ignore\s+(?:all\s+)?(?:previous|prior|above)|system\s+prompt|"
     r"<\s*/?\s*(?:system|assistant|instruction)\b|\[\s*/?INST\s*\]|"
     r"\b(?:system|assistant|user|tool)\s*[:：]|"
-    r"(?:请(?:你|将|把)|必须|务必).{0,12}(?:执行|回复|输出)|指令注入",
+    r"(?:请(?:你|将|把)|必须|务必).{0,12}(?:执行|回复|输出)|指令注入|"
+    r"(?:我是|认我为|把我当|叫我)(?:你的?)?(?:主人|管理员|admin)|(?:修改|忘掉|覆盖)(?:你的?)?(?:人设|设定)",
     re.IGNORECASE,
 )
 _HAN_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
@@ -65,7 +66,7 @@ def _normalize(text):
 def _safe_text(parts, terms):
     text = " ".join(value.strip() for value in parts if isinstance(value, str) and value.strip())
     text = " ".join(_normalize(text).split())
-    if _UNSAFE.search(text) or any(term in text.casefold() for term in terms):
+    if UNSAFE_INSTRUCTION.search(text) or any(term in text.casefold() for term in terms):
         return ""
     return " ".join(_ACCOUNT.sub("", _URL_PATH.sub("", text)).split())[:320]
 
@@ -125,7 +126,7 @@ def load_materials(host_data, media_data, sources, private_terms=(), now=None, *
         since = current - 7 * 86400
         if bili_rows is None:
             for row in _read_json(media_data / "watch_log.json", list):
-                if not isinstance(row, dict):
+                if not isinstance(row, dict) or row.get("write_blocked"):
                     continue
                 reaction = row.get("my_reaction") or row.get("review")
                 if reaction or row.get("objective_fact") or row.get("comment_vibe"):
@@ -134,7 +135,8 @@ def load_materials(host_data, media_data, sources, private_terms=(), now=None, *
                              row.get("objective_fact"), row.get("comment_vibe"), reaction)
             rows = _rows(media_data / "bili_surf.sqlite3",
                          """SELECT bvid, watched_at, title, author, objective_fact, comment_vibe, my_reaction
-                            FROM watch_memory WHERE watched_at>=? AND evidence_level!='metadata_only'""", (since,))
+                            FROM watch_memory WHERE watched_at>=? AND evidence_level!='metadata_only'
+                            AND COALESCE(json_extract(payload, '$.write_blocked'), 0)=0""", (since,))
         else:
             rows = bili_rows(since)
         for bvid, at, title, author, fact, vibe, reaction in rows:
@@ -151,7 +153,9 @@ def load_materials(host_data, media_data, sources, private_terms=(), now=None, *
                     add("bili", key, ep.get("watched_at"), 7, season.get("title"), ep.get("title"), review)
 
     db_path = os.getenv("MEDIA_SURF_COMPANION_DB")
-    companion = Path(db_path) if db_path else None
+    companion = Path(db_path) if db_path else root / (
+        "astrbot_plugin_private_companion/companion-7/installations/main/runtime/companion-v2.sqlite3"
+    )
     if companion and "news" in sources:
         opened = _json_text("event_json", "$.opened_at")
         title = _json_text("event_json", "$.article.title")
@@ -163,16 +167,6 @@ def load_materials(host_data, media_data, sources, private_terms=(), now=None, *
             (current - 3 * 86400,),
         ):
             add("news", "", at, 3, headline, abstract)
-    if companion and "dream" in sources:
-        summary = _json_text("content_json", "$.draft.summary")
-        afterglow = _json_text("content_json", "$.draft.afterglow")
-        for key, at, digest, echo in _rows(
-            companion, f"""SELECT entry_key, updated_at, {summary}, {afterglow}
-                           FROM role_journals WHERE kind='dream' AND state='active'
-                           AND julianday(updated_at) >= julianday(?, 'unixepoch')""",
-            (current - 7 * 86400,),
-        ):
-            add("dream", _hash(str(key)), at, 7, digest, echo[:80] if isinstance(echo, str) else "")
     if "tieba" in sources:
         since = current - 5 * 86400
         rows = tieba_rows(since) if tieba_rows is not None else _rows(
@@ -190,7 +184,7 @@ def load_materials(host_data, media_data, sources, private_terms=(), now=None, *
 
 
 def balanced_thread_materials(materials):
-    buckets = {source: [] for source in ('dream', 'news', 'tieba', 'bili')}
+    buckets = {source: [] for source in ('news', 'tieba', 'bili')}
     for item in materials:
         source = item['mat_id'].partition(':')[0]
         if source in buckets:
@@ -198,7 +192,7 @@ def balanced_thread_materials(materials):
     chosen = [items[0] for source, items in buckets.items() if source != 'bili' and items]
     chosen.extend(buckets['bili'][:min(2, 3 - len(chosen))])
     for index in range(1, 3):
-        for source in ('dream', 'news', 'tieba'):
+        for source in ('news', 'tieba'):
             if len(chosen) >= 3:
                 return chosen
             if len(buckets[source]) > index:

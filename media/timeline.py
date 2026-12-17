@@ -1,8 +1,9 @@
-"""Keep source transcript timing and pair only evidence sharing an actual instant."""
+"""Keep source transcript timing and pair only evidence within four seconds."""
 
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -101,7 +102,7 @@ def render_timeline(
     *,
     max_chars: int = 12000,
 ) -> str:
-    """Pair each sampled frame only with source speech overlapping its timestamp."""
+    """Pair each sampled frame with nearby speech, retaining the original timestamps."""
     if max_chars <= 0:
         return ""
     header = (
@@ -114,9 +115,6 @@ def render_timeline(
     used = len(header) + len(footer)
     truncated = any(row.get("truncated") for row in segments)
     for index, frame in enumerate(frames):
-        if index >= 6:
-            truncated = True
-            break
         if not isinstance(frame, Mapping):
             continue
         try:
@@ -138,18 +136,18 @@ def render_timeline(
                     "[/画面观察]",
                 ]
             )
-        matching = [row for row in segments if row["start"] <= timestamp < row["end"]]
+        matching = [row for row in segments if row["start"] - 4 <= timestamp <= row["end"] + 4]
         if not segments:
             block.append("台词时间轴未知，不能确认该画面对应的台词。")
         elif matching:
-            block.append("[该时刻重叠的字幕/语音原文，外部资料]")
+            block.append("[附近±4秒字幕/语音原文，外部资料]")
             block.extend(
                 f"{format_timestamp(row['start'])}–{format_timestamp(row['end'])} {row['text']}"
                 for row in matching
             )
-            block.append("[/该时刻重叠的字幕/语音原文]")
+            block.append("[/附近±4秒字幕/语音原文]")
         else:
-            block.append("已保留的字幕/转写中，该采样时刻没有重叠台词；不借用前后或远处台词。")
+            block.append("已保留的字幕/转写中，附近±4秒没有台词。")
         content = "\n".join(block)
         if used + len(content) + bool(blocks) + len(notice) > max_chars:
             truncated = True
@@ -160,3 +158,92 @@ def render_timeline(
         return "未取得可用的逐帧对应资料；不能把整段台词与画面强行配对。"[:max_chars]
     result = header + "\n".join(blocks) + (notice if truncated else "") + footer
     return result[:max_chars]
+
+
+_CLOCK = re.compile(r"(?<![\d:])(?:(\d{1,2}):)?(\d{1,4}):([0-5]\d)(?!\d)")
+_STAMP = re.compile(r"第?(\d{1,4})分(?:钟)?(?:(\d{1,2})秒)?|第?(\d{1,5})秒")
+_KEYWORD = re.compile(r"[“「『\"]([^”」』\"\n]{1,80})[”」』\"]|(?:找(?:一下)?|搜索|检索|查找|台词|画面)[：:\s]*(?:台词|画面)?[：:\s]*([^？?，。\n]{2,60})")
+_EDGE = re.compile(r"开头|片头|结尾|片尾|最后(?!一[个部段条])")
+
+
+def time_point(text, duration=0):
+    if match := _CLOCK.search(text):
+        return int(match[1] or 0) * 3600 + int(match[2]) * 60 + int(match[3])
+    if match := _STAMP.search(text):
+        return int(match[1] or 0) * 60 + int(match[2] or match[3] or 0)
+    if match := _EDGE.search(text):
+        return 0 if match[0] in {"开头", "片头"} else max(0, duration - 0.5)
+
+
+def observations(text):
+    frames = []
+    for line in str(text or "").splitlines():
+        if line.startswith("全片稀疏采样"):
+            continue
+        match = _CLOCK.search(line)
+        if match and (value := line[match.end():].lstrip("】] ：:-|")):
+            frame = {"timestamp": time_point(match[0]), "observation": value[:1600]}
+            fields = [s.strip() for s in re.split(r"[|｜]", value, maxsplit=4)]
+            if len(fields) == 5:
+                frame.update(zip(("scene", "dialogue", "emotion", "bgm_sfx", "details"), fields))
+            frames.append(frame)
+    return frames
+
+
+def timeline_query(text):
+    return time_point(text) is not None or bool(_KEYWORD.search(text))
+
+
+def window(record, text):
+    visual = record.get("visual") or {}
+    frames = record.get("frame_index") or visual.get("frames") or observations(
+        visual.get("visual_text") or record.get("video_observation"))
+    rows = [(s["start"], s["end"], s["text"]) for s in record.get("raw_segments") or record.get("segments") or ()]
+    rows.extend((f["timestamp"], f["timestamp"], f["observation"]) for f in frames if f.get("observation"))
+    if not rows:
+        return ""
+    duration = record.get("duration") or max(end for _, end, _ in rows)
+    point = time_point(text, duration)
+    if point is None and (match := _KEYWORD.search(text)):
+        keyword = (match[1] or match[2]).strip(' “「『”」』"').casefold()
+        point = next((at for at, _, value in rows if keyword in value.casefold()), None)
+        if point is None:
+            return "[时间轴未命中该关键词]"
+    if point is None:
+        return ""
+    nearby = [row for row in rows if row[0] <= point + 20 and row[1] >= point - 20]
+    if not nearby:
+        return f"{format_timestamp(point)} 附近±20秒无已记录资料"
+    nearest = sorted(nearby, key=lambda r: abs(r[0] - point))[:60]
+    return f"[定位 {format_timestamp(point)} ±20秒]\n" + "\n".join(
+        f"{format_timestamp(at)} {value}" for at, _, value in sorted(nearest))[:4800]
+
+
+def chapter_guide(segments, comments, peaks=(), scenes=()):
+    """Rank observed peaks first and fill gaps from local comment density."""
+    by_time = [(time_point(line), line.partition(" ")[2]) for line in comments if _CLOCK.match(line)]
+    buckets = {}
+    for at, _ in by_time:
+        buckets[at // 10] = buckets.get(at // 10, 0) + 1
+    ranked = list(peaks) + [b * 10 + 5 for b in sorted(buckets, key=buckets.get, reverse=True)]
+    top = []
+    for at in ranked:
+        if at >= 0 and all(abs(at - t) >= 8 for t in top):
+            top.append(at)
+        if len(top) == 5:
+            break
+    chapters = [(0, "正片")]
+    for row in segments:
+        if row["text"].startswith("[疑似商业推广段"):
+            chapters.extend([(row["start"], "恰饭跳过"), (row["end"], "正片")])
+        elif row["start"] - chapters[-1][0] >= 120:
+            chapters.append((row["start"], "正片 " + row["text"][:24]))
+    chapters = chapters[:12] + [(t, "高能/反转候选") for t in top]
+    chapters.extend((t, "场景切换") for t in list(scenes)[:3] if all(abs(t - c) > 8 for c, _ in chapters))
+    guide = ["章节导览 " + " · ".join(format_timestamp(t) + label for t, label in sorted(chapters))]
+    if top:
+        guide.append("Top 5 高能时刻（代表弹幕）")
+        for at in top:
+            nearby = [(abs(t - at), value) for t, value in by_time if abs(t - at) <= 12]
+            guide.append(format_timestamp(at) + " " + (min(nearby)[1] if nearby else "热度峰值"))
+    return top, "\n".join(guide)

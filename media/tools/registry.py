@@ -11,18 +11,31 @@ from ..api.endpoints import search_videos
 from ..parsing.message_router import resolve_bvid
 from ..core.logging import get_logger
 from ..services import MediaSurfServices
+from ..video_ack import AckSession, timing, tool_result
 from ..video_routes import mark_video_turn, protect_video_reply
 
 logger = get_logger("MediaSurf/Tools")
 _VIDEO_TOOL_TIMEOUT = 115
 _VIDEO_EVIDENCE_LIMIT = 6000
 OWNER_DOCUMENT_TOOL = "media_surf_read_owner_document"
-OWNER_DOCUMENT_TOOLS = frozenset({OWNER_DOCUMENT_TOOL, f"mcp__markitdown-mcp__{OWNER_DOCUMENT_TOOL}"})
+OWNER_DOCUMENT_TOOLS = frozenset(
+    prefix + OWNER_DOCUMENT_TOOL
+    for prefix in ("", "mcp__markitdown-mcp__")
+)
 
 try:  # pragma: no cover - depends on installed AstrBot version
     from astrbot.core.agent.tool import FunctionTool  # type: ignore[import]
 except Exception:
     FunctionTool = None  # type: ignore[assignment]
+
+
+async def send_video_image(event, data):
+    """Use the same in-memory image chain as chart delivery."""
+    from astrbot.core.message.components import Image
+    from astrbot.core.message.message_event_result import MessageChain
+
+    async with asyncio.timeout(25):
+        return await event.send(MessageChain(chain=[Image.fromBytes(data)])) is not False
 
 
 def register_ai_tools(services: MediaSurfServices, astrbot_context: object, foreground=None) -> None:
@@ -47,6 +60,17 @@ def register_ai_tools(services: MediaSurfServices, astrbot_context: object, fore
 
 
 # ──────────────────────────── tool: list ───────────────────────────
+
+
+async def _call_tool(tool, services, foreground, ctx, kwargs):
+    event = getattr(getattr(ctx, "context", None), "event", None)
+    with timing(tool.name):
+        async with AckSession(event, tool.name, services=services, deferred=True):
+            if foreground is not None:
+                result = await foreground(tool._run, ctx, **kwargs)
+            else:
+                result = await tool._run(ctx, **kwargs)
+    return tool_result(event, result)
 
 
 def _make_search_list_tool(services: MediaSurfServices, foreground=None) -> object:
@@ -79,9 +103,7 @@ def _make_search_list_tool(services: MediaSurfServices, foreground=None) -> obje
         )
 
         async def call(self, ctx, **kwargs):  # type: ignore[override]
-            if foreground is not None:
-                return await foreground(self._run, ctx, **kwargs)
-            return await self._run(ctx, **kwargs)
+            return await _call_tool(self, services, foreground, ctx, kwargs)
 
         async def _run(self, ctx, **kwargs):
             event = _allowed_event(services, ctx)
@@ -101,13 +123,14 @@ def _make_search_list_tool(services: MediaSurfServices, foreground=None) -> obje
             if duration not in (0, 1, 2, 3, 4):
                 duration = 0
             try:
-                result = await search_videos(
-                    services.http_client,
-                    keyword,
-                    page_size=count,
-                    order=order,
-                    duration=duration,
-                )
+                async with AckSession(event, self.name, services=services, keyword=keyword):
+                    result = await search_videos(
+                        services.http_client,
+                        keyword,
+                        page_size=count,
+                        order=order,
+                        duration=duration,
+                    )
             except Exception as exc:
                 logger.warning("Bilibili search unavailable: %s", type(exc).__name__)
                 return "暂时无法搜索B站，请稍后再试。"
@@ -158,9 +181,7 @@ def _make_search_download_tool(services: MediaSurfServices, foreground=None) -> 
         })
 
         async def call(self, ctx, **kwargs):
-            if foreground is not None:
-                return await foreground(self._run, ctx, **kwargs)
-            return await self._run(ctx, **kwargs)
+            return await _call_tool(self, services, foreground, ctx, kwargs)
 
         async def _run(self, ctx, **kwargs):
             event = _allowed_event(services, ctx)
@@ -179,7 +200,9 @@ def _make_search_download_tool(services: MediaSurfServices, foreground=None) -> 
             values = list(dict.fromkeys(values))
             records = []
             try:
-                async with asyncio.timeout(min(_VIDEO_TOOL_TIMEOUT, services.config.processing_timeout)):
+                from ..native_video import extra_timeout
+                timeout = min(_VIDEO_TOOL_TIMEOUT, services.config.processing_timeout)
+                async with asyncio.timeout(timeout + extra_timeout(event, services.config)):
                     scope = await discussion.scope_for_event(event)
                     bvids = []
                     for value in values[:3]:

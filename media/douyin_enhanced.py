@@ -49,7 +49,8 @@ def _record(item, url, kind):
                or as_list(as_dict(item.get("image_post_info") or item.get("imagePostInfo")).get("images")))
     video = as_dict(item.get("video"))
     # Reuse the stock description/statistics, separately validate media. Never rewrite a signed playwm URL.
-    record = base._record({**item, "video": {}, "images": [], "slides": []}, url, kind)
+    record = base._record({**item, "video": {"duration": video.get("duration")},
+                           "images": [], "slides": []}, url, kind)
     if gallery or kind != "video":
         record.update(images=list(map(_picture, gallery[:64])), douyin_video=False)
     else:

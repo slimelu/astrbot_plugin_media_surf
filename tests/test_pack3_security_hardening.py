@@ -242,16 +242,15 @@ class Dashboard(unittest.IsolatedAsyncioTestCase):
         foreground = AsyncMock(return_value=NS(status_code=200))
         ui = webui.WebUI(plugin, foreground=foreground)
         ui.register()
-        route_count = len(ui.routes)
-        self.assertGreaterEqual(route_count, 57)
-        self.assertEqual(len(registered), route_count)
+        self.assertEqual(len(registered), 59)
+        self.assertEqual({method for path, method, _ in ui.routes if path == "tieba/roam"}, {"GET", "POST"})
         with patch.object(webui, "error_response", lambda message, status_code: NS(status_code=status_code)), \
                 patch.object(webui, "request", NS()) as request:
             for username, scope, status in (("", None, 401), ("admin", "other", 403), ("admin", webui.PLUGIN, 200)):
                 request.username, request.plugin_name = username, scope
                 observed = [(await handler()).status_code for _, handler, *_ in registered]
-                self.assertEqual(observed, [status] * route_count)
-            self.assertEqual(foreground.await_count, route_count)
+                self.assertEqual(observed, [status] * len(registered))
+            self.assertEqual(foreground.await_count, len(registered))
             stale = registered[0][1]
             ui.unregister()
             self.assertEqual(registered, [])

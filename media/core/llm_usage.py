@@ -74,8 +74,11 @@ def record_usage(purpose, response, *, provider=None, model="", directory=None):
     """Append one response to the legacy JSONL format. Missing counts stay unknown."""
     try:
         counts = _usage_counts(response)
-        if counts is None:
-            return
+        missing = counts is None
+        if missing:
+            if purpose not in {"NATIVE_VIDEO_API", "DECISION_API", "VIDEO_ACK"}:
+                return
+            counts = (0, 0, 0, None)
         raw = _get(response, "raw_completion")
         model = (_get(raw, "model") or _get(raw, "model_version") or _get(response, "model") or model)
         getter = getattr(provider, "get_model", None)
@@ -93,6 +96,13 @@ def record_usage(purpose, response, *, provider=None, model="", directory=None):
             "in": other, "cached_in": cached, "total_in": other + cached,
             "out": output, "reasoning_tokens": reasoning, "media_cached": False,
         }
+        if purpose == "DECISION_API":
+            label = _get(response, "decision_purpose")
+            if label in {"BILI_EARLY", "BILI_PREFILTER", "DOUYIN_PREFILTER", "BILI_AUDIT", "BILI_REPLY", "BILI_PM",
+                         "TIEBA_DECISION", "HOT_DECISION", "RECENT_SHARE_DECISION"}:
+                entry["decision_purpose"] = label
+        if missing:
+            entry.update(usage_unknown=True, **{k: None for k in ("in", "out", "cached_in", "total_in")})
         with (Path(directory) / "usage_log.jsonl").open("a", encoding="utf-8") as ledger:
             ledger.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception as error:

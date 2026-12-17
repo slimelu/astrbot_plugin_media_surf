@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
+from PIL import ImageFilter, Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from .core.logging import get_logger
 from .core.tasks import finish_thread
@@ -29,6 +29,7 @@ _FRAME_SCALE = "scale=640:480:force_original_aspect_ratio=decrease,setsar=1"
 _FRAME_ARGS = ["-map", "0:V:0", "-an", "-sn", "-dn", "-filter_threads", "1"]
 _FRAME_OUTPUT = ["-q:v", "3", "-threads", "1", "-f", "image2"]
 _AUDIO_FLAGS = ("-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000")
+MAX_SPARSE_SECONDS = 24 * 3600
 _MAX_DURATION = 30 * 60
 _MAX_REWATCH = 30
 _SENSE_CHUNK = 30
@@ -55,14 +56,14 @@ async def _scene_candidates(ffmpeg: str, source: Path, duration: float) -> list[
     try:
         output = await run_ffmpeg(
             ffmpeg,
-            ["-loglevel", "info", *_INPUT_OPTIONS, "-skip_frame", "nokey", "-threads", "1",
+            ["-loglevel", "info", *_INPUT_OPTIONS, "-skip_frame", "nokey" if duration > 300 else "noref", "-threads", "1",
              "-i", str(source), *_FRAME_ARGS,
-             "-vf", "scale=192:128:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+             "-vf", f"fps={min(2, 240 / duration):.5f},scale=192:128:force_original_aspect_ratio=decrease:force_divisible_by=2,"
              "format=yuv420p,select='gte(scene,0)*"
              f"if(isnan(prev_selected_t),1,gte(t-prev_selected_t,{duration / 180:.3f}))',"
              "metadata=mode=print:key=lavfi.scene_score,showinfo",
              "-frames:v", "180", "-f", "null", "-"],
-            timeout=3, diagnostic_limit=256 * 1024,
+            timeout=9, diagnostic_limit=256 * 1024,
         )
     except _LOCAL_ERRORS:
         return []
@@ -103,10 +104,17 @@ def _sample_times(duration: float, scenes: list[float], *, peaks=(), frame_limit
     last = max(0, duration - min(0.4, duration * 0.12))
     selected = [0.0, last]
     separation = min(2.0, duration / (count * 2))
+    if duration > 120:
+        for i in range(1, count // 2):
+            selected.append(last * i / (count // 2))
+        focus = next((s for s in (*peaks, *scenes) if 0 < s < last), None)
+        if focus is not None:
+            peaks = (focus, focus - 3, focus + 3, *peaks)
+    baseline = len(selected)
     for second in peaks:
         if separation < second < last and min(abs(second - other) for other in selected) >= separation:
             selected.append(second)
-            if len(selected) >= 2 + count // 3:
+            if len(selected) >= baseline + max(1, count // 3):
                 break
     scenes = sorted({second for second in scenes if 0 < second <= last})
     anchors = [last * index / (count * 3) for index in range(1, count * 3)]
@@ -220,9 +228,32 @@ def _compose(frames: list[tuple[float, Image.Image]], output: Path, dense: bool)
         canvas.save(output, format="JPEG", quality=86, optimize=True)
 
 
+async def hd_frame(source, output, second):
+    """Decode one bounded, non-upscaled frame from local media only."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or not math.isfinite(second) or not 0 <= second <= 86400:
+        return False
+    try:
+        await run_ffmpeg(ffmpeg, [
+            "-loglevel", "error", "-ss", f"{second:.3f}", "-protocol_whitelist", "file",
+            *_INPUT_OPTIONS, "-threads", "1", "-i", str(source), *_FRAME_ARGS,
+            "-frames:v", "1", "-vf",
+            "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            *_FRAME_OUTPUT, str(output)], timeout=10)
+        return output.is_file() and 0 < output.stat().st_size <= 5 * 1024**2
+    except _LOCAL_ERRORS:
+        return False
+
+
+def dense_text_frame(tiles):
+    scores = [sum(tile.convert("L").filter(ImageFilter.FIND_EDGES).histogram()[90:]) / math.prod(tile.size)
+              for tile in tiles]
+    return scores.index(max(scores)) if scores and max(scores) >= 0.08 else None
+
+
 async def storyboard(
     source: str | Path, output: str | Path, *, offset: float = 0, dense: bool = False,
-    probe: tuple[float, bool] | None = None, peaks=(), frame_limit=None, tiles=None, sample_times=None,
+    probe: tuple[float, bool] | None = None, peaks=(), frame_limit=None, tiles=None, sample_times=None, scene_times=None,
 ) -> Path | None:
     """Write one video contact sheet and label frames against the original timeline."""
     source, output = Path(source), Path(output)
@@ -233,12 +264,15 @@ async def storyboard(
         if probe is None:
             probe = await probe_local_video(ffmpeg, source, input_options=_INPUT_OPTIONS)
         duration, _ = probe
-        if not 0 < duration <= (_MAX_REWATCH + 0.3 if dense else _MAX_DURATION):
+        if not 0 < duration <= (_MAX_REWATCH + 0.3 if dense else MAX_SPARSE_SECONDS):
             return None
         if dense:
             times = list(range(min(_MAX_REWATCH, math.ceil(duration))))
         else:
-            times = _sample_times(duration, await _scene_candidates(ffmpeg, source, duration),
+            scenes = await _scene_candidates(ffmpeg, source, duration)
+            if scene_times is not None:
+                scene_times.extend(scenes[:64])
+            times = _sample_times(duration, scenes,
                                   peaks=peaks, frame_limit=frame_limit)
         with TemporaryDirectory(prefix="video-board-", dir=output.parent) as temporary:
             directory = Path(temporary)
@@ -261,8 +295,8 @@ async def storyboard(
                 for attempt in range(3):
                     pending = []
                     for index, second in enumerate(times):
-                        actual = second + attempt * 1.2
-                        if (index in settled or actual >= duration or actual in taken
+                        actual = second + attempt * (-1.2 if second >= duration - 1.2 else 1.2)
+                        if (index in settled or not 0 <= actual < duration or actual in taken
                                 or (attempt and actual in requested)):
                             continue
                         pending.append((index, actual, directory / f"{index:02}-{attempt}.jpg"))
@@ -423,7 +457,7 @@ async def transcribe_video(
     tmp_dir: str | Path | None = None, budget: float = 100, require_video: bool = True,
     probe: tuple[float, bool] | None = None, short_threshold: int = _SENSE_FIRST_MAX,
 ) -> str:
-    """Prefer SenseVoice for short videos and BCut for long ones. Return complete ASR only."""
+    """Prefer SenseVoice for short videos and BCut for long ones. Allow silent chunks inside usable transcripts."""
     source = Path(source)
     ffmpeg = find_ffmpeg()
     if not ffmpeg or not math.isfinite(offset) or offset < 0:
@@ -486,11 +520,9 @@ async def transcribe_video(
                             *(read_chunk(start) for start in batch),
                             return_exceptions=True,
                         )
-                        if any(start not in lines for start in batch):
-                            return ""  # Incomplete transcripts are never used. Preserve the fallback budget.
             except TimeoutError:
                 pass
-            if len(lines) != len(starts):
+            if not lines or (len(starts) > 1 and sum(len(v.split("] ", 1)[-1].strip()) for v in lines.values()) < 3):
                 return ""
             return "\n".join(lines[start] for start in sorted(lines))[:_TRANSCRIPT_MAX]
 

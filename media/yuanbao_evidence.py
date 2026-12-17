@@ -14,6 +14,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from .core.llm_client import codex_options, vision_providers
 from .core.llm_usage import record_usage
+from .video_ack import video_metadata
 from .core.tasks import finish_thread
 from .media_io import find_ffmpeg, probe_local_video, thumbnail_data_url
 from .video_cover import describe_video_cover
@@ -154,7 +155,9 @@ async def read_channels_evidence(
                     mark_video_turn(event)
                 if video_url:
                     try:
-                        result, saw_frames = await _video_evidence(services, event, video_url, directory, detail=detail)
+                        with video_metadata(title=card.get("title"), author=card.get("author"),
+                                            duration=card.get("duration"), description=card.get("description")):
+                            result, saw_frames = await _video_evidence(services, event, video_url, directory, detail=detail)
                     except Exception:
                         result, saw_frames = "", False
                     if result:

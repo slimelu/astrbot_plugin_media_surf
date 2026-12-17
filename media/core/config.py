@@ -16,10 +16,12 @@ MEDIA_BOUNDS = {
     "storyboard_timeout_sec": (10, 150),
     "processing_timeout": (15, 240),
     "forward_video_limit": (0, 4),
-    "rewatch_ttl_minutes": (5, 120),
+    "rewatch_ttl_minutes": (5, 360),
     "long_image_slice_height": (1200, 4000),
 }
-_INT_BOUNDS = {**MEDIA_BOUNDS, "vision_max_images": (1, 12), "default_count": (1, 50)}
+_INT_BOUNDS = {"video_ack_delay_ms": (100, 60000),
+               "native_video_max_sec": (0, float("inf")), "native_video_max_mb": (1, 512),
+               "native_video_max_output_tokens": (0, float("inf")), **MEDIA_BOUNDS, "vision_max_images": (1, 12), "default_count": (1, 50)}
 _CHOICES = {"download_quality": QUALITY_TO_KBPS, "access_mode": ACCESS_MODES}
 
 
@@ -140,11 +142,21 @@ class PluginConfig:
     enable_native_video_read: bool = True
     enable_card_unpacker: bool = True
     enable_forward_video: bool = True
+    enable_generic_web_video: bool = True
+    enable_native_video_api: bool = False
+    native_video_source_id: str = "openai-responses"
+    native_video_model: str = "gpt-6.3-astra"
+    native_video_daily_limit: int = 20
+    native_video_max_sec: int = 0
+    native_video_max_mb: int = 512
+    native_video_max_output_tokens: int = 0
+    native_video_key_env: str = ""
+    video_ack_delay_ms: int = 2500
     enable_video_rewatch: bool = True
     enable_read_image_url: bool = True
     enable_owner_documents: bool = False
     forward_video_limit: int = 2
-    rewatch_ttl_minutes: int = 30
+    rewatch_ttl_minutes: int = 360
     long_image_slice_height: int = 2000
     vision_provider_id: str = ""
     vision_max_images: int = 12
@@ -161,6 +173,9 @@ class PluginConfig:
             raw_value = flat[key]
             if isinstance(default, bool):
                 values[key] = _coerce_bool(raw_value, default)
+            elif key == "native_video_daily_limit":
+                if type(raw_value) in (int, str) and str(raw_value).strip().isdecimal():
+                    values[key] = _coerce_int(raw_value, default, 0, float("inf"))
             elif isinstance(default, int):
                 values[key] = _coerce_int(raw_value, default, *_INT_BOUNDS[key])
             elif isinstance(default, tuple):
@@ -168,6 +183,9 @@ class PluginConfig:
             elif isinstance(raw_value, str) and (value := raw_value.strip()):
                 if key not in _CHOICES or value in _CHOICES[key]:
                     values[key] = value
+        # A legacy flat value or a truthy string cannot grant paid access.
+        group = raw.get("discussion")
+        values["enable_native_video_api"] = isinstance(group, Mapping) and group.get("enable_native_video_api") is True
         disabled = tuple(dict.fromkeys(platform_key(x) for x in values.get("disabled_platforms", ())))
         values["disabled_platforms"] = disabled
         for platform, key in LEGACY_SWITCHES.items():

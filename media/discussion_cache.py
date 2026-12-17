@@ -6,7 +6,6 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from itertools import count
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -16,6 +15,7 @@ from .core.logging import get_logger
 from .core.tasks import finish_thread
 from .recent_share import IMAGE_FOLLOWUP, IMAGE_NUMBER, ZHIHU_WORDS
 from .weibo import media_url
+from .timeline import observations, timeline_query
 
 logger = get_logger("MediaSurf/Discussion")
 _GALLERIES = {"kuaishou": kuaishou.IMAGE_DOMAINS, "wechat": ("qpic.cn",), "douyin": ("byteimg.com", "douyinpic.com"),
@@ -44,6 +44,8 @@ _CACHE_DEFAULTS = dict.fromkeys((
     "platform", "note_id", "note_body", "note_type", "video_error", "ocr", "cid", "page", "source_key",
     "visual", "visual_umo", "evidence_level", "danmaku", "requires_owner_private", "title", "url", "basis",
     "text", "read_at", "truncated", "duration", "validation_version", "timeline_version", "segments",
+    "raw_segments", "frame_index", "peaks", "guide", "video_ref", "sender_only", "used_login",
+    "public_video", "douyin_owner_read", "native_summary",
     "shared_at", "douyin_video", "video_post", "video_observation", "cover_observation", "corrected_previous_text",
 ))
 
@@ -63,7 +65,25 @@ def gallery_images(row):
     return row.get("gallery_urls") or row.get("images") or ()
 
 
+def video_record(row):
+    return bool(row.get("bvid") or row.get("douyin_video") or row.get("video_post")
+                or row.get("note_type") == "video" or row.get("platform") in ("youtube", "tiktok")
+                or row.get("basis") in {"video_asr", "visual_only", "platform_subtitle", "bcut_asr", "screen_ocr"})
+
+
+def sender_only(row):
+    return (row.get("requires_owner_private") or row.get("sender_only") or row.get("used_login")
+            or row.get("douyin_owner_read") or row.get("public_video") is False or row.get("native_summary"))
+
+
+def visible(row, sender):
+    return sender is None or bool(sender and (row.get("sender_id") == sender
+                                               or (video_record(row) and not sender_only(row))))
+
+
 def _focus_expired(row):
+    if video_record(row):
+        return time.time() - float(row.get("read_at") or 0) > 21600
     return row.get("focus_interrupted") or time.time() - float(
         row.get("last_selected_at") or row.get("read_at", 0)
     ) > 30 * 60
@@ -75,7 +95,7 @@ class DiscussionCache:
         self.path = Path(services.data_dir) / "video_discussion_context.json"
         self._lock = asyncio.Lock()
         self._closed = False
-        self._order = count(time.time_ns())
+        self._order = 0
         self._sessions: dict[str, list[dict[str, Any]]] = {}
         try:
             if self.path.is_file():
@@ -109,7 +129,7 @@ class DiscussionCache:
                     if (
                         isinstance(item, dict)
                         and item.get("evidence_level") not in {"metadata_only", "unavailable"}
-                        and now - float(item.get("read_at", 0)) < _TTL
+                        and now - float(item.get("read_at", 0)) < (21600 if video_record(item) else _TTL)
                         and isinstance(item.get("text"), str)
                         and item.get("basis") in {
                             "official_summary", "platform_subtitle", "bcut_asr", "video_asr", "cached_transcript", "screen_ocr",
@@ -120,7 +140,7 @@ class DiscussionCache:
                 except (TypeError, ValueError):
                     continue
             if valid:
-                self._sessions[key] = valid[-3:]
+                self._sessions[key] = valid[-8:]
             else:
                 self._sessions.pop(key, None)
         capacity = 99 if incoming and incoming not in self._sessions else 100
@@ -145,10 +165,14 @@ class DiscussionCache:
         cid = await self.current_cid(event) or await manager.new_conversation(umo)
         return f"{umo}\n{cid}" if cid else ""
 
+    def _next_order(self):
+        self._order = max(self._order + 1, time.time_ns())
+        return self._order
+
     def turn_order(self, event):
         order = getattr(event, "_media_surf_discussion_order", None)
         if order is None:
-            order = next(self._order)
+            order = self._next_order()
             event._media_surf_discussion_order = order
         return order
 
@@ -194,6 +218,10 @@ class DiscussionCache:
         ):
             return
         item = {key: record.get(key) for key in _CACHE_DEFAULTS}
+        visual = item.get("visual") or {}
+        item["video_ref"] = item.get("video_ref") or visual.get("ref")
+        item["frame_index"] = item.get("frame_index") or visual.get("frames") or observations(
+            item.get("native_summary") or visual.get("visual_text") or item.get("video_observation"))
         gallery = record.get("gallery_urls") or record.get("images")
         if gallery:
             domains = _GALLERIES.get(record.get("platform"), ())
@@ -202,7 +230,7 @@ class DiscussionCache:
             item["referer"] = record.get("referer") or _GALLERY_REFERERS.get(record.get("platform"))
         item["read_at"] = float(item.get("read_at") or time.time())
         item["sender_id"] = sender_id
-        item["turn_order"] = turn_order if turn_order is not None else next(self._order)
+        item["turn_order"] = turn_order if turn_order is not None else self._next_order()
         item["truncated"] = bool(item.get("truncated")) or len(str(item["text"])) > _TEXT_LIMIT
         item["text"] = str(item["text"] or "")[:_TEXT_LIMIT]
         if item["basis"] == "post":
@@ -238,10 +266,12 @@ class DiscussionCache:
             if previous and item.get("source_key") == previous.get("source_key") and not item.get("image_description"):
                 item["image_description"] = previous.get("image_description")
             if identity:
-                records[:] = [row for row in records if not same_share(row)]
+                records[:] = [row for row in records if not same_share(row) and not (
+                    item.get("video_ref") and row.get("video_ref") == item["video_ref"]
+                    and row.get("sender_id") == sender_id)]
             records.append(item)
             records.sort(key=self._record_order)
-            self._sessions[scope] = records[-3:]
+            self._sessions[scope] = records[-8:]
             # Keep v1 rows compatible while omitting null placeholders on disk.
             snapshot = {
                 key: [{k: v for k, v in row.items() if v is not None or k not in _CACHE_DEFAULTS} for row in rows]
@@ -253,8 +283,28 @@ class DiscussionCache:
         self, text: str, available: list[dict[str, Any]], *, sender=None,
     ) -> tuple[list[dict[str, Any]], str]:
         """Resolve named and temporal references before using conversational recency."""
+        available = [row for row in available if visible(row, sender)]
         if not available:
             return [], ""
+        videos = [row for row in available if video_record(row)]
+        if videos and not re.search(r"《|【|第\s*\d+\s*期", text):
+            if re.search(r"对比|横评|比较|区别|共同点", text) and (len(videos) >= 2 or "视频" in text):
+                number = re.search(r"([二两三四五六七八2-8])[条个部段]", text)
+                count = 8 if re.search(r"全部|所有|这几", text) else 2
+                if number:
+                    digit = number[1].replace("两", "二")
+                    count = int(digit) if digit.isdigit() else "一二三四五六七八".index(digit) + 1
+                if len(videos) >= 2:
+                    return videos[-count:], ""
+            ordinal = re.search(r"第([一二两三四五六七八1-8])[条个部段]视频", text)
+            if ordinal:
+                digit = ordinal[1].replace("两", "二")
+                index = int(digit) if digit.isdigit() else "一二三四五六七八".index(digit) + 1
+                return videos[index-1:index], "" if index <= len(videos) else "没有该序号的视频。"
+            if (timeline_query(text) or re.search(r"配乐|音效|bgm|反转|他说啥|她说啥|然后呢", text, re.I)) and not _PLATFORM_ANCHOR.search(text):
+                if re.search(r"上一[条个部]", text):
+                    return videos[-2:-1], "" if len(videos) >= 2 else "没有上一条视频。"
+                return videos[-1:], ""
         reference = re.sub(r"(?:不是|不要讲|别讲|别说|不要说).{0,40}?(?:而是|[，,；;])", "", text)
         book_titles = [
             re.sub(r"[\W_]+", "", title.casefold()) for title in _BOOK_TITLE.findall(reference)
@@ -340,12 +390,12 @@ class DiscussionCache:
             if compare:
                 return [], "只定位到其中一条，请确认另一条内容的标题或链接。"
             matched = [row for _, row in scored]
-            return (matched, "") if len(matched) == 1 else ([], "有多条内容符合名称，请先确认用户指哪条。")
+            return matched[-1:], ""
         if book_titles:
             return [], ""
         if sender is not None:
             own = [row for row in available if sender and row.get("sender_id") == sender]
-            available = own or (available[-1:] if platform else [])
+            available = [row for row in available if video_record(row) or row in own]
             if not available:
                 return [], ""
         if not (_FOLLOWUP.search(text) or numbered or image_followup):
@@ -362,11 +412,7 @@ class DiscussionCache:
                 ).date()
                 == target
             ]
-            return (
-                (matched, "")
-                if len(matched) == 1
-                else ([], "无法唯一定位该日期的内容，请先确认对应标题或链接。")
-            )
+            return matched[-1:], "" if matched else "该日期没有匹配资料。"
         if re.search(r"第\s*\d+\s*期|《[^》]+》|【[^】]+】", text):
             return (
                 [],
@@ -387,7 +433,7 @@ class DiscussionCache:
         if compare:
             if re.search(r"两条|两个|两部", text) and len(available) >= 2:
                 return available[-2:], ""
-            return [], "请先确认需要比较哪几条内容。"
+            return available[-2:], ""
         if numbered or image_followup:
             return available[-1:], ""
         if not explicit_media:

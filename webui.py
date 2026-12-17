@@ -453,7 +453,7 @@ class WebUI:
         )
         if self.tieba_dive is not None:
             thread_routes = {"threads", "actions", "feeds", "action/create_thread",
-                             "peers", "bar_rules", "bar_rules/refresh"}
+                             "peers", "roam", "bar_rules", "bar_rules/refresh"}
             self.routes += tuple(
                 (f"tieba/{endpoint}", method, self._thread_response(handler) if endpoint in thread_routes else handler)
                 for endpoint, method, handler in self.tieba_dive.webui.routes)
@@ -1630,7 +1630,7 @@ class WebUI:
                     merged[key] = current["owner_user_id"]
                 else:
                     merged[key] = clean_uid[:160]
-            elif key in {"provider_id", "watch_provider_id", "comment_provider_id", "search_provider_id"}:
+            elif key in {"provider_id", "decision_provider_id", "watch_provider_id", "comment_provider_id", "search_provider_id"}:
                 if not isinstance(value, str) or not PROVIDER_ID_RE.fullmatch(value.strip()):
                     raise ValueError(f"{key} 格式不正确")
                 merged[key] = value.strip()

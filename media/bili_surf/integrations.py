@@ -27,7 +27,7 @@ _SENSITIVE = re.compile(r"密码|验证码|病历|银行|身份证|住址|手机
 
 
 def render(template, **values):
-    return _VARIABLE.sub(lambda match: str(values[match[1]]), template)
+    return _VARIABLE.sub(lambda match: json.dumps(values[match[1]], ensure_ascii=False), template)
 
 
 async def generate(context, settings, prompt, *, purpose, images=(), public_persona=None):
@@ -39,8 +39,12 @@ async def generate(context, settings, prompt, *, purpose, images=(), public_pers
         "BILI_WATCHLIST": "comment_provider_id",
         "BILI_SEARCH": "search_provider_id",
         "BILI_PREFILTER": "search_provider_id",
+        "BILI_EARLY": "search_provider_id",
+        "DOUYIN_PREFILTER": "search_provider_id",
     }.get(purpose, "")
     selected = settings.get(field)
+    if purpose in {"BILI_PREFILTER", "BILI_EARLY", "DOUYIN_PREFILTER"}:
+        selected = settings.get("decision_provider_id") or selected
     public = purpose in {"BILI_COMMENT", "BILI_REPLY", "BILI_DYNAMIC", "BILI_PM"}
     owner = "" if public else settings.get("owner_umo", "")
     # Task override, shared surf provider, then host caption/session/default.

@@ -17,9 +17,6 @@ from .auth.qrlogin import QRLoginService
 from .core.config import PluginConfig
 from .core.logging import get_logger
 from .discussion import VideoDiscussion
-from .downloader.ytdlp_downloader import YtDlpDownloader
-from .transcription.bcut_provider import BCutTranscriber
-from .transcription.pipeline import TranscriptPipeline
 from .video_routes import VideoCache
 from .visual import VideoVisualEvidence
 from .xhs import XhsVideoService
@@ -62,16 +59,10 @@ class MediaSurfServices:
         )
         self.qrlogin = QRLoginService(self.qr_device_cookies)
 
-        # Download / transcription
-        self.downloader = YtDlpDownloader(
-            data_dir=str(Path(data_dir) / "audio"),
-            cookies=self._http_cookies(),
-        )
-        self.transcriber = BCutTranscriber()
-        self.pipeline = TranscriptPipeline(self.downloader, self.transcriber)
         self.visual = VideoVisualEvidence(self)
         self.xhs = XhsVideoService(self)
         self.discussion = VideoDiscussion(self)
+        self.video_cache.discussion = self.discussion
 
     def _http_cookies(self):
         return http_cookies(self.cookies.get())
@@ -92,7 +83,6 @@ class MediaSurfServices:
                     return False
             active = self._http_cookies()
             self.http_client.update_cookies(active)
-            self.downloader.update_cookies(active)
             return saved
 
     def replace_bili_cookies(self, identity, cookies):
@@ -129,6 +119,6 @@ class MediaSurfServices:
     async def shutdown(self) -> None:
         self._closed = True
         async with AsyncExitStack() as cleanup:
-            for close in (self.media_activity.close, self.pipeline.close, self.bili_guest.close, self.http_client.close,
+            for close in (self.media_activity.close, self.bili_guest.close, self.http_client.close,
                           self.video_cache.shutdown, self.visual.close, self.xhs.close, self.discussion.close):
                 cleanup.push_async_callback(close)

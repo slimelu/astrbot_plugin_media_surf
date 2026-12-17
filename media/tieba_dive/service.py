@@ -54,6 +54,11 @@ class TiebaConfig(dict):
         for key in ("enabled", "ENABLE_NEW_THREAD", "ENABLE_REPLY", "ENABLE_SIGN", "ENABLE_LIKE", "share_enabled"):
             self.setdefault(key, False)
 
+        for key, value in (("ENABLE_ROAM", False), ("ROAM_MAX_ACTIVE_BARS", 6),
+                           ("ROAM_DAILY_REPLY_LIMIT", 12), ("ROAM_DAILY_LIKE_LIMIT", 15),
+                           ("ROAM_BLOCKED_BARS", [])):
+            self.setdefault(key, value)
+
     def save_config(self):
         patch = {'tieba_dive': dict(self)}
         save = getattr(self.root, 'save_config', None)
@@ -236,8 +241,10 @@ class TiebaDive:
         public_link = link is not None and not local_key
         if not (owner or group or public_link):
             return ''
+        from ..video_ack import start_tool
         secrets = store.credentials.values()
         if tid and not local_key:
+            start_tool()
             try:
                 async with asyncio.timeout(8):
                     posts = await anonymous_client.posts(tid)
@@ -270,6 +277,7 @@ class TiebaDive:
         rows = await finish_thread(store.recall_entries, time.time(), query='' if tid else query,
                                        tid=tid, include_shares=owner)
         if owner and query and not tid:
+            start_tool()
             vector = await dive.embed(query)
             if vector:
                 semantic = await finish_thread(

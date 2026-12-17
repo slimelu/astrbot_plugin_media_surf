@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .video_evidence import MAX_SPARSE_SECONDS
 from .core.llm_client import codex_options
 from .core.llm_usage import record_usage
 from .access.control import is_allowed
@@ -18,6 +19,7 @@ from .core.logging import get_logger
 from .core.tasks import cancel_tasks
 from .core.transcript_validation import validate_transcript
 from .timeline import normalize_segments
+from .video_ack import start_tool, video_metadata
 from .video_routes import EvidenceFlight, conversation_video_scope, provider_id, storyboard_provider
 from .xhs_media import XhsMediaPipeline
 from .xhs_source import XhsSource, download_images, video_allowed
@@ -47,6 +49,12 @@ class XhsVideoService:
             or not is_allowed(umo, config=config)
         ):
             raise ValueError("xiaohongshu_read_disabled_or_denied")
+        # A tool may spend most of its time resolving the public page. Avoid
+        # starting a receipt here when an existing video entry could match.
+        if not any(key[1] == umo and time.time() - float(row.get("read_at") or 0) < _TTL
+                   and (str(row.get("note_id") or "") in url.lower() or "xhslink." in url.lower())
+                   for key, row in self._cache.items()):
+            start_tool()
         note = await self.source.read(url, umo=umo)
         if self._closed:
             raise ValueError("xiaohongshu_reader_closed")
@@ -69,6 +77,8 @@ class XhsVideoService:
             "images": list(note.get("images") or ()),
             "gallery_urls": list(note.get("gallery_urls") or ()),
             "note_type": str(note.get("note_type") or "unknown"),
+            "used_login": bool(note.get("used_login")),
+            "public_video": note.get("public_video"),
             "basis": "note_only",
             "text": "",
             "segments": [],
@@ -80,6 +90,7 @@ class XhsVideoService:
             "visual_umo": umo,
         }
         if note.get("note_type") != "video":
+            start_tool()
             record["video_error"] = "note_has_no_video"
             return record
         record["evidence_level"] = "metadata_only"
@@ -90,7 +101,7 @@ class XhsVideoService:
             record["video_error"] = "note_has_no_video"
             return record
         duration = record["duration"]
-        if not math.isfinite(duration) or not 0 < duration <= 1800:
+        if not math.isfinite(duration) or not 0 < duration <= MAX_SPARSE_SECONDS:
             record["video_error"] = "video_duration_outside_limit"
             return record
         context = getattr(self.services, "astrbot_context", None)
@@ -117,12 +128,13 @@ class XhsVideoService:
         if key in self._cache:
             return dict(copy.deepcopy(self._cache[key]), images=record["images"], gallery_urls=record["gallery_urls"])
         flight = self._flights.get(key)
-        if flight is None or flight.task.cancelling() or flight.task.cancelled():
-            task = asyncio.create_task(self._read_evidence(note, record, key, umo, event, detail))
-            flight = self._flights[key] = EvidenceFlight(task)
+        leader = flight is None or flight.task.cancelling() or flight.task.cancelled()
+        if leader:
+            flight = self._flights[key] = EvidenceFlight.start(
+                self._read_evidence(note, record, key, umo, event, detail))
         images, urls = record["images"], record["gallery_urls"]
         try:
-            result = copy.deepcopy(await flight.wait())
+            result = copy.deepcopy(await flight.wait(event=event))
         finally:
             if flight.task.done() and self._flights.get(key) is flight:
                 self._flights.pop(key)
@@ -133,7 +145,9 @@ class XhsVideoService:
         note_id, source_key, duration = (record[name] for name in ("note_id", "source_key", "duration"))
         try:
             media_context = {"event": event, "detail": detail} if event is not None else {}
-            evidence = await self.media.process(note, umo=umo, **media_context)
+            with video_metadata(title=record["title"], author=record["author"], duration=duration,
+                                description=record["note_body"]):
+                evidence = await self.media.process(note, umo=umo, **media_context)
             if self._closed:
                 raise asyncio.CancelledError
             if note.get("used_login"):

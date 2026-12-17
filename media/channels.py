@@ -223,8 +223,6 @@ class ChannelsTurns:
             direct, quoted = self.targets(event)
             if not (direct or quoted or allow_recent or recent_target):
                 return
-            origin = event.unified_msg_origin
-            group = ":GroupMessage:" in origin
             target = recent_target or self._select(event, parts, direct, quoted, key)
             if not target:
                 return
@@ -241,7 +239,7 @@ class ChannelsTurns:
             setattr(event, _EVIDENCE_KEY, None)
             started = time.monotonic()
             try:
-                saved = await self._read(event, target, group)
+                saved = await self._read(event, target)
             except BaseException:
                 setattr(event, _EVIDENCE_KEY, False)
                 raise
@@ -263,17 +261,10 @@ class ChannelsTurns:
         request.extra_user_content_parts = content
         setattr(request, _EVIDENCE_KEY, True)
 
-    async def _read(self, event, target, group):
+    async def _read(self, event, target):
         try:
             async with asyncio.timeout(86):
-                if target.share:
-                    opening = "我去瞅一眼，等我一下～" if group else "我去看看呀，等我一下下～"
-                    try:
-                        async with asyncio.timeout(3):
-                            await event.send(event.plain_result(opening))
-                    except Exception:
-                        # A failed receipt may follow an accepted send; avoid a second attempt.
-                        pass
+                # VideoPipeline acknowledges only uncached video, never a card or gallery.
                 card = None
                 if target.card_id is not None:
                     try:

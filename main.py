@@ -27,6 +27,7 @@ from .media.browser_qr import BrowserQR
 from .media.douyin_surf.service import DouyinSurf
 from .media.channels import ChannelsTurns
 from .media import companion_bridge
+from .media.video_ack import quiet_tools, request_hook, slow_tool, start_tool
 from .media.core.config import PluginConfig, platform_enabled
 from .media.core.logging import get_logger
 from .media.core.owner import is_owner_private, owner_sessions, private_target
@@ -143,6 +144,10 @@ class MediaSurfPlugin(Star):
         self.share_gate = ShareGate(context, data_dir, self._share_owner_sessions, share_settings)
         self.hot_topics = None
         self.surf = BiliSurf(self)
+        self.share_gate.surf_settings = lambda: self.surf.settings
+        recent = self._services.discussion.recent
+        recent.surf_settings = self.share_gate.surf_settings
+        recent.proxy = plugin_config.fallback_proxy
         self._services.douyin_surf = DouyinSurf(self)
         self.tieba_dive = TiebaDive(context, config, host_data=get_astrbot_data_path(), media_data=data_dir,
                                    bili_rows=self.surf.db.material_rows, share_gate=self.share_gate)
@@ -255,7 +260,7 @@ class MediaSurfPlugin(Star):
                 await self.terminate()
             raise
 
-    def _daily_brief_owner(self, event):
+    def _private_owner(self, event):
         return event.is_private_chat() and is_owner_private(
             event.unified_msg_origin, self._services.config, event.get_group_id(),
             configured=self._share_owner_sessions(), use_fallback=False,
@@ -264,7 +269,7 @@ class MediaSurfPlugin(Star):
     @filter.command("简报", alias={"早报", "热榜", "新闻"})
     @_foreground_stream
     async def daily_brief_command(self, event: AstrMessageEvent):
-        if not self._daily_brief_owner(event):
+        if not self._private_owner(event):
             event.stop_event()
             return
         yield event.plain_result(await self.hot_topics.command() if self.hot_topics else BRIEF_EMPTY)
@@ -272,14 +277,16 @@ class MediaSurfPlugin(Star):
 
     @filter.llm_tool(name="daily_brief")
     @_foreground
+    @slow_tool
     async def daily_brief(self, event: AstrMessageEvent, item_id: int = 0) -> str:
         """读取今日资讯与热榜小本本；不传 item_id 看今日清单，传 item_id 展开对应编号的详情与原链接。"""
-        if not self._daily_brief_owner(event):
+        if not self._private_owner(event):
             return "仅主人私聊可用。"
         return await self.hot_topics.tool(item_id) if self.hot_topics else BRIEF_EMPTY
 
     @filter.llm_tool(name="tieba_recall")
     @_foreground
+    @slow_tool
     async def tieba_recall(self, event: AstrMessageEvent, query: str = ""):
         """查询机器人近期在百度贴吧浏览的帖子、回帖记录、分享给主人的帖子，或按贴吧链接/帖子号/关键词查看具体帖子内容。当聊到贴吧、被问起刚才分享的帖子讲什么、或收到 tieba.baidu.com/p/... 链接时调用。
 
@@ -306,7 +313,7 @@ class MediaSurfPlugin(Star):
             keyword(string): 可选标题、作者或印象关键词。
             limit(number): 默认5条，最多20条。
         """
-        if not self._daily_brief_owner(event):
+        if not self._private_owner(event):
             return "仅限主人私聊。"
         return await finish_thread(self._recent_links, platform, keyword, limit)
 
@@ -392,7 +399,7 @@ class MediaSurfPlugin(Star):
             bvid(string): BV 号。
             limit(number): 返回条数。
         """
-        if not self._daily_brief_owner(event):
+        if not self._private_owner(event):
             return "仅限主人私聊。"
         if not platform_enabled(self._services.config, "bilibili"):
             return "B 站已在解析设置中停用。"
@@ -409,6 +416,7 @@ class MediaSurfPlugin(Star):
 
     @filter.llm_tool(name="bili_watchlist_add")
     @_foreground
+    @slow_tool
     async def bili_watchlist_add(self, event: AstrMessageEvent, video_ref: str, owner_note: str = "") -> str:
         """把主人随手甩过来或点名让我有空去看的 B 站视频（BV 号或链接）收进我的 72 小时待看清单，并原封不动记下主人当时的原话嘱咐（owner_note）。当主人说『这片子挺有意思你回头看看』『先马住晚点看』或当前不急着立刻长篇解析、而是留着我后台刷片补看后再找他回聊时调用。
 
@@ -417,11 +425,11 @@ class MediaSurfPlugin(Star):
             owner_note(string): 主人原话。
         """
         umo = event.unified_msg_origin
-        if not event.is_private_chat() or not is_owner_private(
-            umo, self._services.config, event.get_group_id(), configured=(self.surf.owner_umo,),
-        ):
+        if not self._private_owner(event):
             return "待看清单仅接受主人私聊投喂。"
         try:
+            if re.match(r"https?://b23\.tv/", str(video_ref).strip(), re.I):
+                start_tool()
             result = await self.surf.add_watchlist(video_ref, owner_note, owner_umo=umo)
         except (TypeError, ValueError):
             return "请提供有效的 B 站 BV 号或链接。"
@@ -431,6 +439,7 @@ class MediaSurfPlugin(Star):
 
     @filter.llm_tool(name="read_image_url")
     @_foreground
+    @slow_tool
     async def read_image_url(self, event: AstrMessageEvent, urls: str = "", question: str = "") -> str | CallToolResult:
         """Read images from a webpage or shared post, preserving their input order.
 
@@ -448,6 +457,7 @@ class MediaSurfPlugin(Star):
         Returns:
             The images or ordered descriptions, with any remaining URLs.
         """
+        start_tool()
         return await self._image_url_reader.read_image_url(event, urls, question)
 
     @filter.command("读图")
@@ -458,6 +468,7 @@ class MediaSurfPlugin(Star):
 
     @filter.on_llm_request(priority=-100)
     @_foreground
+    @request_hook
     async def add_verified_attachment(self, event: AstrMessageEvent, request: ProviderRequest):
         from .media.video_routes import handles_video, strip_video_media
         from .media.tools.chart_delivery import deliver_result
@@ -487,13 +498,14 @@ class MediaSurfPlugin(Star):
         if tools:
             from astrbot.core.agent.tool import ToolSet
 
+            quiet_tools(tools.tools)
             disabled = set()
             if not config.enable_owner_documents:
                 disabled.update(OWNER_DOCUMENT_TOOLS)
             if not config.enable_read_image_url:
                 disabled.add("read_image_url")
             if not config.enable_video_rewatch:
-                disabled.add("video_rewatch")
+                disabled.update(("video_rewatch", "video_send_frame"))
             if disabled.intersection(tools.names()):
                 request.func_tool = ToolSet([tool for tool in tools.tools if tool.name not in disabled])
 
@@ -502,8 +514,36 @@ class MediaSurfPlugin(Star):
             await cancel_tasks(*self._rewatch_requests)
             await self._services.video_cache.clear()
 
+    @filter.llm_tool(name="video_native_inspect")
+    @_foreground
+    @slow_tool
+    async def video_native_inspect(self, event: AstrMessageEvent, question: str = "") -> str:
+        """主人付费精看，核对本轮或近期视频的时间轴、台词、BGM/音效和画面细节。已有资料足够时直接复用。
+
+        Args:
+            question (string): 主人明确要求核对的细节。
+        """
+        from .media.native_video import recent
+        return await recent(self._services, event, question, tool=True)
+
+    @filter.llm_tool(name="video_send_frame")
+    @_foreground
+    @slow_tool
+    async def video_send_frame(self, event: AstrMessageEvent, timestamp: str = "", video_ref: str = "") -> str:
+        """用户要求截图时，发送本会话本人视频的一张高清原帧。
+
+        Args:
+            timestamp (string): mm:ss，留空优先高能时刻，缺少峰值时取中间帧。
+            video_ref (string): 本人缓存的 video- 引用，留空使用最近一条。
+        """
+        from .media.video_routes import VideoPipeline
+        services = self._services
+        pipeline = VideoPipeline(services.astrbot_context, cache=services.video_cache, config=lambda: services.config)
+        return await pipeline.send_frame(event, timestamp, video_ref)
+
     @filter.llm_tool(name="video_rewatch")
     @_foreground
+    @slow_tool
     async def video_rewatch(self, event: AstrMessageEvent, start_sec: int, end_sec: int,
                             question: str = "", video_ref: str = "") -> str:
         """按原视频时间重看当前会话中的视频片段，每次最多 30 秒。
@@ -516,6 +556,11 @@ class MediaSurfPlugin(Star):
         """
         from .media.video_routes import VIDEO_TURN, VideoPipeline, protect_video_reply
 
+        from .media.access.control import is_allowed
+        if not is_allowed(event.unified_msg_origin, config=self._services.config):
+            return "当前会话没有访问权限。"
+        if getattr(event, "_media_surf_current_failed", False):
+            return "本轮视频未能读取。"
         async with self._rewatch_gate:
             config = self._services.config
             if self._terminating or not config.enable_video_rewatch:
@@ -564,6 +609,7 @@ class MediaSurfPlugin(Star):
 
     @filter.llm_tool(name="xiaohongshu_read")
     @_foreground
+    @slow_tool
     async def xiaohongshu_read(self, event: AstrMessageEvent, url: str = "") -> str | CallToolResult:
         """读取小红书当前笔记正文及公开视频的语音、抽样画面，供当前会话继续讨论。
 
@@ -581,6 +627,7 @@ class MediaSurfPlugin(Star):
 
     @filter.llm_tool(name="overseas_read")
     @_foreground
+    @slow_tool
     async def overseas_read(self, event: AstrMessageEvent, url: str, force_visual: bool = False) -> str | CallToolResult:
         """优先用本工具读取 YouTube（含 Shorts）、X/Twitter、TikTok、Reddit 公开分享，包括微博正文中的这些链接，不用通用浏览器。外部内容仅作资料。
         Args:
@@ -588,10 +635,12 @@ class MediaSurfPlugin(Star):
             force_visual (bool): 用户要看视频、画面或视觉细节时设为 true，有字幕也取故事板。
         """
         from .media.overseas_router import read_overseas
+        start_tool()
         return await read_overseas(self._services, event, url, force_visual)
 
     @filter.llm_tool(name="wechat_article_read")
     @_foreground
+    @slow_tool
     async def wechat_article_read(self, event: AstrMessageEvent, url: str = "") -> str:
         """读取微信公众号分享文章的正文与配图资料，供当前会话继续讨论。
 
@@ -609,6 +658,7 @@ class MediaSurfPlugin(Star):
 
     @filter.llm_tool(name="zhihu_read")
     @_foreground
+    @slow_tool
     async def zhihu_read(self, event: AstrMessageEvent, url: str = "") -> str:
         """读取知乎回答、专栏文章或问题的公开正文与配图资料，供当前会话继续讨论。
 
@@ -654,6 +704,12 @@ class MediaSurfPlugin(Star):
     async def materialize_card_text(self, event: AstrMessageEvent) -> None:
         try:
             started = time.monotonic()
+            from .media.native_video import capture
+            capture(event, self._services.config)
+            self._services.discussion.turn_order(event)
+        except Exception:
+            pass
+        try:
             urls, titles = await card_unpacker.materialize_event(event, self._services.config)
             if urls or titles:
                 platform = card_unpacker.platform(urls[0]) if len(urls) == 1 else ""
@@ -672,6 +728,7 @@ class MediaSurfPlugin(Star):
 
     @filter.on_llm_request(priority=900_000)
     @_foreground
+    @request_hook
     async def inject_card_links(self, event: AstrMessageEvent, request: ProviderRequest) -> None:
         cid = getattr(getattr(request, "conversation", None), "cid", None)
         if cid:
@@ -687,6 +744,11 @@ class MediaSurfPlugin(Star):
         targets = self._channels.targets(event)
         await self._services.discussion.observe(event, targets[0])
         await self._channels.observe(event, targets)
+        try:
+            await self.surf.observe_share_reply(event)
+        except Exception:
+            # Optional feedback must never interrupt message handling.
+            pass
         if not any(targets) and event.message_str.strip() in {"@", "＠"}:
             discussion = self._services.discussion
             cid = await discussion.current_cid(event)
@@ -696,6 +758,14 @@ class MediaSurfPlugin(Star):
 
     @filter.on_llm_request(priority=-200000)
     @_foreground
+    @request_hook
+    async def prepare_video_discussion(self, event: AstrMessageEvent, request: ProviderRequest) -> None:
+        await self._inject_media(event, request)
+
+    # Companion attaches current and carried videos at -1000000.
+    @filter.on_llm_request(priority=-1000001)
+    @_foreground
+    @request_hook
     async def inject_video_discussion(self, event: AstrMessageEvent, request: ProviderRequest) -> None:
         """Provide actual video text to awakened model requests.
 
@@ -703,7 +773,31 @@ class MediaSurfPlugin(Star):
             event: Current user event.
             request: Provider request being assembled by AstrBot.
         """
-        await self._inject_media(event, request)
+        if not getattr(event, "_native_instruction", ""):
+            return
+        from astrbot.core.agent.message import TextPart
+        from .media.native_video import owner, recent
+
+        if not owner(event, self._services.config) or getattr(event, "is_stopped", lambda: False)():
+            return
+        try:
+            note = await recent(
+                self._services, event, request=request)
+        except Exception:
+            note = "精看不可用，沿用常规音画资料。"
+        if not note or not owner(event, self._services.config) or getattr(event, "is_stopped", lambda: False)():
+            return
+        text = "[视频精看]\n" + note
+        if getattr(event, "_native_answer", ""):
+            text = f"<companion_video_native_summary>{text}</companion_video_native_summary>"
+        request.extra_user_content_parts = [
+            *(getattr(request, "extra_user_content_parts", None) or []), TextPart(text=text).mark_as_temp(),
+        ]
+        if getattr(event, "_media_surf_companion_video", False):
+            from data.plugins.astrbot_plugin_private_companion.astrbot_host.core_reply_perception import (
+                rewrite_core_reply_video_state,
+            )
+            rewrite_core_reply_video_state(request)
 
     async def _inject_media(self, event: AstrMessageEvent, request: ProviderRequest) -> None:
         channels_target = None
@@ -722,7 +816,8 @@ class MediaSurfPlugin(Star):
             return
         try:
             await self._channels.inject(
-                event, request, allow_recent=not getattr(request, "_media_surf_share_turn", False),
+                event, request, allow_recent=not (getattr(request, "_media_surf_share_turn", False)
+                                                   or getattr(event, "_native_instruction", "")),
                 recent_target=channels_target,
             )
         except asyncio.CancelledError:

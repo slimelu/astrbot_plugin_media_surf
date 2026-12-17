@@ -78,10 +78,11 @@ async def resolve(url):
     raise ValueError("unsupported link")
 
 
-async def read(url, *, force_visual=False, pipeline=None, event=None, audio=True, visual=True):
+async def read(url, *, force_visual=False, pipeline=None, event=None, audio=True, visual=True, native=False, direct=True):
     record = dict(platform="", basis="unavailable", url="", text="", images=[], metadata=[])
     try:
-        async with asyncio.timeout(115) as deadline:
+        from .native_video import NATIVE_TIMEOUT
+        async with asyncio.timeout(115 + (NATIVE_TIMEOUT if native else 0)) as deadline:
             platform, url, code = await resolve(url)
             record.update(platform=platform, url=url, source_key=f"{platform}:{code}")
             if platform in ("x", "reddit"):
@@ -101,20 +102,24 @@ async def read(url, *, force_visual=False, pipeline=None, event=None, audio=True
                 if str(info.get("id")) != code:
                     raise ValueError("video mismatch")
                 record.update(title=compact(info.get("title"), 300), author=compact(info.get("uploader"), 100),
-                              note_body=compact(info.get("description"), 1500), basis="note_only")
+                              note_body=compact(info.get("description"), 1500), basis="note_only", duration=info.get("duration"))
                 if platform == "youtube":
                     text, source = await video.captions(info)
                     if text:
-                        record.update(basis="platform_subtitle", text=text, metadata=[source])
-                        if not force_visual or not visual:
+                        record.update(basis="platform_subtitle", text=text, metadata=[source],
+                                      duration=info.get("duration"), segments=info.get("_timed_captions", []))
+                        if not native and (not visual or (not force_visual and source.startswith("官方字幕"))):
                             return record
-                        audio = False
+                        audio = audio and native
                 selected = video.streams(info, platform)
             from .video_routes import joint_deadline
+            from .video_ack import video_metadata
             token = joint_deadline.set(deadline.when())
             try:
-                result = await video.evidence(platform, selected, pipeline, event, source_key=url,
-                                              audio=audio, visual=visual)
+                with video_metadata(title=record.get("title"), author=record.get("author"),
+                                    description=record.get("note_body"), duration=record.get("duration")):
+                    result = await video.evidence(platform, selected, pipeline, event, source_key=url,
+                                                  audio=audio, visual=visual, native=native, direct=direct)
             finally:
                 joint_deadline.reset(token)
             if board := result.get("board"):
@@ -126,9 +131,20 @@ async def read(url, *, force_visual=False, pipeline=None, event=None, audio=True
                     record["text"] += "\n音轨转写\n" + speech[:6000]
             if joint := result.get("text"):
                 record["metadata"].append("音画解读\n" + joint[:3000])
-            if not (board or speech):
+            if result.get("transcript") and not record.get("segments") and result.get("duration"):
+                from .video_routes import timed_segments
+                record.update(duration=result["duration"], segments=timed_segments(result["transcript"], result["duration"]))
+            if result.get("ref"):
+                record["video_ref"] = result["ref"]
+            if result.get("route") == "native_inspect":
+                record.update(sender_only=True, native_summary=joint)
+            if joint:
+                record.update(video_observation=joint, video_post=True)
+                if record["basis"] == "note_only":
+                    record.update(basis="visual_only", text=joint)
+            if not (board or speech or joint):
                 record["metadata"].append("未取得视频音画")
-            elif not board:
+            elif not (board or joint):
                 record["metadata"].append("未取得视频画面")
     except Exception as exc:
         record["metadata"].append("访问受限" if isinstance(exc, Restricted) else "未取得完整公开资料")
@@ -164,17 +180,20 @@ async def _read_overseas(services, event, url, force_visual):
     context = services.astrbot_context
     current = getattr(context, "get_using_provider", None)
     provider = current(umo) if callable(current) else None
-    images = supports_tool_images(provider)
+    from .native_video import requested
+    native = bool(requested(event, services.config) and url in event_sources(event))
+    images = not native and supports_tool_images(provider)
     pipeline = VideoPipeline(context, cache=services.video_cache, config=lambda: services.config)
     site = (identify(url) or ("",))[0]
     record = await observed(services, site, "overseas_read", read(url, force_visual=force_visual, pipeline=pipeline, event=event,
                         audio=services.config.discussion_allow_audio_asr,
-                        visual=images and services.config.enable_video_visual_understanding))
+                        visual=services.config.enable_video_visual_understanding,
+                        native=native, direct=images))
     if record["basis"] == "unavailable":
         return "未取得公开内容。请检查链接或访问限制。"
     attachments = []
     board = record.pop("board", b"")
-    if board:
+    if board and images:
         if part := await finish_thread(image_content, board):
             attachments.append(part)
             record["metadata"].append("附视频故事板")
@@ -198,6 +217,12 @@ async def _read_overseas(services, event, url, force_visual):
     if board or record.get("video_post") or record["platform"] in ("youtube", "tiktok"):
         mark_video_turn(event)
         protect_video_reply(event)
+    if record.get("text") and (record.get("video_post") or record["platform"] in ("youtube", "tiktok")):
+        record["validation_version"] = 1
+        await services.discussion.remember(scope, dict(record, images=[]), sender_id=services.discussion.sender_id(event),
+                                           turn_order=services.discussion.turn_order(event))
+        if not await services.discussion.still_current(event, scope, umo, [record], is_allowed):
+            return "会话已切换，请重新读取。"
     text = services.discussion.render_records([record], umo=umo)
     if attachments:
         return CallToolResult(content=[TextContent(type="text", text=text), *attachments])

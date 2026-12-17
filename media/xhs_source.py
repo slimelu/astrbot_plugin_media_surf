@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
+from .video_evidence import MAX_SPARSE_SECONDS
 from .core.logging import get_logger
 from .core.owner import is_owner_private
 from .media_io import VisualReadError, download_image
@@ -540,7 +541,7 @@ class XhsSource:
             media = as_dict(as_dict(note.get("video")).get("media"))
         streams = as_dict(media.get("stream"))
         tracks = []
-        for track in as_list(streams.get("h264")):
+        for track in as_list(streams.get("h264")) + as_list(streams.get("h265")):
             if not isinstance(track, dict):
                 continue
             try:
@@ -554,13 +555,15 @@ class XhsSource:
                     or location.username
                     or location.password
                     or not math.isfinite(duration)
-                    or not 0 < duration <= 1800
+                    or not 0 < duration <= MAX_SPARSE_SECONDS
                     or not 0 < size <= 80 * 1024 * 1024
                     or str(track.get("format") or "mp4") != "mp4"
                 ):
                     continue
+                height = int(track.get("height") or track.get("videoHeight") or 0)
                 tracks.append(
                     (
+                        -height if 0 < height <= 720 else height,
                         size,
                         duration,
                         urlunsplit(
@@ -577,7 +580,7 @@ class XhsSource:
             except (ValueError, TypeError, OverflowError):
                 continue
         if result["note_type"] == "video" and tracks:
-            size, duration, location = min(tracks)
+            _, size, duration, location = min(tracks)
             result.update(media_size=size, duration=duration, media_url=location)
         revision = json.dumps(
             [

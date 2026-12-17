@@ -170,6 +170,25 @@ def clean_cdn(url):
     return "playwm" not in p.path.lower() and all(v == "0" for k in ("watermark", "wm", "is_watermark") for v in query.get(k, []))
 
 
+def candidate(item):
+    stats = item.get("statistics")
+    stats = stats if isinstance(stats, dict) else {}
+    author = item.get("author")
+    author = author if isinstance(author, dict) else {}
+    anchor = item.get("anchor_info")
+    commerce = any(item.get(k) not in (None, False, "", "0", "false", [], {})
+                   for k in ("is_ads", "is_commerce", "is_ecom", "commerce_info", "product_id", "promotions"))
+    if isinstance(anchor, dict):
+        commerce |= str(anchor.get("type")) in {"3", "33", "35"} or bool(
+            re.search("购物车|商品|小黄车|下单|同款|店铺|购买|product_id|promotion_id|shop_id", str(anchor)))
+    result = {"id": str(item["aweme_id"]), "title": str(item.get("desc") or "")[:120],
+              "author_uid": str(author.get("uid") or item.get("author_uid") or ""), "commerce": commerce}
+    for name in ("digg_count", "comment_count", "collect_count", "share_count"):
+        value = stats.get(name)
+        result[name] = int(value) if str(value).isascii() and str(value).isdecimal() and len(str(value)) <= 18 else None
+    return result
+
+
 def clips(d):
     if isinstance(d, list):
         for item in d:

@@ -138,6 +138,10 @@
   const DEFAULT_SURF = {
     enabled: false,
     provider_id: "",
+    enable_decision_model: true,
+    decision_model: "gemini-decision-2",
+    decision_provider_id: "",
+    popular_max_candidates: 5,
     watch_provider_id: "",
     comment_provider_id: "",
     search_provider_id: "",
@@ -209,6 +213,11 @@
     share_enabled: false,
     ENABLE_SIGN: false,
     ENABLE_LIKE: false,
+    ENABLE_ROAM: false,
+    ROAM_MAX_ACTIVE_BARS: 6,
+    ROAM_DAILY_REPLY_LIMIT: 12,
+    ROAM_DAILY_LIKE_LIMIT: 15,
+    ROAM_BLOCKED_BARS: [],
     ENABLE_REPLY: false,
     schedule_mode: "companion",
     BARS: [],
@@ -3034,7 +3043,7 @@
         enabled: true,
         cached_count: ovMedia.rewatch_cached_count ?? 0,
         capacity: ovMedia.rewatch_capacity ?? 8,
-        ttl_minutes: ovMedia.rewatch_ttl_minutes ?? 30,
+        ttl_minutes: ovMedia.rewatch_ttl_minutes ?? 360,
         total_mb: null,
         items: [],
       },
@@ -3171,7 +3180,7 @@
         summaryEl.innerHTML = `
           <div class="stg-pool-stats tnum">
             <span>已缓存 <strong>${rwCnt} / ${num(rw.capacity, 8)}</strong> 条${rw.enabled === false ? ` · <span class="pill pill-xs pill-muted">已关闭</span>` : ""}</span>
-            <span>保留 <strong>${num(rw.ttl_minutes, 30)}</strong> 分钟 · 占用 <strong>${rw.total_mb != null ? `${num(rw.total_mb)} MB` : "自动回收"}</strong></span>
+            <span>保留 <strong>${num(rw.ttl_minutes, 360)}</strong> 分钟 · 占用 <strong>${rw.total_mb != null ? `${num(rw.total_mb)} MB` : "自动回收"}</strong></span>
           </div>
           <div class="meter-track" role="progressbar" aria-label="重看缓存池占用比例" aria-valuenow="${rwPct}" aria-valuemin="0" aria-valuemax="100">
             <div class="meter-fill ${rwPct >= 85 ? "is-warn" : ""}" style="width:${rwPct}%"></div>
@@ -3822,6 +3831,7 @@
                      <label class="param-pair">最小间隔 <input class="field-input" type="number" min="1" max="720" data-bind-int="surf.min_gap_minutes" value="${esc(s.min_gap_minutes)}" /> 分</label>`
                   : `<label class="param-pair set-param-wide">固定时间点 <input class="field-input w-wide-left mono" type="text" data-bind="surf.manual_times" value="${esc(s.manual_times)}" placeholder="09:30, 14:00, 20:00" /></label>`}
                 <label class="param-pair">单轮上限 <input class="field-input" type="number" min="1" max="15" data-bind-int="surf.per_round_limit" value="${esc(s.per_round_limit)}" /> 部</label>
+                <label class="param-pair">热门入池 <input class="field-input" type="number" min="4" max="6" data-bind-int="surf.popular_max_candidates" value="${esc(s.popular_max_candidates)}" /> 部</label>
                 <label class="param-pair">全天上限 <input class="field-input" type="number" min="1" max="120" data-bind-int="surf.daily_watch_limit" value="${esc(s.daily_watch_limit)}" /> 部</label>
               </div>
             </div>
@@ -4012,7 +4022,13 @@
               </div>
             </div>
 
-            ${[["watch_provider_id", "B 站冲浪"], ["comment_provider_id", "B 站短评 / 推片 / 动态"]].map(([field, label]) => `
+            <div class="s-row">
+              <div class="s-meta"><div class="s-label">B 站和抖音决策预筛</div><div class="s-hint">关闭或不可用时使用文本模型</div></div>
+              <div class="s-ctrl">${renderToggle("surf", "enable_decision_model", s.enable_decision_model)}
+                <input aria-label="决策模型名称" class="field-input" data-bind="surf.decision_model" value="${esc(s.decision_model)}" />
+              </div>
+            </div>
+            ${[["decision_provider_id", "预筛回退"], ["watch_provider_id", "B 站冲浪"], ["comment_provider_id", "B 站短评 / 推片 / 动态"]].map(([field, label]) => `
               <div class="s-row">
                 <div class="s-meta">
                   <div class="s-label">${label}模型</div>
@@ -4309,13 +4325,23 @@
                 <button class="btn btn-sm" type="button" data-action="tieba-qr">贴吧扫码登录 / 换号</button>
               </div>
             </div>
-            ${[["enabled", "定时逛贴吧"], ["ENABLE_SIGN", "自动签到"], ["ENABLE_LIKE", "自动点赞"],
+            ${[["enabled", "定时逛贴吧"], ["ENABLE_ROAM", "跨吧漫游"], ["ENABLE_SIGN", "自动签到"], ["ENABLE_LIKE", "自动点赞"],
               ["ENABLE_REPLY", "自动回复"], ["share_enabled", "私聊推荐帖子"]].map(([key, label]) =>
               `<div class="s-row"><div class="s-meta"><div class="s-label">${esc(label)}</div></div><div class="s-ctrl">${renderToggle("tieba", key, t[key])}</div></div>`).join("")}
             <div class="s-row is-stack">
               <div class="s-meta"><div class="s-label">常驻贴吧名单</div><div class="s-hint">每日签到与定时逛吧的目标范围。</div></div>
               ${renderChipEditor("tieba", "BARS", t.BARS, "输入贴吧名（如 摄影）后回车", false)}
             </div>
+            <div class="s-row is-stack">
+              <div class="s-meta"><div class="s-label">跨吧漫游上限</div><div class="s-hint">点赞和回复还需开启对应总开关。每吧每天最多回帖三次。</div></div>
+              <div class="inline-params">
+                <label class="param-pair">活跃吧 <input class="field-input" type="number" min="0" data-bind-int="tieba.ROAM_MAX_ACTIVE_BARS" value="${esc(t.ROAM_MAX_ACTIVE_BARS)}" /></label>
+                <label class="param-pair">日回帖 <input class="field-input" type="number" min="0" max="12" data-bind-int="tieba.ROAM_DAILY_REPLY_LIMIT" value="${esc(t.ROAM_DAILY_REPLY_LIMIT)}" /></label>
+                <label class="param-pair">日点赞 <input class="field-input" type="number" min="0" max="15" data-bind-int="tieba.ROAM_DAILY_LIKE_LIMIT" value="${esc(t.ROAM_DAILY_LIKE_LIMIT)}" /></label>
+              </div>
+              ${renderChipEditor("tieba", "ROAM_BLOCKED_BARS", t.ROAM_BLOCKED_BARS, "输入禁入吧名后回车", false)}
+            </div>
+
           </div>
         </section>
 
@@ -4859,7 +4885,35 @@
     if (state.stage === "tieba" && state.tiebaTab === "gallery") renderTiebaGalleryAndPeers();
   }
 
+  function roamRow(row) {
+    const status = { candidate: "候选", lurk: "潜水", mingle: "可回帖", cooldown: "冷却", blocked: "已拉黑" };
+    const sources = { park: "分类", mention: "读帖", hot: "热议" };
+    const blocked = row.state === "blocked";
+    const until = num(row.next_allowed_at) > 0 ? " · 至 " + new Date(row.next_allowed_at * 1000).toLocaleString() : "";
+    const button = (action, label) => `<button type="button" class="btn btn-ghost btn-sm" data-roam="${action}" data-bar="${esc(row.bar_name)}">${label}</button>`;
+    return `<div class="s-row">
+      <div class="s-meta">
+        <div class="s-label">${esc(normalizeBarName(row.bar_name))} · ${esc(status[row.state] || "未知")} · ${esc(sources[row.source] || "其他")}</div>
+        <div class="s-hint">观察 ${num(row.seen_count)} · 点赞 ${num(row.like_count)} · 回帖 ${num(row.reply_count)} · 删帖 ${num(row.delete_count)} ${esc(row.reason)}${esc(until)}</div>
+      </div>
+      <div class="s-ctrl inline-params">
+        ${!blocked && row.state !== "cooldown" ? button("promote", "升为常驻") : ""}
+        ${row.configured ? "由配置禁入" : blocked ? button("unblock", "取消拉黑") : button("block", "拉黑")}
+      </div></div>`;
+  }
+
+  async function loadRoamBars() {
+    const panel = $("roamBars");
+    try {
+      const { bars } = await apiGet("tieba/roam");
+      panel.innerHTML = bars.map(roamRow).join("") || '<p class="card-sub">暂无漫游记录</p>';
+    } catch {
+      panel.textContent = "漫游记录暂不可用";
+    }
+  }
+
   async function loadTiebaBarRules() {
+    void loadRoamBars();
     const res = await apiGet("tieba/bar_rules").catch(() => ({ bars: [] }));
     const list = Array.isArray(res?.bars) ? res.bars : [];
     state.tiebaBarRules = list;
@@ -5570,7 +5624,7 @@
     const raw = input.value.trim();
     if (!raw) return;
     const [scope, field] = path.split(".");
-    const isBars = scope === "tieba" && field === "BARS";
+    const isBars = scope === "tieba" && ["BARS", "ROAM_BLOCKED_BARS"].includes(field);
     const parts = raw.split(/[,，、\n]+/).map((s) => (isBars ? stripBarSuffix(s) : s.trim())).filter(Boolean);
     const list = Array.isArray(state.configDraft[scope]?.[field]) ? [...state.configDraft[scope][field]] : [];
     for (const part of parts) {
@@ -6203,6 +6257,27 @@
     });
 
     // Tieba Bars & Rules
+    $("roamBars").addEventListener("click", async (event) => {
+      const button = event.target.closest("button[data-roam]");
+      if (!button || button.disabled) return;
+      const { roam: action, bar } = button.dataset;
+      button.disabled = true;
+      try {
+        await apiPost("tieba/roam", { action, bar });
+        if (action === "promote") {
+          await loadTiebaOverview();
+          await loadTiebaBarRules();
+          if (state.configLoaded) await loadAllConfigs();
+        } else {
+          await loadRoamBars();
+        }
+        showToast("漫游名单已更新");
+      } catch (err) {
+        showToast("操作失败：" + err.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
     $("btnReloadBarRules").addEventListener("click", async () => {
       await loadTiebaBarRules();
       showToast("已刷新全部吧规");

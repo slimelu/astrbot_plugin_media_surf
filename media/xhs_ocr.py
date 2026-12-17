@@ -16,6 +16,7 @@ from typing import Any
 
 from .core.tasks import cancel_tasks
 from .media_io import run_media_worker
+from .video_evidence import _INPUT_OPTIONS
 
 _FRAME_LIMIT = 300
 _DISK_LIMIT = 32 * 1024 * 1024
@@ -35,7 +36,7 @@ async def _run_ocr_worker(manifest: Path) -> bytes:
     )
 
 
-async def _read(media: Path, directory: Path, duration: float, ffmpeg: str, run_ffmpeg: Any) -> dict:
+async def _read(media: Path, directory: Path, duration: float, ffmpeg: str, run_ffmpeg: Any, *, full_screen=False) -> dict:
     """Extract true timestamped lower-screen frames and recognize their text."""
     if (
         not math.isfinite(duration)
@@ -43,16 +44,18 @@ async def _read(media: Path, directory: Path, duration: float, ffmpeg: str, run_
         or media.resolve().parent != directory.resolve()
     ):
         raise ValueError("invalid_ocr_source")
-    step = max(1.0, duration / _FRAME_LIMIT)
+    limit = 12 if full_screen else _FRAME_LIMIT
+    crop = "" if full_screen else "crop=iw:ih*0.4:0:ih*0.6,"
+    step = max(1.0, duration / limit)
     temporary = Path(tempfile.mkdtemp(prefix="ocr_", dir=directory))
     extraction = None
     try:
         arguments = [
-            "-loglevel", "info", "-f", "mov", "-i", str(media),
+            "-loglevel", "info", "-protocol_whitelist", "file", *_INPUT_OPTIONS, "-i", str(media),
             "-map", "0:v:0", "-an", "-sn", "-dn",
             "-vf",
-            f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{step:.6f})',crop=iw:ih*0.4:0:ih*0.6,scale=w='min(1280,iw)':h=-2,showinfo",
-            "-vsync", "0", "-frames:v", str(_FRAME_LIMIT), "-threads", "1",
+            f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{step:.6f})',{crop}scale=w='min(1280,iw)':h=-2,showinfo",
+            "-vsync", "0", "-frames:v", str(limit), "-threads", "1",
             "-f", "image2", str(temporary / "frame_%04d.png"),
         ]
         extraction = asyncio.create_task(
@@ -122,7 +125,7 @@ async def _read(media: Path, directory: Path, duration: float, ffmpeg: str, run_
             "text": "\n".join(pieces),
             "segments": segments,
             "sampling_seconds": step,
-            "region": "lower_40_percent",
+            "region": "full_screen" if full_screen else "lower_40_percent",
             "language": "zh-Hans-CN",
             "frames_processed": len(frames),
             "truncated": truncated,
@@ -141,10 +144,10 @@ async def _read(media: Path, directory: Path, duration: float, ffmpeg: str, run_
 
 
 async def read_screen_subtitles(
-    media: Path, directory: Path, duration: float, ffmpeg: str, run_ffmpeg: Any
+    media: Path, directory: Path, duration: float, ffmpeg: str, run_ffmpeg: Any, *, full_screen=False
 ) -> dict:
     """Return local OCR evidence, waiting for cleanup even after repeated cancel."""
-    job = asyncio.create_task(_read(media, directory, duration, ffmpeg, run_ffmpeg))
+    job = asyncio.create_task(_read(media, directory, duration, ffmpeg, run_ffmpeg, full_screen=full_screen))
     try:
         return await asyncio.wait_for(asyncio.shield(job), timeout=120)
     except Exception as exc:

@@ -232,6 +232,7 @@ class BiliAPI:
         return [{
             "bvid": item.bvid, "title": item.title, "author": item.author if item.author != "None" else "",
             "mid": item.mid, "duration": item.duration,
+            "favorite": item.favorites, "danmaku": item.danmaku, "pubdate": item.pubdate,
             "view": item.play, "like": item.like, "tname": getattr(item, "tname", ""),
             "desc": item.description if item.description != "None" else "",
         } for item in (result.results if result else [])]
@@ -247,8 +248,19 @@ class BiliAPI:
         if name == "following":
             data = await self.read("/x/polymer/web-dynamic/v1/feed/all", {"type": "video"})
             rows = data.get("items") or []
-            return [((row.get("modules") or {}).get("module_dynamic") or {}).get("major", {}).get("archive") or {}
-                    for row in rows if isinstance(row, dict)]
+            items = []
+            for row in rows:
+                modules = row.get("modules") if isinstance(row, dict) else None
+                if not isinstance(modules, dict):
+                    continue
+                author = modules.get("module_author") or {}
+                major = (modules.get("module_dynamic") or {}).get("major") or {}
+                archive = major.get("archive")
+                if isinstance(archive, dict) and isinstance(author, dict):
+                    items.append({**archive, "mid": archive.get("mid") or author.get("mid"),
+                                  "author": archive.get("author") or author.get("name"),
+                                  "pubdate": archive.get("pubdate") or author.get("pub_ts")})
+            return items
         if name == "favorite":
             data = await self.read("/x/v3/fav/resource/list", {"media_id": value, "pn": 1, "ps": 12})
             return data.get("medias") or []
@@ -258,7 +270,7 @@ class BiliAPI:
         return []
 
     @staticmethod
-    def candidate(row):
+    def candidate(row, source=""):
         bvid = str(row.get("bvid") or row.get("bv_id") or "")
         if not _BVID.fullmatch(bvid):
             return None
@@ -277,8 +289,17 @@ class BiliAPI:
             "bvid": bvid, "title": title,
             "author": author.strip()[:60] if isinstance(author, str) else "",
             "mid": mid if re.fullmatch(r"[1-9][0-9]*", mid) else "",
-            "duration": _duration_seconds(row.get("duration")) or _duration_seconds(row.get("length")),
-            "view": _list_count(stat.get("view"), row.get("view"), row.get("play"), counts.get("play")),
+            "duration": (_duration_seconds(row.get("duration")) or _duration_seconds(row.get("length"))
+                         or _duration_seconds(row.get("duration_text"))),
+            "source": source or row.get("source") or "",
+            "commerce": bool(row.get("goods") or row.get("goods_info") or row.get("ad_info")
+                             or row.get("is_ad") in (1, "1") or row.get("commerce") in (1, "1")),
+            "pubdate": _list_count(row.get("pubdate"), row.get("pubtime"), row.get("created")),
+            "coin": _list_count(stat.get("coin"), row.get("coin"), counts.get("coin")),
+            "favorite": _list_count(stat.get("favorite"), row.get("favorite"), row.get("favorites"), counts.get("collect")),
+            "danmaku": _list_count(stat.get("danmaku"), row.get("danmaku"), row.get("video_review"), counts.get("danmaku")),
+            "reply": _list_count(stat.get("reply"), row.get("reply"), row.get("comment"), counts.get("reply")),
+            "view": _list_count(stat.get("view"), stat.get("play"), row.get("view"), row.get("play"), counts.get("play")),
             "like": _list_count(stat.get("like"), row.get("like"), counts.get("like")),
             "tname": tname.strip()[:40] if isinstance(tname, str) else "",
             "desc": " ".join(desc.split())[:60] if isinstance(desc, str) else "",

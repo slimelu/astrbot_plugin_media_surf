@@ -145,9 +145,18 @@ class SurfStore:
         with self._lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(watch_memory)")}
-            for column in ("pic", "tname"):
+            for column in ("pic", "tname", "source"):
                 if column not in columns:
                     self.conn.execute(f"ALTER TABLE watch_memory ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if "source" not in columns:
+                self.conn.execute("""UPDATE watch_memory SET source=COALESCE(json_extract(payload,'$.source'),'')
+                                     WHERE json_valid(payload) AND json_type(payload,'$.source')='text'""")
+            seen = {row["name"] for row in self.conn.execute("PRAGMA table_info(seen_videos)")}
+            for column in ("source", "tname", "early_exit_reason"):
+                if column not in seen:
+                    self.conn.execute(f"ALTER TABLE seen_videos ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            if "early_exit" not in seen:
+                self.conn.execute("ALTER TABLE seen_videos ADD COLUMN early_exit INTEGER NOT NULL DEFAULT 0")
             if self._has_fts5 and self.conn.execute("DELETE FROM state WHERE key='watch_fts_dirty'").rowcount:
                 for row in self.conn.execute("""
                     SELECT rowid,bvid,objective_fact,comment_vibe,my_reaction,title,author,
@@ -230,11 +239,21 @@ class SurfStore:
             self._seen(bvid, page, watched_at, evidence_level)
         return True
 
-    def _seen(self, bvid, page, watched_at, evidence_level):
+    def _seen(self, bvid, page, watched_at, evidence_level, source="", tname=""):
         self.conn.execute("""
-            INSERT INTO seen_videos VALUES(?,?,?,?)
-            ON CONFLICT(bvid,page) DO UPDATE SET watched_at=MAX(watched_at,excluded.watched_at)
-        """, (bvid, page, watched_at, evidence_level))
+            INSERT INTO seen_videos(bvid,page,watched_at,evidence_level,source,tname) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(bvid,page) DO UPDATE SET watched_at=MAX(watched_at,excluded.watched_at),
+                evidence_level=excluded.evidence_level,early_exit=0,early_exit_reason='',
+                source=COALESCE(NULLIF(excluded.source,''),source),tname=COALESCE(NULLIF(excluded.tname,''),tname)
+        """, (bvid, page, watched_at, evidence_level, source, tname))
+
+    def record_skip(self, bvid, page, source, tname, reason):
+        # Skips belong only to deduplication, never to memory, FTS, quotas or exports.
+        with self._lock, self.conn:
+            self.conn.execute("""
+                INSERT OR IGNORE INTO seen_videos(bvid,page,watched_at,evidence_level,source,tname,
+                    early_exit,early_exit_reason) VALUES(?,?,?,'early_exit',?,?,1,?)
+            """, (bvid, page, time.time(), source, tname, reason[:120]))
 
     def seen(self, bvid, page=1):
         with self._lock:
@@ -247,7 +266,7 @@ class SurfStore:
         terms = " ".join(_terms(" ".join(map(str, fields))))
         self.conn.execute("INSERT OR REPLACE INTO watch_fts(rowid,terms) VALUES(?,?)", (rowid, terms))
 
-    def record_watch(self, record, *, migrated=False):
+    def record_watch(self, record, *, migrated=False, day_start=None, daily_limit=None):
         level = record.get("evidence_level")
         if level not in COMPLETE and not migrated:
             return False
@@ -260,25 +279,30 @@ class SurfStore:
         level = level if level in EVIDENCE_CN else "metadata_only"
         tags = data.get("tags") or []
         with self._lock, self.conn:
+            if daily_limit is not None and day_start is not None:
+                self.conn.execute("BEGIN IMMEDIATE")
+                if self.watch_count(day_start) >= daily_limit:
+                    return False
             row = self.conn.execute("""
                 INSERT INTO watch_memory(bvid,page,watched_at,evidence_level,objective_fact,comment_vibe,
-                    my_reaction,title,author,score,payload,migrated,pic,tname) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    my_reaction,title,author,score,payload,migrated,pic,tname,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(bvid,page) DO UPDATE SET
                     watched_at=excluded.watched_at,evidence_level=excluded.evidence_level,
                     objective_fact=excluded.objective_fact,comment_vibe=excluded.comment_vibe,
                     my_reaction=excluded.my_reaction,title=excluded.title,author=excluded.author,
                     score=excluded.score,payload=excluded.payload,migrated=excluded.migrated,
+                    source=COALESCE(NULLIF(excluded.source,''),watch_memory.source),
                     pic=COALESCE(NULLIF(excluded.pic,''),watch_memory.pic),
                     tname=COALESCE(NULLIF(excluded.tname,''),watch_memory.tname)
                 WHERE watch_memory.migrated=1 OR excluded.migrated=0
                 RETURNING rowid
             """, (bvid, page, watched_at, level, fact, vibe, reaction, title, author,
                   float(data.get("score") or 0), encoded(data), int(migrated),
-                  cover_url(data.get("pic")), str(data.get("tname") or ""))).fetchone()
+                  cover_url(data.get("pic")), str(data.get("tname") or ""), str(data.get("source") or ""))).fetchone()
             if row:
                 self._index_watch(row[0], bvid, fact, vibe, reaction, title, author, tags)
             if level in COMPLETE and not migrated:
-                self._seen(bvid, page, watched_at, level)
+                self._seen(bvid, page, watched_at, level, data.get("source") or "", data.get("tname") or "")
         return True
 
     @staticmethod
@@ -403,7 +427,47 @@ class SurfStore:
 
     def watch_count(self, since):
         with self._lock:
-            return self.conn.execute("SELECT count(*) FROM watch_memory WHERE watched_at>=? AND migrated=0", (since,)).fetchone()[0]
+            return self.conn.execute("""SELECT count(*) FROM watch_memory WHERE watched_at>=? AND migrated=0
+                AND evidence_level IN ('visual+audio','visual_only','audio_only')""", (since,)).fetchone()[0]
+
+    def owner_reply(self, bvid, page):
+        with self._lock, self.conn:
+            self.conn.execute("""UPDATE actions SET payload=json_set(payload,'$.owner_replied',1)
+                WHERE operation_key=? AND kind='share' AND status='done' AND json_valid(payload)""",
+                (f"share:{bvid}:{page}",))
+
+    def feedback(self, now):
+        """One indexed month scan, with raw scores remaining authoritative for exclusions."""
+        week = now - 7 * 86400
+        with self._lock:
+            rows = self.conn.execute("""
+                WITH recent AS (
+                    SELECT w.*, CAST(json_extract(w.payload,'$.author_mid') AS TEXT) mid,
+                           w.score + CASE WHEN json_extract(a.payload,'$.owner_replied')=1 THEN 0.6 ELSE 0 END adjusted
+                    FROM watch_memory w LEFT JOIN actions a
+                      ON a.operation_key='share:'||w.bvid||':'||w.page AND a.status='done' AND json_valid(a.payload)
+                    WHERE w.watched_at BETWEEN ? AND ? AND w.score BETWEEN 1 AND 10 AND json_valid(w.payload)
+                      AND COALESCE(json_extract(w.payload,'$.write_blocked'), 0)=0
+                      AND w.evidence_level IN ('visual+audio','visual_only','audio_only')
+                ), signals(kind, label, value) AS (
+                    SELECT 'month',mid,score FROM recent
+                    UNION ALL SELECT 'author',mid,adjusted FROM recent WHERE watched_at>=?
+                    UNION ALL SELECT 'section',tname,adjusted FROM recent WHERE watched_at>=?
+                    UNION ALL SELECT 'tag',j.value,adjusted FROM recent,json_each(recent.payload,'$.tags') j
+                              WHERE watched_at>=? AND j.type='text'
+                ) SELECT kind,label,count(*),avg(value) FROM signals WHERE label!='' GROUP BY kind,label
+            """, (now - 30 * 86400, now, week, week, week)).fetchall()
+            result = {"month": {}, "author": {}, "section": {}, "tag": {}, "examples": []}
+            for kind, label, count, avg in rows:
+                result[kind][label] = (count, avg)
+            for order, criterion in (("DESC", ">=8"), ("ASC", "<=4.5")):
+                result["examples"].extend([title[:80], score] for title, score in self.conn.execute(f"""
+                    SELECT title,score FROM watch_memory WHERE watched_at BETWEEN ? AND ? AND title!=''
+                    AND score BETWEEN 1 AND 10 AND score{criterion}
+                    AND json_valid(payload) AND COALESCE(json_extract(payload,'$.write_blocked'), 0)=0
+                    AND evidence_level IN ('visual+audio','visual_only','audio_only')
+                    ORDER BY score {order},watched_at DESC LIMIT 3""", (now - 30 * 86400, now)))
+            return result
 
     def add_action(self, kind, target, *, status="done", at=None, payload=None, operation_key=None):
         with self._lock, self.conn:
@@ -475,6 +539,14 @@ class SurfStore:
                 AND COALESCE(json_extract(payload,'$.owner_umo'),'')=?
                 AND NOT EXISTS (SELECT 1 FROM actions WHERE operation_key=jobs.key AND status IN ('attempted','done'))
             """, (key, owner)).rowcount == 1
+
+    def write_blocked(self, aid):
+        with self._lock:
+            return self.conn.execute("""
+                SELECT 1 FROM watch_memory WHERE json_valid(payload)
+                AND json_extract(payload, '$.write_blocked')=1
+                AND CAST(json_extract(payload, '$.aid') AS TEXT)=? LIMIT 1
+            """, (str(aid),)).fetchone() is not None
 
     def comment_action(self, aid, root):
         with self._lock:
@@ -576,6 +648,7 @@ class SurfStore:
             return self.conn.execute("""
                 SELECT bvid, watched_at, title, author, objective_fact, comment_vibe, my_reaction
                 FROM watch_memory WHERE watched_at >= ?
+                AND COALESCE(json_extract(payload, '$.write_blocked'), 0)=0
                 AND (migrated=1 OR evidence_level!='metadata_only')
                 AND (objective_fact!='' OR comment_vibe!='' OR my_reaction!='')
             """, (since,)).fetchall()

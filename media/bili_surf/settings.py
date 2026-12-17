@@ -10,6 +10,10 @@ from typing import Mapping
 DEFAULTS = {
     "enabled": False,
     "provider_id": "",
+    "enable_decision_model": True,
+    "decision_model": "gemini-decision-2",
+    "decision_provider_id": "",
+    "popular_max_candidates": 5,
     "watch_provider_id": "",
     "comment_provider_id": "",
     "search_provider_id": "",
@@ -52,6 +56,7 @@ DEFAULTS = {
 }
 
 LIMITS = {
+    "popular_max_candidates": (4, 6),
     "rounds_per_day": (1, 8), "min_gap_minutes": (1, 720), "per_round_limit": (1, 15),
     "daily_watch_limit": (1, 120), "frame_limit": (4, 12), "max_duration_minutes": (1, 240),
 }
@@ -102,6 +107,7 @@ def normalize_settings(values: Mapping | None) -> dict:
         elif key == "favorite_folder_id" and not (value.isascii() and value.isdecimal()):
             value = ""
         settings[key] = value
+    settings["decision_model"] = settings["decision_model"] or DEFAULTS["decision_model"]
     return settings
 
 

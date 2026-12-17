@@ -150,7 +150,7 @@ def test_legacy_automatic_scope_is_not_widened_by_tool_scope():
     from astrbot_plugin_media_surf.media.access.control import is_allowed, is_auto_read_allowed
     cfg = PluginConfig.from_mapping({"access": {"allowed_groups": ["a"], "access_mode": "whitelist",
                                                 "group_list": "a,b"}})
-    assert is_allowed("demo:GroupMessage:b", config=cfg)
+    assert not is_allowed("demo:GroupMessage:b", config=cfg)
     assert not is_auto_read_allowed("demo:GroupMessage:b", config=cfg)
     assert is_auto_read_allowed("demo:GroupMessage:a", config=cfg)
 

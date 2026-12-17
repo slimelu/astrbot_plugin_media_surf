@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 COOLDOWN = 90 * 60
 ACTIVE_WINDOW = 6 * 3600
 TOPIC_WINDOW = 48 * 3600
-SOURCE_LIMITS = {"bili": 2, "hot": 2, "tieba": 1}
+SOURCE_LIMITS = {"bili": 3, "hot": 2, "tieba": 1}
 _SOURCE_LABELS = {"bili": "视频", "hot": "热点", "tieba": "贴吧"}
 _TRACKING = {"spm", "spm_id_from", "from", "source", "share_source", "share_medium",
              "share_session_id", "share_tag", "vd_source", "fbclid", "gclid"}
@@ -200,6 +200,8 @@ class ShareGate:
     def __init__(self, context, data_dir, owners, settings=None, *, clock=time.time):
         self.context = context
         self.owners = owners
+        self.surf_settings = dict
+        self._preview = None
         self.path = (Path(data_dir) / "surf_shares.sqlite3").resolve()
         self.clock = clock
         # The event loop survives module re-imports while an older plugin drains.
@@ -252,6 +254,11 @@ class ShareGate:
         }
         self._audit(source, item_id, title, score, code, labels[code], url)
 
+    def _limit(self, source, limit=None):
+        if source == "bili":
+            return self.surf_settings().get("share_daily_limit", SOURCE_LIMITS[source]) if limit is None else limit
+        return SOURCE_LIMITS[source] if limit is None else min(SOURCE_LIMITS[source], limit)
+
     def get_status_snapshot(self) -> dict:
         """Report confirmed receipts and observed cooldown without probing or sending to any channel."""
         now = self.clock()
@@ -280,7 +287,7 @@ class ShareGate:
             logger.debug("Share status ledger unavailable (%s)", type(error).__name__)
         return {
             "daily_total_used": total, "daily_total_limit": self.daily_limit,
-            "video_used": video, "video_limit": SOURCE_LIMITS["bili"], "cooldown_sec": COOLDOWN,
+            "video_used": video, "video_limit": self._limit("bili"), "cooldown_sec": COOLDOWN,
             "cooldown_remaining_sec": max(0, math.ceil(latest + COOLDOWN - now)) if latest else 0,
             "quiet_hours_active": in_window(local, self.sleep_start, self.sleep_end),
             "quiet_range": f"{self.sleep_start}–{self.sleep_end}",
@@ -352,10 +359,13 @@ class ShareGate:
             return db.execute("SELECT 1 FROM hot_scan_windows WHERE day = ? AND window = ?",
                               (day, window)).fetchone() is not None
 
-    async def _route_history(self, qq, wechat, now):
-        routes = {}
+    async def _route_history(self, qq, wechat, now, *, resolved=None):
+        # Cache verified route addresses only. Incoming messages and deliveries change during generation.
+        routes = {} if resolved is None else resolved
         targets = {umo: target for umo in (qq, wechat) if (target := private_target(umo))}
         for umo, target in targets.items():
+            if umo in routes:
+                continue
             try:
                 async with asyncio.timeout(2):
                     result = await mobile_target_context(self.context, umo)
@@ -379,7 +389,7 @@ class ShareGate:
         return target, recent_at, topics
 
     async def _eligible(self, source, limit=None, operation_key=None, title="", url="", *,
-                        score=None, min_score=None, item_id=None):
+                        score=None, min_score=None, item_id=None, resolved=None):
         def reject(code, reason):
             self._audit(source, item_id or operation_key, title, score, code, reason, url)
 
@@ -393,7 +403,7 @@ class ShareGate:
             if score < min_score:
                 return reject("score_below_threshold", f"评分 {score:.1f} 未达 {min_score:.1f} 分享门槛")
         self._flush_receipts()
-        source_limit = SOURCE_LIMITS[source] if limit is None else min(SOURCE_LIMITS[source], limit)
+        source_limit = self._limit(source, limit)
         if self.daily_limit <= 0:
             return reject("daily_limit", "今日分享已暂停，总配额为 0")
         label = _SOURCE_LABELS[source]
@@ -419,14 +429,20 @@ class ShareGate:
         if rows and rows[0][2] > now - COOLDOWN:
             return cooldown(rows[0][2])
 
+        previous = [(old_title, old_url) for old_title, old_url, _ in rows]
+        return await self._check_route(title, url, reject, previous, resolved)
+
+    async def _check_route(self, title, url, reject, previous, resolved):
+        now = self.clock()
         qq, wechat = self.owners()
-        target, recent_at, topics = await self._route_history(qq, wechat, now)
+        target, recent_at, topics = await self._route_history(qq, wechat, now, resolved=resolved)
         self._companion_at = recent_at
         if not private_target(target):
             return reject("no_channel", "无可用发送渠道")
         if recent_at > now - COOLDOWN:
-            return cooldown(recent_at)
-        topics = [(old_title, old_url) for old_title, old_url, _ in rows] + topics
+            minutes = math.ceil((recent_at + COOLDOWN - now) / 60)
+            return reject("cooldown", f"距上次分享冷却中，剩余 {minutes} 分钟")
+        topics = previous + topics
         if (title or url) and any(same_topic(title, url, *topic) for topic in topics):
             return reject("same_topic", "近 48 小时已经分享过同一话题")
         # A conversation in progress on either private route should win over a share.
@@ -454,15 +470,20 @@ class ShareGate:
             self._audit(source, item_id or operation_key, title, score, "busy", "已有分享正在发送", url)
             return None
         try:
-            return await self._eligible(source, limit, operation_key, title, url,
-                                        score=score, min_score=min_score, item_id=item_id)
+            resolved = {}
+            result = await self._eligible(source, limit, operation_key, title, url, resolved=resolved,
+                                          score=score, min_score=min_score, item_id=item_id)
+            if result and operation_key:
+                args = (source, limit, operation_key, title, url, score, min_score, tuple(self.owners()), self.route_mode)
+                self._preview = (args, self.clock(), resolved)
+            return result
         except (OSError, sqlite3.Error, TimeoutError) as error:
             logger.warning("Share check failed (%s)", type(error).__name__)
             self._audit(source, item_id or operation_key, title, score, "check_error", "分享状态检查失败", url)
             return None
 
     async def send(self, source, title, url, summary, text, base_key, *, limit=None, can_dispatch=None, card=None,
-                   score=None, min_score=None, item_id=None):
+                   score=None, min_score=None, item_id=None, expected_target=None):
         def audit(code, reason):
             self._audit(source, item_id or base_key, title, score, code, reason, url)
 
@@ -473,11 +494,22 @@ class ShareGate:
             confirmed = False
             failure = ("not_confirmed", "未收到发送确认，已跳过重试")
             try:
-                eligible = await self._eligible(source, limit, base_key, title, url,
-                                                score=score, min_score=min_score, item_id=item_id)
+                preview, self._preview = self._preview, None
+                args = (source, limit, base_key, title, url, score, min_score, tuple(self.owners()), self.route_mode)
+                if preview and preview[0] == args and 0 <= self.clock() - preview[1] <= 30:
+                    if self.daily_limit <= 0:
+                        audit("daily_limit", "今日分享已暂停，总配额为 0")
+                        return False
+                    eligible = await self._check_route(title, url, audit, [], preview[2])
+                else:
+                    eligible = await self._eligible(source, limit, base_key, title, url,
+                                                    score=score, min_score=min_score, item_id=item_id)
                 if not eligible:
                     return False
                 target, _ = eligible
+                if expected_target is not None and target != expected_target:
+                    audit("route_changed", "接收渠道已变更，取消本次分享")
+                    return False
                 if can_dispatch is not None and not can_dispatch():
                     audit("revoked", "发送条件已变更，取消本次分享")
                     return False
@@ -492,8 +524,13 @@ class ShareGate:
                     # An interrupted lookup must not consume the key. From the first
                     # send attempt onwards keep it, even when the result is unknown.
                     if not reserved:
+                        self._flush_receipts()
                         day = datetime.fromtimestamp(self.clock()).date().isoformat()
                         with closing(self._connect()) as db, db:
+                            latest = db.execute("SELECT MAX(sent_at) FROM surf_shares").fetchone()[0] or 0
+                            if max(latest, self._companion_at) > self.clock() - COOLDOWN:
+                                failure = ("cooldown", "分享冷却中")
+                                return False
                             total, used = db.execute("""
                                 SELECT COUNT(*), COUNT(CASE WHEN source = ? THEN 1 END)
                                 FROM surf_shares WHERE day = ? AND sent_at IS NOT NULL
@@ -501,7 +538,7 @@ class ShareGate:
                             if total >= self.daily_limit:
                                 failure = ("daily_limit", f"今日分享总配额已满 {total}/{self.daily_limit}")
                                 return False
-                            cap = SOURCE_LIMITS[source] if limit is None else min(limit, SOURCE_LIMITS[source])
+                            cap = self._limit(source, limit)
                             if used >= cap:
                                 failure = ("source_limit", f"今日{_SOURCE_LABELS[source]}配额已满 {used}/{cap}")
                                 return False
@@ -518,6 +555,7 @@ class ShareGate:
                     nonlocal confirmed
                     sent_at = self.clock()
                     sent_day = datetime.fromtimestamp(sent_at).date().isoformat()
+                    self._preview = None
                     self._pending[self.path] = (sent_day, sent_at, base_key)
                     try:
                         self._flush_receipts()

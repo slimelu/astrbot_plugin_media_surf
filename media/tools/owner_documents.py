@@ -1,6 +1,7 @@
 """Attest owner uploads for the existing 15-minute MarkItDown MCP tool."""
 
 import asyncio
+import json
 from pathlib import Path
 from time import monotonic
 
@@ -10,6 +11,7 @@ from astrbot.core.agent.tool import ToolSet
 from astrbot.core.message.components import File
 from astrbot.core.utils.astrbot_path import (
     get_astrbot_plugin_data_path,
+    get_astrbot_root,
     get_astrbot_temp_path,
 )
 from astrbot.core.agent.message import TextPart
@@ -25,6 +27,7 @@ class OwnerDocumentIngress:
         self._get_config = get_config
         self._record_media = record_media
         self.inbox = Path(get_astrbot_plugin_data_path()) / INBOX
+        self.wechat_bridge = Path(get_astrbot_root()).parent / "WeChatBridge"
 
     def _wechat_document(self, path):
         if not isinstance(path, str) or not path:
@@ -32,6 +35,13 @@ class OwnerDocumentIngress:
         home = Path.home()
         roots = [home / "Documents/xwechat_files", home / "xwechat_files",
                  home / "Documents/WeChat Files"]
+        try:
+            settings = json.loads((self.wechat_bridge / "config.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            settings = {}
+        configured = settings.get("xwechat_files_dir") if isinstance(settings, dict) else None
+        if isinstance(configured, str) and configured.strip():
+            roots.insert(0, self.wechat_bridge / Path(configured.strip()).expanduser())
         for root in roots:
             if document := wechat_source(root, path):
                 return document

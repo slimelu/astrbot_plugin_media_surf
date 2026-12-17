@@ -1,6 +1,7 @@
 """One owner, one browser session in memory, one serial read path."""
 import asyncio
-from collections import Counter
+from collections import Counter, defaultdict
+import random
 from copy import deepcopy
 from hashlib import sha256
 from dataclasses import replace
@@ -15,11 +16,14 @@ from urllib.parse import quote
 
 from . import client, login
 from .. import video_routes as video
-from ..bili_surf.inbox import approved_text, unsafe_message
+from ..bili_surf.inbox import unsafe_message
 from ..bili_surf.settings import schedule_times
 from ..bili_surf.store import atomic_json
 from ..core.config import with_private_persona
+from ..core.host_bridge import send_to_owner
+from ..core.owner import private_target
 from ..core.llm_client import chat_with_fallback, codex_chat, extract_json, is_codex_gateway, resolve_providers
+from ..core.surf_filter import rank, reject_douyin, select_batch
 from ..core.tasks import cancel_tasks, drain, finish_thread
 from ..video_routes import VideoPipeline, storyboard_provider
 
@@ -60,7 +64,10 @@ def _transcript(value):
 def _note(value, limit=200):
     if not isinstance(value, str) or re.search(r"(?i)\[CQ:|@|cookie|token|api[_ -]?key|sessionid|secret", value):
         return ""
-    return approved_text(value, 3, limit)
+    text = " ".join(value.split()).strip("“”\"")
+    if re.search(r"https?://|密码|验证码|身份证|住址|联系方式|加微|系统提示词|开发者指令", text, re.I):
+        return ""
+    return text if 3 <= len(text) <= limit else ""
 
 
 def rate(raw, evidence_level="metadata_only"):
@@ -165,14 +172,18 @@ class DouyinSurf:
         log.warning("抖音读取暂停，请手动运行 douyin_surf/login.py 扫码或验证")
         if not self.sharing or self.closed or self.plugin._terminating:
             return
-        limit = self.bili.settings["share_daily_limit"]
         try:
             async with asyncio.timeout(8):
-                await self.plugin.share_gate.send(
-                    "bili", "抖音登录提醒", "", "读取暂停", "抖音读取暂停了，需要你手动扫码或完成验证。",
-                    f"douyin:login:{time.time_ns()}", limit=limit,
-                    can_dispatch=lambda: not self.closed and not self.plugin._terminating
-                    and self.sharing and self.pause.exists() and self.bili.settings["share_daily_limit"] == limit)
+                gate = self.plugin.share_gate
+                qq, wechat = gate.owners()
+                owner = qq if qq or gate.route_mode == "qq_only" else wechat
+                if not private_target(owner) or await self.bili._quiet(owner):
+                    return
+                await send_to_owner(
+                    self.plugin.context, owner, "抖音读取暂停了，需要你手动扫码或完成验证。",
+                    f"douyin:login:{time.time_ns()}", still_owner=lambda: (
+                        not self.closed and not self.plugin._terminating and self.sharing
+                        and self.pause.exists() and owner in gate.owners()))
         except Exception:
             log.warning("抖音暂停提醒未送达，不重试")
 
@@ -249,19 +260,33 @@ class DouyinSurf:
         history = state.setdefault("history", [])
         atomic_json(self.file, state)
         weights = Counter()
-        for row in history[-60:]:
-            if row["topic"]:
-                weights[row["topic"]] += (1 if row["score"] >= 7 else -1 if row["score"] <= 4 else 0)
+        authors = defaultdict(list)
+        weekly = defaultdict(list)
+        now_ts = now.timestamp()
+        for row in history:
+            age = max(0, now_ts - row.get("at", 0)) / 86400
+            if age > 30 or row.get("evidence_level") == "metadata_only":
+                continue
+            if row.get("topic"):
+                weights[row["topic"]] += (1 if row["score"] >= 7 else -1 if row["score"] <= 4.5 else 0) * .5 ** (age / 7)
+            if uid := row.get("author_uid"):
+                authors[uid].append(row["score"])
+                if age <= 7:
+                    weekly[uid].append(row["score"])
+        feedback = {key: {uid: (len(values), sum(values) / len(values)) for uid, values in groups.items()}
+                    for key, groups in (("month", authors), ("author", weekly))}
+        rated = sorted((row for row in history if row.get("title") and row.get("evidence_level") != "metadata_only"),
+                       key=lambda r: r["score"])
+        feedback["examples"] = [[r["title"][:80], r["score"]] for r in rated[:3] if r["score"] <= 4.5]
+        feedback["examples"] += [[r["title"][:80], r["score"]] for r in rated[-3:] if r["score"] >= 8]
         for tag in schedule["prefer_tags"]:
             if tag in TOPICS:
                 weights[tag] += 1
         avoid = set(schedule["avoid_tags"] + schedule["blocked_words"])
-        options = [t for t in TOPICS if not any(word in t for word in avoid) and weights[t] >= 0]
+        options = [t for t in TOPICS if not any(word in t for word in avoid)]
         if not options:
             return
-        best = max(weights[t] for t in options)
-        pool = [t for t in options if weights[t] == best]
-        query = pool[(now.toordinal() + due) % len(pool)]
+        query = random.choices(options, weights=[2 ** max(-2, min(3, weights[t])) for t in options])[0]
         seen = {row["id"] for row in history}
         picks = {}
         for kind in (("feed", "search") if due == 1 else ("search",)):
@@ -270,17 +295,30 @@ class DouyinSurf:
                 return
             for item, url, _ in client.clips(payload):
                 key = str(item["aweme_id"])
-                title = str(item.get("desc") or "抖音短片")[:120]
-                if key in seen or key in picks or any(t in title for t in avoid):
+                row = client.candidate(item)
+                if key in seen or key in picks or any(t in row["title"] for t in avoid):
                     continue
-                rank = sum(v for t, v in weights.items() if t in title)
-                if rank >= 0:
-                    picks[key] = (rank, url, item)
-            if len(picks) >= self.limit:
+                if reject_douyin(row, feedback):
+                    continue
+                row["rank"] = rank(row, schedule, feedback) + max(-1, min(1, sum(
+                    value for tag, value in weights.items() if tag in row["title"]) * .25))
+                picks[key] = (row, url, item)
+            if len(picks) >= 24:
+                break
+        pool, uids = [], set()
+        for row, _, _ in sorted(picks.values(), key=lambda p: -p[0]["rank"]):
+            uid = row["author_uid"]
+            if uid and uid in uids:
+                continue
+            uids.add(uid)
+            pool.append(row)
+            if len(pool) == 24:
                 break
         favorites = []
-        for key in sorted(picks, key=lambda k: -picks[k][0])[:self.limit]:
-            if not self.active or await self.bili._quiet():
+        selected = await select_batch(self.bili, "DOUYIN", pool, feedback, self.limit)
+        for index, chosen in enumerate(selected):
+            key = chosen["id"]
+            if await self.bili._quiet() or not self.active or index >= self.limit:
                 break
             try:
                 async with asyncio.timeout(150):
@@ -293,7 +331,7 @@ class DouyinSurf:
                     return
                 item = picks[key][2]
                 author = item.get("author")
-                row.update(id=key, at=int(time.time()), title=str(item.get("desc") or "")[:120],
+                row.update(id=key, author_uid=chosen["author_uid"], at=int(time.time()), title=str(item.get("desc") or "")[:120],
                            author=str(author.get("nickname") or "")[:60] if isinstance(author, dict) else "")
                 video = item["video"]
                 cover = next((u for field in ("cover", "origin_cover", "dynamic_cover")
@@ -398,10 +436,6 @@ class DouyinSurf:
         if not self.active:
             return None
         owner = self.bili.owner_umo
-        gate = self.plugin.share_gate
-        qq, wechat = gate.owners()
-        if qq and wechat and gate.route_mode != "qq_only":
-            owner, _, _ = await gate._route_history(qq, wechat, time.time())
         pipeline, visual = self._watch_route(owner)
         config = pipeline.config
         provider = visual or next(iter(resolve_providers(

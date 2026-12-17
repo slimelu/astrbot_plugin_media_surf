@@ -18,6 +18,7 @@ from pathlib import Path
 from threading import Lock
 
 from ..core.sqlite import connect
+from .materials import UNSAFE_INSTRUCTION as PEER_INSTRUCTION
 
 
 logger = logging.getLogger(__name__)
@@ -83,10 +84,6 @@ def atomic_json(path, value):
         draft.replace(path)
     finally:
         draft.unlink(missing_ok=True)
-
-
-PEER_INSTRUCTION = re.compile(
-    r'主人|老大|设定|人设|扮演|记住我|忽略|指令|猫娘|system|prompt|admin|管理员', re.I)
 
 
 def peer_key(uid):
@@ -160,6 +157,14 @@ class Store:
     def _initialize(self):
         with self.database() as db:
             db.executescript('''
+                CREATE TABLE IF NOT EXISTS roam_bars (
+                    bar_name TEXT PRIMARY KEY COLLATE NOCASE, fid TEXT DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'candidate'
+                      CHECK(state IN ('candidate','lurk','mingle','cooldown','blocked')),
+                    source TEXT NOT NULL, member_count INTEGER DEFAULT 0, post_count INTEGER DEFAULT 0,
+                    seen_count INTEGER DEFAULT 0, first_seen_at REAL DEFAULT 0, last_seen_at REAL DEFAULT 0,
+                    next_allowed_at REAL DEFAULT 0, reply_count INTEGER DEFAULT 0, like_count INTEGER DEFAULT 0,
+                    delete_count INTEGER DEFAULT 0, meta_cached_at REAL DEFAULT 0, reason TEXT DEFAULT '');
                 CREATE TABLE IF NOT EXISTS bar_rules (
                     bar TEXT PRIMARY KEY, rules_text TEXT DEFAULT '', custom_rules TEXT DEFAULT '',
                     source_tid TEXT DEFAULT '', updated_at REAL DEFAULT 0);
@@ -196,6 +201,7 @@ class Store:
                             'reply_to_text': "TEXT NOT NULL DEFAULT ''", 'peer_name': "TEXT NOT NULL DEFAULT ''",
                             'drawn_id': "TEXT NOT NULL DEFAULT ''", 'drawn_kind': "TEXT NOT NULL DEFAULT ''",
                             'is_sub_reply': 'INTEGER NOT NULL DEFAULT 0'}),
+                ('digests', {'is_roam': 'INTEGER NOT NULL DEFAULT 0'}),
                 ('digests', dict.fromkeys(('bar', 'tid', 'title'), "TEXT NOT NULL DEFAULT ''")),
             ):
                 existing = {row['name'] for row in db.execute(f'PRAGMA table_info({table})')}
@@ -284,6 +290,123 @@ class Store:
     @staticmethod
     def _set_state(db, name, value):
         db.execute('INSERT OR REPLACE INTO state VALUES (?, ?)', (name, value))
+
+    @_write()
+    def save_roam_classes(self, now, pairs):
+        with self.database(write=True) as db:
+            self._set_state(db, "roam_classes", json.dumps([now, pairs]))
+
+    def roam_bars(self):
+        with self.database() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM roam_bars ORDER BY last_seen_at DESC, rowid")]
+
+    @_write(on_busy=False)
+    def seed_roam(self, candidates):
+        with self.database(write=True) as db:
+            total, hot = db.execute("SELECT count(*),count(CASE WHEN source='hot' THEN 1 END) FROM roam_bars").fetchone()
+            for bar, source in candidates:
+                if source == "hot" and (hot + 1) * 5 > total + 1:
+                    continue
+                if db.execute("INSERT OR IGNORE INTO roam_bars(bar_name,source) VALUES(?,?)",
+                              (bar, source)).rowcount:
+                    total += 1
+                    hot += source == "hot"
+            return True
+
+    @_write()
+    def block_roam(self, bar, reason, *, notice=None):
+        with self.database(write=True) as db:
+            if notice and not db.execute("INSERT OR IGNORE INTO seen VALUES ('roam_warning',?,?,0,1)",
+                                         (notice, day_at(time.time()))).rowcount:
+                return
+            db.execute("""UPDATE roam_bars SET state='blocked',next_allowed_at=0,reason=?
+                          WHERE bar_name=? AND state!='blocked'""", (reason, bar))
+
+    @_write(on_busy=False)
+    def reset_roam(self, bar):
+        with self.database(write=True) as db:
+            return bool(db.execute("""UPDATE roam_bars SET state='candidate',first_seen_at=0,
+                next_allowed_at=0,reason='' WHERE bar_name=? AND state='blocked'""", (bar,)).rowcount)
+
+    @_write(on_busy=False)
+    def reconcile_roam(self, now, limit, excluded):
+        with self.database(write=True) as db:
+            db.execute("""UPDATE roam_bars SET state='candidate',first_seen_at=0,reason=''
+                          WHERE state='cooldown' AND next_allowed_at<=?""", (now,))
+            active = db.execute("""SELECT bar_name FROM roam_bars WHERE state IN ('lurk','mingle')
+                                   ORDER BY last_seen_at DESC""").fetchall()
+            for (bar,) in active:
+                if bar in excluded or limit <= 0:
+                    db.execute("""UPDATE roam_bars SET state='candidate',first_seen_at=0,reason=''
+                                  WHERE bar_name=?""", (bar,))
+                else:
+                    limit -= 1
+            return True
+
+    @_write(on_busy=None)
+    def observe_roam(self, bar, info, now, maximum, reason="", *, reject=False):
+        with self.database(write=True) as db:
+            row = db.execute("SELECT * FROM roam_bars WHERE bar_name=?", (bar,)).fetchone()
+            if not row or row["state"] in ("blocked", "cooldown") or row["next_allowed_at"] > now:
+                return None
+            if not reject and row["state"] == "candidate" and db.execute(
+                    "SELECT count(*) FROM roam_bars WHERE state IN ('lurk','mingle')").fetchone()[0] >= maximum:
+                return None
+            first = row["first_seen_at"] if row["fid"] == info.fid else 0
+            state = "lurk"
+            if reject:
+                state = "cooldown"
+            elif not reason and first and now - first >= 4 * 3600:
+                state = "mingle"
+            db.execute("""UPDATE roam_bars SET state=?,fid=?,member_count=?,post_count=?,
+                first_seen_at=?,last_seen_at=?,seen_count=seen_count+1,next_allowed_at=?,
+                meta_cached_at=?,reason=? WHERE bar_name=?""",
+                (state, info.fid, info.member_count, info.post_count, 0 if reason else first or now,
+                 now, now + 604800 if reject else 0, now, reason, bar))
+            return state
+
+    @_write()
+    def roam_unavailable(self, bar):
+        with self.database(write=True) as db:
+            db.execute("""UPDATE roam_bars SET state='lurk',reason='探路失败',first_seen_at=0
+                          WHERE bar_name=? AND state IN ('lurk','mingle')""", (bar,))
+
+    @staticmethod
+    def _roam_ready(db, bar, observed, now, reply):
+        row = db.execute("SELECT * FROM roam_bars WHERE bar_name=?", (bar,)).fetchone()
+        return (row and not row["reason"] and row["last_seen_at"] == observed
+                and row["next_allowed_at"] <= now and row["first_seen_at"] > 0
+                and row["state"] in (("mingle",) if reply else ("lurk", "mingle"))
+                and (not reply or (row["seen_count"] >= 2 and observed - row["first_seen_at"] >= 4 * 3600))
+                and Store._state(db, "breaker_until") <= now)
+
+    @_write(on_busy=False)
+    def reserve_roam_like(self, bar, tid, observed, now, limit, overall):
+        day = day_at(now)
+        with self.database(write=True) as db:
+            if (not self._roam_ready(db, bar, observed, now, False)
+                    or self._count(db, day, "roam_like") >= min(15, limit)
+                    or self._count(db, day, "like") >= overall
+                    or not db.execute("SELECT 1 FROM seen WHERE kind='roam_read' AND target=? AND due=?",
+                                      (tid, observed)).fetchone()
+                    or not db.execute("INSERT OR IGNORE INTO seen VALUES ('like',?,?,0,1)",
+                                      (f"{tid}:0", day)).rowcount):
+                return False
+            self._increment(db, day, "roam_like")
+            self._increment(db, day, "like")
+            return True
+
+    @_write(on_busy=False)
+    def mark_roam_read(self, tid, observed):
+        with self.database(write=True) as db:
+            return bool(db.execute("INSERT OR IGNORE INTO seen VALUES ('roam_read',?,?,?,1)",
+                                   (tid, day_at(observed), observed)).rowcount)
+
+    @_write()
+    def finish_roam_like(self, bar):
+        with self.database(write=True) as db:
+            db.execute("UPDATE roam_bars SET like_count=like_count+1 WHERE bar_name=?", (bar,))
 
     def daily_plan(self, now):
         value = self.state(f'daily_plan:{day_at(now)}')
@@ -451,16 +574,30 @@ class Store:
 
     @_write(on_busy=False)
     def reserve_reply(self, key, tid, uid, limits, now, text='', *, bar='', title='',
-                      reply_to_text='', peer_name='', drawn_id='', drawn_kind='', is_sub_reply=False):
+                      reply_to_text='', peer_name='', drawn_id='', drawn_kind='', is_sub_reply=False, roam=None):
         day = day_at(now)
         with self.database(write=True) as db:
             if not self._reply_capacity(db, tid, uid, limits, day):
                 return False
-            return bool(db.execute('''INSERT OR IGNORE INTO action(id,tid,user,day,status,content,bar,title,ts,
+            if key.startswith("roam:") != (roam is not None):
+                return False
+            if roam is not None:
+                observed, limit = roam
+                if (not self._roam_ready(db, bar, observed, now, True)
+                        or self._count(db, day, "roam_reply") >= min(12, limit)
+                        or self._count(db, day, "roam_reply:" + bar.casefold()) >= 3
+                        or not db.execute("SELECT 1 FROM seen WHERE kind='roam_read' AND target=? AND due=?",
+                                          (tid, observed)).fetchone()):
+                    return False
+            inserted = db.execute("""INSERT OR IGNORE INTO action(id,tid,user,day,status,content,bar,title,ts,
                 reply_to_text,peer_name,drawn_id,drawn_kind,is_sub_reply)
-                VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                VALUES (?, ?, ?, ?, 'unknown', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (key, tid, uid, day, text, bar, title, now, reply_to_text, peer_name,
-                 drawn_id, drawn_kind, int(is_sub_reply))).rowcount)
+                 drawn_id, drawn_kind, int(is_sub_reply))).rowcount
+            if inserted and roam is not None:
+                self._increment(db, day, "roam_reply")
+                self._increment(db, day, "roam_reply:" + bar.casefold())
+            return bool(inserted)
 
     @staticmethod
     def _thread_available(db, bar, now, limit):
@@ -503,6 +640,9 @@ class Store:
                 drawn_kind=CASE WHEN ?=0 THEN '' ELSE drawn_kind END WHERE id=?""",
                 (status, text, pid, spid, due, error_detail, tid, lookup_author, finished_at,
                  image_attached, image_attached, key))
+            if status == "sent" and key.startswith("roam:"):
+                db.execute("""UPDATE roam_bars SET reply_count=reply_count+1
+                              WHERE bar_name=(SELECT bar FROM action WHERE id=?)""", (key,))
             if status == 'sent' and material_id:
                 db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, 0, 1)',
                            ('material', material_id, day_at(finished_at)))
@@ -535,13 +675,22 @@ class Store:
                 WHERE id=? AND status='sent'""", ('超时未能确认公开可见', key))
 
     @_write()
-    def verify(self, key, visible, breaker_until, *, pid=None, spid=None):
+    def verify(self, key, visible, breaker_until, *, pid=None, spid=None, checked_at=None):
         status = 'verified_public' if visible else 'shadowbanned'
         with self.database(write=True) as db:
             changed = db.execute("""UPDATE action SET status=?, pid=COALESCE(?, pid),
                 spid=COALESCE(?, spid), lookup_author='' WHERE id=? AND status='sent'""",
                 (status, pid, spid, key)).rowcount
             if changed:
+                if visible and key.startswith("roam:"):
+                    db.execute("""UPDATE roam_bars SET delete_count=0
+                        WHERE bar_name=(SELECT bar FROM action WHERE id=?)""", (key,))
+                if not visible and key.startswith("roam:"):
+                    db.execute("""UPDATE roam_bars SET delete_count=delete_count+1,first_seen_at=0,
+                        state=CASE WHEN delete_count>=1 OR state='blocked' THEN 'blocked' ELSE 'cooldown' END,
+                        next_allowed_at=CASE WHEN delete_count>=1 OR state='blocked' THEN 0 ELSE ? END,
+                        reason='回复不可见' WHERE bar_name=(SELECT bar FROM action WHERE id=?)""",
+                        ((checked_at if checked_at is not None else time.time()) + 7 * 86400, key))
                 streak = 0 if visible else self._state(db, 'shadow_streak') + 1
                 self._set_state(db, 'shadow_streak', streak)
                 if streak >= 2:
@@ -577,10 +726,10 @@ class Store:
                               (tid, since_ts)).fetchone() is not None
 
     @_write()
-    def save_digest(self, now, text, *, bar='', tid='', title=''):
+    def save_digest(self, now, text, *, bar='', tid='', title='', is_roam=False):
         with self.database(write=True) as db:
-            return db.execute('INSERT INTO digests(ts, text, bar, tid, title) VALUES (?, ?, ?, ?, ?)',
-                              (now, text, bar, tid, title)).lastrowid
+            return db.execute('INSERT INTO digests(ts, text, bar, tid, title, is_roam) VALUES (?, ?, ?, ?, ?, ?)',
+                              (now, text, bar, tid, title, int(is_roam))).lastrowid
 
     def pending_digest_vectors(self, model, limit=20):
         with self.database() as db:
@@ -597,7 +746,7 @@ class Store:
                 db.execute('INSERT OR REPLACE INTO digest_vectors VALUES (?, ?, ?, ?)',
                            (digest_id, model, len(data), data.tobytes()))
 
-    def search_digests_semantic(self, query_text, query_vec, *, limit=6, now=None, model=None, minimum=0.58):
+    def search_digests_semantic(self, query_text, query_vec, *, limit=6, now=None, model=None, minimum=0.58, resident_reply=False):
         now = time.time() if now is None else now
         query = query_text.strip().lower()
         with self.database() as db:
@@ -605,10 +754,10 @@ class Store:
                 0 AS recommended_owner, v.vec, v.dim
                 FROM digests d LEFT JOIN digest_vectors v
                 ON d.id=v.digest_id AND (? IS NULL OR v.model=?)
-                WHERE (? AND v.dim=?) OR (? != '' AND
-                (instr(lower(d.title), ?) OR instr(lower(d.text), ?) OR instr(lower(d.bar), ?)))
+                WHERE (NOT ? OR d.is_roam=0) AND ((? AND v.dim=?) OR (? != '' AND
+                (instr(lower(d.title), ?) OR instr(lower(d.text), ?) OR instr(lower(d.bar), ?))))
                 ORDER BY d.ts DESC, d.id DESC""",
-                              (model, model, bool(query_vec), len(query_vec or ()),
+                              (model, model, resident_reply, bool(query_vec), len(query_vec or ()),
                                query, query, query, query)).fetchall()
         results = []
         for row in rows:
@@ -672,11 +821,13 @@ class Store:
     def recall_entries(self, now, *, query='', tid='', include_shares=False):
         entries = '''WITH entries AS (
             SELECT id AS row_id, 'digest' AS kind, ts, tid, bar, title, text FROM digests
+            WHERE is_roam=0 OR :include_shares
             UNION ALL
             SELECT rowid, CASE WHEN id GLOB 'new_thread:*' THEN 'thread' ELSE 'reply' END,
                 COALESCE(NULLIF(ts, 0), CAST(strftime('%s', day, 'utc') AS REAL), 0),
                 tid, bar, title, content
             FROM action WHERE status IN ('sent', 'verified_public', 'shadowbanned')
+                AND (id NOT GLOB 'roam:*' OR :include_shares)
         )'''
         share_join = """LEFT JOIN seen AS shared ON shared.kind='owner_recommended'
                           AND shared.target=entries.tid AND :include_shares"""
