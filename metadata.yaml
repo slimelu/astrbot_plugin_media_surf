@@ -5,7 +5,7 @@ short_desc: 解析 13 个平台的图文与视频，按需开启定时浏览和�
 category: media
 tags: [视频解析, 图文阅读, 多模态, 定时浏览]
 support_platforms: [aiocqhttp, weixin_oc]
-version: "v3.3.3"
+version: "v3.3.4"
 astrbot_version: ">=4.30"
 author: slimelu
 repo: https://github.com/slimelu/astrbot_plugin_media_surf

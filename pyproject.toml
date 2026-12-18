@@ -1,7 +1,7 @@
 [project]
 name = "astrbot_plugin_media_surf"
 description = "Media reader for 13 platforms with optional scheduled browsing for AstrBot 4.30+"
-version = "3.3.3"
+version = "3.3.4"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 readme = "README.md"
