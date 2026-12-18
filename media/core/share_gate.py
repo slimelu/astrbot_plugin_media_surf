@@ -5,7 +5,7 @@ from collections import defaultdict, deque
 from contextlib import closing
 from datetime import datetime, timezone
 from functools import lru_cache
-import logging
+from astrbot.api import logger
 import math
 from pathlib import Path
 import re
@@ -22,7 +22,6 @@ from .owner import private_target
 from .sqlite import connect, readonly
 from .tasks import finish_thread
 
-logger = logging.getLogger(__name__)
 
 COOLDOWN = 90 * 60
 ACTIVE_WINDOW = 6 * 3600

@@ -1,7 +1,7 @@
 """Collect a generated reaction image using meme_manager's pack APIs."""
 
 import asyncio
-import logging
+from astrbot.api import logger
 import re
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -14,7 +14,6 @@ from .mc_bridge import remember
 from .media import clean_meme_text, square_meme
 
 
-logger = logging.getLogger(__name__)
 SELF_DRAWN_PACK_ID = 'media-self-drawn-pack'
 SELF_DRAWN_PACK_NAME = '自绘表情包'
 FALLBACKS = {

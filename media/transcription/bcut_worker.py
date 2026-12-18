@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -18,7 +17,6 @@ def main() -> int:
     Returns:
         Zero for a valid result, or one for a failed or oversized transcript.
     """
-    logging.disable(logging.CRITICAL)
     try:
         audio = Path(sys.argv[1])
         if not audio.is_file() or not 0 < audio.stat().st_size <= 20 * 1024 * 1024:

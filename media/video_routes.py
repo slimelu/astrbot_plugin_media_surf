@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import logging
+from astrbot.api import logger
 import math
 import re
 import shutil
@@ -36,7 +36,6 @@ CODEX_VISION_TIMEOUT = 60
 STORYBOARD_PREPARATION_TIMEOUT = 32
 TRANSCRIPT_GRACE = 2
 joint_deadline = ContextVar("joint_deadline", default=None)
-logger = logging.getLogger(__name__)
 
 
 def normalize_source_key(value):

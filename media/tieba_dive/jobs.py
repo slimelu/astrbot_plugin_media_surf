@@ -2,7 +2,7 @@ import asyncio
 import base64
 import html
 import json
-import logging
+from astrbot.api import logger
 import math
 import random
 import re
@@ -40,7 +40,6 @@ from .store import DAILY_MODEL_LIMIT, PEER_INSTRUCTION, day_at, peer_key, redact
 from .tieba import _RULE_TITLE, ApiError, AuthError, RiskError, _reply_name, clean_outbound_emoticons, rule_priority
 
 
-logger = logging.getLogger(__name__)
 DAILY_LIKE_LIMIT = 25
 PUBLIC_MODEL_ROUTES = {
     'GENERATION': 'TIEBA_REPLY', 'NEW_THREAD': 'TIEBA_NEW_POST', 'RECOMMEND': 'TIEBA_RECOMMEND',

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-import logging
+from astrbot.api import logger
 import re
 import time
 from collections import OrderedDict
@@ -43,7 +43,6 @@ _PRIVATE = re.compile(
     r"|(?:QQ号?|群号|微信号?|账号|uid)\s*[:：=]?\s*[a-z0-9_-]+|[a-z0-9_-]{16,}|\d{5,}|\[CQ:[^\]]*\]",
     re.I,
 )
-logger = logging.getLogger(__name__)
 
 
 def _clean(text, limit):

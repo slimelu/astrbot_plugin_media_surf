@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
+from astrbot.api import logger
 import os
 import re
 import sqlite3
@@ -375,7 +375,7 @@ class MediaActivity:
         try:
             _write_snapshot(self.path, rows)
         except OSError:
-            logging.getLogger(__name__).warning("Media activity snapshot unavailable")
+            logger.warning("Media activity snapshot unavailable")
 
     async def _flush(self):
         while self._dirty:

@@ -4,7 +4,7 @@ import asyncio
 import base64
 import io
 import json
-import logging
+from astrbot.api import logger
 import os
 import sqlite3
 from hashlib import sha256
@@ -26,7 +26,6 @@ IMAGE_LIMIT = 5 * 1024 * 1024
 INLINE_LIMIT = 4 * ((IMAGE_LIMIT + 2) // 3)
 CODEX_IMAGE_LIMIT = 10 * 1024 * 1024
 CODEX_INLINE_LIMIT = 4 * ((CODEX_IMAGE_LIMIT + 2) // 3)
-logger = logging.getLogger(__name__)
 IMAGE_HOSTS = {'tiebapic.baidu.com', 'imgsa.baidu.com', 'hiphotos.baidu.com',
                'imgsrc.baidu.com', 'imgse.baidu.com'}
 

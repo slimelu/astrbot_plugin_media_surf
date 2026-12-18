@@ -670,9 +670,9 @@ def main():
     try:
         result = migrate(args.host_data, args.destination, args.target_config, dry_run=args.dry_run)
     except (OSError, TypeError, ValueError, KeyError, AttributeError, sqlite3.Error, RuntimeError) as exc:
-        print("migration failed (" + type(exc).__name__ + ")")
+        sys.stdout.write("migration failed (" + type(exc).__name__ + ")\n")
         return 1
-    print(json.dumps(result, ensure_ascii=False))
+    sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
     return 0
 
 

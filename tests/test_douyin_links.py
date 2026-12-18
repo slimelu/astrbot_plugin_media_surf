@@ -5,7 +5,8 @@ import shutil
 import subprocess
 from types import SimpleNamespace as NS
 
-import httpx
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 import pytest
 
 from astrbot_plugin_media_surf import webui
@@ -49,31 +50,38 @@ def test_independent_rounds(tmp_path):
 ])
 async def test_hot_health_and_cache(tmp_path, monkeypatch, code, body, error):
     calls = []
-    def reply(request):
-        calls.append(1)
-        if not code:
-            raise httpx.ReadTimeout("private detail")
-        return httpx.Response(code, content=body)
 
-    monkeypatch.setattr(client, "request_parts", lambda *_: ("https://example.invalid/", {}, None))
-    monkeypatch.setattr(client, "direct", lambda: httpx.AsyncClient(transport=httpx.MockTransport(reply)))
-    monkeypatch.setattr(hot_topics, "FEEDS", {})
-    dy = reader(tmp_path)
-    dy.session, dy.generation = ({}, "test", float("inf")), 0
-    brief = hot_topics.HotTopics(None, None, tmp_path, None, settings={"rss_feeds": []})
-    brief.douyin_feed = dy.hot
-    for _ in range(2):
-        _, health = await brief._gather()
-        row = health["douyin"]
-        assert (row["http_status"], row["error"]) == (code, error)
-        assert row["item_count"] == int(not error)
-        view = webui._health(_health_snapshot([(1, json.dumps(health))]), ())[0]
-        assert (view["http_status"], view["error"]) == (code, error)
-    assert len(calls) == 1
-    assert dy.hot_cache[0] - service.time.monotonic() == pytest.approx(300 if error else 3600, abs=5)
-    dy.hot_cache = (0, [])
-    await dy.hot()
-    assert len(calls) == (1 if code == 403 else 2)
+    async def reply(request):
+        calls.append(1)
+        return web.Response(status=code, body=body)
+
+    app = web.Application()
+    app.router.add_get("/", reply)
+    async with TestServer(app) as server:
+        monkeypatch.setattr(client, "request_parts", lambda *_: (str(server.make_url("/")), {}, None))
+        if not code:
+            async def timeout(*args, **kwargs):
+                calls.append(1)
+                raise TimeoutError("private detail")
+            monkeypatch.setattr(client.aiohttp.ClientSession, "_request", timeout)
+        monkeypatch.setattr(hot_topics, "FEEDS", {})
+        dy = reader(tmp_path)
+        dy.session, dy.generation = ({}, "test", float("inf")), 0
+        brief = hot_topics.HotTopics(None, None, tmp_path, None, settings={"rss_feeds": []})
+        brief.douyin_feed = dy.hot
+        for _ in range(2):
+            _, health = await brief._gather()
+            row = health["douyin"]
+            assert (row["http_status"], row["error"]) == (code, error)
+            assert row["item_count"] == int(not error)
+            view = webui._health(_health_snapshot([(1, json.dumps(health))]), ())[0]
+            assert (view["http_status"], view["error"]) == (code, error)
+        assert len(calls) == 1
+        assert dy.hot_cache[0] - service.time.monotonic() == pytest.approx(300 if error else 3600, abs=5)
+        dy.hot_cache = (0, [])
+        await dy.hot()
+        assert len(calls) == (1 if code == 403 else 2)
+
 
 
 def test_copy_links():
@@ -115,3 +123,30 @@ const setTimeout = ()=>{};
     if not node:
         pytest.skip("Node.js required for clipboard tests")
     subprocess.run([str(node), "-e", helpers + checks], check=True, timeout=8)
+
+
+async def test_signed_request_preserves_query_and_detects_logout(monkeypatch, caplog):
+    seen = []
+
+    async def reply(request):
+        seen.append((request.raw_path, request.cookies.get("sessionid"), await request.text()))
+        response = web.json_response({"status_code": 0})
+        response.headers.add("Set-Cookie", "other=ok")
+        response.headers.add("Set-Cookie", "sessionid=; Max-Age=0")
+        return response
+
+    app = web.Application()
+    app.router.add_post("/", reply)
+    server = TestServer(app)
+    await server.start_server(access_log=None)
+    try:
+        query = "/?a_bogus=fake%2Bsig%2F%3D"
+        url = str(server.make_url("/")).rstrip("/") + query
+        monkeypatch.setattr(client, "request_parts", lambda *_: (url, {}, "key=value"))
+        caplog.set_level("DEBUG")
+        with pytest.raises(client.Stop, match="logout"):
+            await client.fetch("feed", {"sessionid": "fake-session"}, "test")
+        assert seen == [(query, "fake-session", "key=value")]
+        assert "fake-session" not in caplog.text and "a_bogus" not in caplog.text
+    finally:
+        await server.close()

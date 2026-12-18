@@ -1,7 +1,7 @@
 """A receipt belongs to the caller, never to a shared media worker."""
 import asyncio
 import json
-import logging
+from astrbot.api import logger
 import re
 import time
 from contextlib import contextmanager
@@ -11,7 +11,6 @@ from functools import wraps
 from .core.llm_client import chat_with_fallback, configured_provider
 from .core.tasks import cancel_tasks
 
-logger = logging.getLogger(__name__)
 slow_video = ContextVar("media_surf_slow_video", default=None)
 _current = ContextVar("media_surf_ack", default=None)
 _verify = ContextVar("media_surf_ack_verify", default=None)

@@ -1,14 +1,13 @@
 """Usage from plugin-owned model calls, outside the host conversation runner."""
 
 import json
-import logging
+from astrbot.api import logger
 import time
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
 
-logger = logging.getLogger(__name__)
 
 
 def _get(value, key):

@@ -1,23 +1,8 @@
-"""Tagged logger wrapper.
-
-Keeps verbosity-controlled debug output ("dbg") separated from regular
-info/warning/error so we don't pollute user-visible logs when debug mode is
-disabled. Falls back to the stdlib logger when AstrBot's logger is missing
-(useful for tests).
-"""
+"""Tagged AstrBot logger with optional debug output."""
 
 from __future__ import annotations
 
-import logging
 from typing import Any
-
-try:
-    from astrbot.api import logger as _astrbot_logger  # type: ignore[import]
-except Exception:  # pragma: no cover - test environment
-    _astrbot_logger = None  # type: ignore[assignment]
-
-
-_FALLBACK = logging.getLogger("media_surf")
 
 
 class TaggedLogger:
@@ -33,14 +18,14 @@ class TaggedLogger:
         self._debug_enabled = enabled
 
     def _emit(self, level: str, msg: str, *args: Any, **kwargs: Any) -> None:
-        line = f"[{self._tag}] {msg}"
-        target = _astrbot_logger or _FALLBACK
-        method = getattr(target, level, None)
-        if method is None:
-            method = target.info  # type: ignore[union-attr]
-        method(line, *args, **kwargs)
+        # Standalone media workers must not initialize the AstrBot host on import.
+        from astrbot.api import logger
 
-    # public API ---------------------------------------------------------
+        getattr(logger, level)(f"[{self._tag}] {msg}", *args, **kwargs)
+
+    def exception(self, msg: str, *a: Any, **kw: Any) -> None:
+        self._emit("exception", msg, *a, **kw)
+
     def info(self, msg: str, *a: Any, **kw: Any) -> None:
         self._emit("info", msg, *a, **kw)
 

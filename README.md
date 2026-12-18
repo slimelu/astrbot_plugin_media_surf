@@ -6,7 +6,7 @@
 
 [![AstrBot 4.30+](https://img.shields.io/badge/AstrBot-4.30%2B-5865F2)](https://github.com/AstrBotDevs/AstrBot)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](https://www.python.org/)
-[![Release v3.3.2](https://img.shields.io/badge/Release-v3.3.2-16865B)](https://github.com/slimelu/astrbot_plugin_media_surf/tree/v3.3.2)
+[![Release v3.3.3](https://img.shields.io/badge/Release-v3.3.3-16865B)](https://github.com/slimelu/astrbot_plugin_media_surf/tree/v3.3.3)
 [![MIT](https://img.shields.io/badge/License-MIT-CA8214)](LICENSE)
 
 [核心亮点](#核心亮点一览) · [系统架构](#系统架构) · [快速安装与配置](#快速安装与配置) · [安全边界](#安全与隐私边界) · [FAQ](#常见问题-faq)

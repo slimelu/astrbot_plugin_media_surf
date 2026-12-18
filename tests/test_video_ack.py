@@ -541,7 +541,7 @@ async def test_selected_provider_is_never_queried(monkeypatch):
 
 async def test_slow_timing_log_is_redacted(monkeypatch, caplog):
     import logging
-    caplog.set_level(logging.INFO, logger=video_ack.__name__)
+    caplog.set_level(logging.INFO, logger="astrbot")
     monkeypatch.setattr(video_ack, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 3, 10, 13.1])))
     for label in ("quick", "native_video"):
         with video_ack.timing(label):

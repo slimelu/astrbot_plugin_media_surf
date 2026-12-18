@@ -249,7 +249,7 @@ class RuntimeReliability(unittest.IsolatedAsyncioTestCase):
         surf.watch = AsyncMock(side_effect=[favorite, TimeoutError(), dict(favorite, score=9)])
         surf.share = AsyncMock()
         now = datetime(2026, 1, 1, 12)
-        with patch.object(service, "schedule_times", return_value=[now]), self.assertLogs(service.log):
+        with patch.object(service, "schedule_times", return_value=[now]), self.assertLogs(service.logger.name):
             await surf.tick(now)
         history = json.loads(surf.file.read_text("utf8"))["history"]
         self.assertEqual([item["id"] for item in history], ["10001", "10003"])
@@ -267,7 +267,7 @@ class RuntimeReliability(unittest.IsolatedAsyncioTestCase):
             patch.object(share_gate, "_companion_history", return_value=({wechat: 0}, 4, [])) as history,
         ):
             self.assertEqual(await gate._route_history("", wechat, 10), (wechat, 4, []))
-            with self.assertLogs(share_gate.logger):
+            with self.assertLogs(share_gate.logger.name):
                 history.side_effect = sqlite3.OperationalError()
                 self.assertEqual(await gate._route_history("", wechat, 10), (wechat, 0, []))
                 gate.route_mode = "qq_only"

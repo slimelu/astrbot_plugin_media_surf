@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-import logging
+from astrbot.api import logger
 import re
 from datetime import datetime, timedelta
 from inspect import isawaitable
@@ -14,7 +14,6 @@ from .owner import private_target
 from .sqlite import readonly
 
 SOURCE_PLUGIN = "astrbot_plugin_media_surf"
-logger = logging.getLogger(__name__)
 
 
 async def resolve(value):

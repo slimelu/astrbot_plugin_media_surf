@@ -10,7 +10,7 @@ from importlib.util import find_spec
 import ipaddress
 from itertools import pairwise
 import json
-import logging
+from astrbot.api import logger
 import os
 import re
 import ssl
@@ -25,7 +25,6 @@ import httpx
 from .activity import _public_label
 from .public_http import PublicResolver, anonymous_session, public_ip, public_target
 
-logger = logging.getLogger(__name__)
 MAX_FEED_BYTES = 2 * 1024**2
 ARCHIVE_DAYS = 30
 _PREFIX_BYTES = 256 * 1024

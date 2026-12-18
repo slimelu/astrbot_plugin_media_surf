@@ -2,7 +2,7 @@
 import asyncio
 import base64
 import json
-import logging
+from astrbot.api import logger
 import os
 import time
 from pathlib import Path
@@ -13,7 +13,6 @@ import httpx
 from .config import host_config
 from .llm_usage import record_usage
 
-logger = logging.getLogger(__name__)
 LEVELS = ["很差", "较差", "普通", "出色", "极佳"]
 
 

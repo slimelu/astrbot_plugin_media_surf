@@ -1,7 +1,7 @@
 """One explicit owner instruction authorizes at most one hosted read."""
 import asyncio
 import json
-import logging
+from astrbot.api import logger
 import math
 import os
 from pathlib import Path
@@ -28,7 +28,6 @@ from .video_evidence import _INPUT_OPTIONS
 
 BASE = "https://api.openai.com/v1"
 LOCAL = ("-protocol_whitelist", "file", *_INPUT_OPTIONS)
-logger = logging.getLogger(__name__)
 
 
 NATIVE_TIMEOUT = 1500

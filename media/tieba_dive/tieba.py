@@ -3,7 +3,7 @@
 import asyncio
 import html
 import json
-import logging
+from astrbot.api import logger
 import re
 import time
 import unicodedata
@@ -27,7 +27,6 @@ WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 VERSION = "22.12.1.0"
 UA = f"bdtb for Android {VERSION}"
-logger = logging.getLogger(__name__)
 _BODY_LIMIT = 4 * 1024**2
 _RISK_CODES = {8, 9, 220034, 429}
 _AUTH_CODES = {1, 401, 110001}

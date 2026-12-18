@@ -1,6 +1,6 @@
 import asyncio
 import json
-import logging
+from astrbot.api import logger
 import math
 import os
 import re
@@ -21,7 +21,6 @@ from ..core.sqlite import connect
 from .materials import UNSAFE_INSTRUCTION as PEER_INSTRUCTION
 
 
-logger = logging.getLogger(__name__)
 DAILY_MODEL_LIMIT = 240
 NEW_THREAD_GAP_SECONDS = 10800
 _ACTION_FIELDS = """a.rowid AS row_id, a.tid, a.bar, a.title, a.day, a.due,

@@ -1,6 +1,7 @@
 """Run this file manually with AstrBot's Python for interactive QR login."""
 import asyncio
 import os
+import sys
 from pathlib import Path
 import uuid
 
@@ -112,7 +113,7 @@ if __name__ == "__main__":
             raise RuntimeError("no session")
         (data / "douyin_login.ok").touch()
         unpause(data)
-        print("扫码完成，已解除暂停。")
+        sys.stdout.write("扫码完成，已解除暂停。\n")
     except Exception:
-        print("未确认登录，请检查独立浏览器和登录状态。")
+        sys.stdout.write("未确认登录，请检查独立浏览器和登录状态。\n")
         raise SystemExit(1)

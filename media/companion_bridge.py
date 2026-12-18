@@ -6,7 +6,7 @@ import asyncio
 import base64
 import os
 from io import BytesIO
-import logging
+from astrbot.api import logger
 import re
 import tempfile
 import time
@@ -26,7 +26,6 @@ from .public_http import anonymous_session, bounded_chunks, public_target
 from .video_ack import AckSession, video_metadata
 from .video_routes import MAX_VIDEO_BYTES, VideoPipeline, render_evidence, strip_video_media
 
-logger = logging.getLogger(__name__)
 _services = None
 _WECHAT_PLATFORMS = {"wechat", "wechat_lab"}
 _RENDERED_VIDEO = {"native_summary", "sampled_frames", "native_and_sampled", "external_summary"}

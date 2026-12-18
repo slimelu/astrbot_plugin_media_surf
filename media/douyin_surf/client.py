@@ -2,16 +2,14 @@
 Native signing sources from Evil0ctal/Douyin_TikTok_Download_API f8333fe68d08.
 """
 import asyncio
-from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 import json
-import logging
 import re
 import time
 from urllib.parse import quote, urlencode, urlsplit, parse_qs
 
-import httpx
+import aiohttp
+from yarl import URL
 
 from .signing.abogus import ABogus
 from .signing import websign
@@ -26,7 +24,7 @@ class Stop(Exception):
 
 
 def check_headers(r):
-    for cookie in r.headers.get_list("set-cookie"):
+    for cookie in r.headers.getall("set-cookie", []):
         if re.match(r"(?i)^\s*(?:sessionid(?:_ss)?|sid_tt)=", cookie):
             if (not cookie.partition("=")[2].split(";")[0].strip(' "')
                     or re.search(r"(?i);\s*max-age\s*=\s*(?:0|-\d+)\b", cookie)):
@@ -41,7 +39,7 @@ def check_headers(r):
         raise Stop("bdturing")
     if r.headers.get("x-tt-verify-passport-decision"):
         raise Stop("passport")
-    if RISK.search(r.headers.get("location", "")) or r.status_code in (401, 403, 429):
+    if RISK.search(r.headers.get("location", "")) or r.status in (401, 403, 429):
         raise Stop("restricted")
     if "html" in r.headers.get("content-type", "").lower():
         raise Stop("html")
@@ -141,23 +139,10 @@ def request_parts(kind, cookies, ua, keyword="猫咪"):
     return BASE + path + "?" + query, headers, body
 
 
-@asynccontextmanager
-async def direct():
-    # httpx INFO includes signed query strings, httpcore DEBUG can include Set-Cookie.
-    private = ContextVar("douyin_private", default=False)
-    def public_only(record):
-        return not private.get()
-    logs = [logging.getLogger(k) for k in ("httpx", "httpcore.http11", "httpcore.connection", "httpcore.http2")]
-    token = private.set(True)
-    for log in logs:
-        log.addFilter(public_only)
-    try:
-        async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=9) as client:
-            yield client
-    finally:
-        for log in logs:
-            log.removeFilter(public_only)
-        private.reset(token)
+def direct():
+    # Avoid HTTPX request logs containing signed URLs and response cookies.
+    return aiohttp.ClientSession(trust_env=False, timeout=aiohttp.ClientTimeout(total=9),
+                                 cookie_jar=aiohttp.DummyCookieJar())
 
 
 def clean_cdn(url):
@@ -218,13 +203,13 @@ def clips(d):
 def hot_error(exc, status):
     if status and status != 200:
         return f"http_{status}"
-    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+    if isinstance(exc, TimeoutError):
         return "timeout"
     if isinstance(exc, Stop):
         return "parse_error" if str(exc) in {"empty", "non-json", "unexpected-envelope"} else "restricted"
-    if isinstance(exc, httpx.ConnectError):
+    if isinstance(exc, aiohttp.ClientConnectorError):
         return "connect_error"
-    if isinstance(exc, (httpx.HTTPError, OSError)):
+    if isinstance(exc, (aiohttp.ClientError, OSError)):
         return "network_error"
     return "unavailable"
 
@@ -232,13 +217,13 @@ def hot_error(exc, status):
 async def fetch(kind, jar, ua, keyword="猫咪", *, request_state=None):
     url, headers, body = request_parts(kind, jar, ua, keyword)
     async with asyncio.timeout(10), direct() as c:
-        c.cookies.update(jar)
-        async with c.stream("POST" if body else "GET", url, headers=headers, content=body or None) as r:
+        async with c.request("POST" if body else "GET", URL(url, encoded=True), headers=headers,
+                             cookies=jar, data=body or None, allow_redirects=False) as r:
             if request_state is not None:
-                request_state.status = r.status_code
+                request_state.status = r.status
             check_headers(r)
             raw = bytearray()
-            async for block in r.aiter_bytes():
+            async for block in r.content.iter_chunked(65536):
                 raw.extend(block)
                 if len(raw) > 12 * 1024 * 1024:
                     raise Stop("oversize")
@@ -252,7 +237,7 @@ async def fetch(kind, jar, ua, keyword="猫咪", *, request_state=None):
             if not isinstance(d, dict):
                 raise Stop("unexpected-envelope")
             code = d.get("status_code")
-            if r.status_code != 200 or code not in (0, "0"):
+            if r.status != 200 or code not in (0, "0"):
                 raise Stop("rejected")
             return d
 
@@ -261,15 +246,20 @@ async def download(url, ua, path):
     if not clean_cdn(url):
         raise ValueError("invalid CDN")
     async with asyncio.timeout(10), direct() as c:
-        async with c.stream("GET", url, headers={"User-Agent": ua, "Referer": BASE + "/",
+        async with c.get(URL(url, encoded=True), allow_redirects=False, headers={"User-Agent": ua, "Referer": BASE + "/",
                             "Accept-Encoding": "identity"}) as r:
             check_headers(r)
-            if r.status_code != 200 or int(r.headers.get("content-length") or 0) > LIMIT:
+            if r.status != 200 or int(r.headers.get("content-length") or 0) > LIMIT:
                 raise ValueError("media-rejected-or-large")
             with path.open("xb") as f:
-                async for block in r.aiter_bytes(65536):
-                    if not f.tell() and block[4:8] != b"ftyp":
-                        raise Stop("non-mp4")
+                try:
+                    prefix = await r.content.readexactly(8)
+                except asyncio.IncompleteReadError as exc:
+                    raise Stop("short-media") from exc
+                if prefix[4:] != b"ftyp":
+                    raise Stop("non-mp4")
+                f.write(prefix)
+                async for block in r.content.iter_chunked(65536):
                     if f.tell() + len(block) > LIMIT:
                         raise ValueError("media-budget")
                     f.write(block)

@@ -248,7 +248,8 @@ class BCutTranscriber:
                 return data
             if state == 3:
                 raise _api_error("poll", data)
-            if attempt and attempt % 30 == 0:
+            # The standalone worker has no host and reserves stdout for JSON.
+            if cancel_event is not None and attempt and attempt % 30 == 0:
                 logger.info(f"BCut polling {attempt}/{POLL_MAX_TRIES}")
             if cancel_event is None:
                 time.sleep(POLL_INTERVAL_SECONDS)
