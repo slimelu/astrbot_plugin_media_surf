@@ -15,7 +15,7 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import unquote
 
-from astrbot import logger as host_logger
+host_logger = logger
 
 from ..core.decision_client import LEVELS, decide, quality_score, share_threshold
 from ..core.tasks import finish_thread

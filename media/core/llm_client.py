@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import httpx
-from astrbot import logger
+from astrbot.api import logger
 from astrbot.core.exceptions import EmptyModelOutputError
 from openai import APIConnectionError, AsyncOpenAI
 
