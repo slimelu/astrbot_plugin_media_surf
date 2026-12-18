@@ -113,7 +113,7 @@ class XhsVideoService:
             umo, scope,
             note.get("used_login") is True,
             provider_id(storyboard_provider(context, config, umo)),
-            getattr(config, "video_stt_provider_id", ""), getattr(config, "enable_bcut", True),
+            getattr(config, "video_stt_provider_id", ""), getattr(config, "enable_bcut", False),
             getattr(config, "short_video_threshold_sec", 60), getattr(config, "storyboard_timeout_sec", 60),
             detail,
             bool(getattr(config, "discussion_allow_audio_asr", False)),

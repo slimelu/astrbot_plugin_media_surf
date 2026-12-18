@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from astrbot_plugin_media_surf.media.core.config import persona_name
+from astrbot_plugin_media_surf.media.core.config import PluginConfig, persona_name
 from astrbot_plugin_media_surf.media.tieba_dive.jobs import Dive
 from astrbot_plugin_media_surf.media.tieba_dive.service import TiebaConfig
 
@@ -18,6 +18,12 @@ def test_install_does_not_opt_in_to_jobs_or_outbound():
         for key in ("enabled", "share_enabled"):
             assert items[key]["default"] is False
     tieba = schema["tieba_dive"]["items"]
+    assert schema["summary"]["items"]["enable_bcut"]["default"] is False
+    assert PluginConfig().enable_bcut is False
+    assert PluginConfig.from_mapping({"enable_bcut": True, "summary": {"enable_bcut": False}}).enable_bcut is False
+    assert PluginConfig.from_mapping({"summary": {"enable_bcut": True}}).enable_bcut is True
+    assert schema["discussion"]["items"]["enable_native_video_api"]["default"] is False
+    assert tieba["ENABLE_ROAM"]["default"] is False
     assert not tieba["BARS"]["default"]
     for key in ("ENABLE_NEW_THREAD", "ENABLE_REPLY", "ENABLE_LIKE", "ENABLE_SIGN"):
         assert tieba[key]["default"] is False
@@ -167,3 +173,16 @@ def test_switch_list_covers_all_thirteen_platforms():
         config = PluginConfig.from_mapping({"discussion": {"disabled_platforms": [label]}})
         assert not platform_enabled(config, key)
         assert all(platform_enabled(config, other) for other in PLATFORMS.values() if other != key)
+
+
+async def test_tieba_without_companion(monkeypatch, tmp_path):
+    from astrbot_plugin_media_surf.media.tieba_dive import materials, media
+
+    monkeypatch.delenv("MEDIA_SURF_COMPANION_DB", raising=False)
+    monkeypatch.delenv("MEDIA_SURF_COMPANION_RUNTIME", raising=False)
+    rows = Mock(side_effect=AssertionError("unexpected database read"))
+    monkeypatch.setattr(materials, "_rows", rows)
+    assert not materials.load_materials(None, tmp_path, {"news"})
+    assert media.avatar_reference(tmp_path, "role") == ""
+    assert await media._draw_companion(tmp_path, "", [], meme=False, include_self=False) is None
+    rows.assert_not_called()

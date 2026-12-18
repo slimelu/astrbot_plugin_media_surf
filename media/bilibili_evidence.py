@@ -478,7 +478,7 @@ class BilibiliEvidence:
             getattr(config, "enable_video_visual_understanding", False),
             getattr(config, "discussion_allow_audio_asr", False),
             _provider_key(await VideoPipeline(context, config=config).speech_provider(umo)),
-            getattr(config, "enable_bcut", True),
+            getattr(config, "enable_bcut", False),
             getattr(config, "enable_video_rewatch", True),
             getattr(config, "short_video_threshold_sec", 60), getattr(config, "storyboard_timeout_sec", 60),
         )

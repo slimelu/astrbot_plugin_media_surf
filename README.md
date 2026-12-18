@@ -6,7 +6,7 @@
 
 [![AstrBot 4.30+](https://img.shields.io/badge/AstrBot-4.30%2B-5865F2)](https://github.com/AstrBotDevs/AstrBot)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](https://www.python.org/)
-[![Release v3.3.1](https://img.shields.io/badge/Release-v3.3.1-16865B)](https://github.com/slimelu/astrbot_plugin_media_surf/tree/v3.3.1)
+[![Release v3.3.2](https://img.shields.io/badge/Release-v3.3.2-16865B)](https://github.com/slimelu/astrbot_plugin_media_surf/tree/v3.3.2)
 [![MIT](https://img.shields.io/badge/License-MIT-CA8214)](LICENSE)
 
 [核心亮点](#核心亮点一览) · [系统架构](#系统架构) · [快速安装与配置](#快速安装与配置) · [安全边界](#安全与隐私边界) · [FAQ](#常见问题-faq)
@@ -137,7 +137,7 @@ python -m pip install -r data/plugins/astrbot_plugin_media_surf/requirements.txt
 
 ### 可选联动
 
-- `astrbot_plugin_private_companion` 可提供作息和忙闲状态，并接管聊天视频处理。
+- `astrbot_plugin_private_companion` 可提供作息和忙闲状态，并接管聊天视频处理。贴吧默认不读取其数据。需要联动时，分别用环境变量 `MEDIA_SURF_COMPANION_DB` 和 `MEDIA_SURF_COMPANION_RUNTIME` 指定新闻库文件和绘图运行目录的绝对路径。
 - `astrbot_plugin_memory_companion` 可接收冲浪精选，供后续对话回顾。
 - `meme_manager` 可管理贴吧互动表情包，跨吧漫游仍不发图。
 - 读取主人私聊文档需接入兼容的 MarkItDown 工具、配置主人会话并开启 `discussion.enable_owner_documents`。
@@ -154,11 +154,13 @@ python data/plugins/astrbot_plugin_media_surf/tools/migrate.py --host-data data 
 
 ## 安全与隐私边界
 
-1. **登录与转写**　限制对插件数据目录及备份的访问。小红书优先匿名读取，Windows 通过 DPAPI 保存登录态加密备份，其他系统仅在内存保留该登录态。缺字幕时可能上传音频到必剪，敏感环境请关闭默认开启的 `summary.enable_bcut`。
+1. **登录与转写**　限制对插件数据目录及备份的访问。小红书优先匿名读取，Windows 通过 DPAPI 保存登录态加密备份，其他系统仅在内存保留该登录态。必剪云转写默认关闭。开启后，缺少字幕时可能将视频音频上传至必剪，请确认有权外传后再启用 `summary.enable_bcut`。
 2. **公私隔离**　公开发言使用单独的人设策略，私密日记不进入公网提示词。会话讨论和重看引用隔离，工作台仅向可信管理员开放。
 3. **外部内容与吧规**　识别到提示词注入时否决分享。跨吧漫游默认关闭（`tieba_dive.ENABLE_ROAM`），无法确认吧规时禁止互动。贴吧拒收时过滤凭据、隐私词、链接和邮箱，再记录截短的原因，跳过本次发送。
 4. **白名单清理**　仅处理允许的临时媒体路径，避开活跃目录和近期音轨，不清理数据库、配置与登录态。Windows 使用独占句柄检查，其他系统仅统计。
 5. **外链与 RSS**　公开链接和 RSS 试抓限制协议、目标地址、重定向与响应大小，阻止访问内网、回环和保留地址，降低 SSRF 风险。
+6. **账号风险**　自动浏览、点赞和回复可能触发平台风控，导致限流或封号。请遵守各平台规则，使用者自行承担账号风险。
+7. **模型费用**　多模态识别和原生视频分析可能按量计费。付费原生视频默认关闭，启用前请核对模型价格和预算。
 
 ## 常见问题 FAQ
 

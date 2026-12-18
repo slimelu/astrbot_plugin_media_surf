@@ -504,8 +504,6 @@ async def test_forward_latest_over_limit(service, monkeypatch):
     bridge.set_forward_video_analyzer(ev, analyzer)
     monkeypatch.setattr(bridge, "_services", service)
     monkeypatch.setattr(bridge, "_forward_video_locator", lambda value: value)
-    host = "data.plugins.astrbot_plugin_private_companion.astrbot_host."
-    monkeypatch.setitem(sys.modules, host+"dsh_local_hooks", NS(_sanitize_inline=lambda text, n: text[:n]))
     forward = bridge.ForwardVideos(ev)
     text = " ".join(forward.record(str(i)) for i in range(5))
     assert await forward.describe()

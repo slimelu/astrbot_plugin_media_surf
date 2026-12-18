@@ -130,7 +130,7 @@ class PluginConfig:
     default_count: int = 20
     video_visual_provider_id: str = ""
     video_stt_provider_id: str = ""
-    enable_bcut: bool = True
+    enable_bcut: bool = False
     short_video_threshold_sec: int = 60
     storyboard_timeout_sec: int = 60
     owner_qq_umo: str = ""
@@ -184,6 +184,9 @@ class PluginConfig:
             elif isinstance(raw_value, str) and (value := raw_value.strip()):
                 if key not in _CHOICES or value in _CHOICES[key]:
                     values[key] = value
+        summary = raw.get("summary")
+        if isinstance(summary, Mapping) and "enable_bcut" in summary:
+            values["enable_bcut"] = summary["enable_bcut"] is True
         # A legacy flat value or a truthy string cannot grant paid access.
         group = raw.get("discussion")
         values["enable_native_video_api"] = isinstance(group, Mapping) and group.get("enable_native_video_api") is True

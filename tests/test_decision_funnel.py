@@ -381,3 +381,50 @@ async def test_reply_feedback_is_owner_only():
     event.unified_msg_origin = "owner"
     await w.observe_share_reply(event)
     w.db.owner_reply.assert_called_once_with(BV, 1)
+
+
+@pytest.mark.parametrize("kind,keys", [("googlegenai_chat_completion", [" ", " demo "]), ("google_gemini", " demo ")])
+async def test_decision_selected_gateway(monkeypatch, kind, keys):
+    source = dict(id="gateway", type=kind, key=keys, api_base="https://gateway.invalid/api/v1/",
+                  proxy="http://localhost:8080")
+    cfg = dict(provider_sources=[source], provider=[dict(id="chosen", provider_source_id="gateway")])
+    monkeypatch.setenv("GOOGLE_API_KEY", "unused")
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.post.return_value = httpx.Response(200, request=httpx.Request("POST", dc.ENDPOINT),
+                                              json={"answers": {"quality": {"score": 2.5}}})
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(dc.httpx, "AsyncClient", factory)
+    monkeypatch.setattr(dc, "record_usage", Mock())
+    result = await dc.decide(NS(get_config=lambda: cfg), {"decision_provider_id": "chosen"}, "", "test",
+                             {"quality": dict(type="score", criteria=sf.LEVELS)})
+    assert result == {"quality": 4}
+    assert factory.call_args.kwargs["proxy"] == source["proxy"]
+    assert client.post.await_args.args == ("https://gateway.invalid/api/v1beta/decisions",)
+    assert client.post.await_args.kwargs["headers"]["Authorization"] == "Bearer demo"
+
+
+@pytest.mark.parametrize("value,expected", [(0.1, 1), (1.49, 2), (3.7, 5), (4.0, 5)])
+def test_decision_weighted_bands(value, expected):
+    assert dc._answer(dict(type="score", criteria=sf.LEVELS), value) == expected
+
+
+@pytest.mark.parametrize("value", [True, -0.01, 4.01, float("nan")])
+def test_decision_rejects_invalid_bands(value):
+    with pytest.raises(ValueError):
+        dc._answer(dict(type="score", criteria=sf.LEVELS), value)
+
+
+@pytest.mark.parametrize("directory", [None, ""])
+async def test_decision_missing_data_path(monkeypatch, directory):
+    from astrbot.core.utils import astrbot_path
+
+    monkeypatch.setattr(astrbot_path, "get_astrbot_data_path", lambda: directory)
+    monkeypatch.setattr(dc, "_warn_after", 0)
+    monkeypatch.setattr(dc, "time", NS(monotonic=Mock(side_effect=[1, 300, 301])))
+    warning = Mock()
+    monkeypatch.setattr(dc.logger, "warning", warning)
+    for count in (1, 1, 2):
+        assert await dc.decide(None, {}, "", "test", {}) is None
+        assert warning.call_count == count
+    dc.httpx.AsyncClient.post.assert_not_awaited()

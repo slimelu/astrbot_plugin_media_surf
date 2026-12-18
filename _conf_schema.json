@@ -58,7 +58,7 @@
     "subtitle_langs": {"type": "string", "default": "zh-Hans,zh,zh-CN,ai-zh,en,en-US", "invisible": true},
     "download_quality": {"type": "string", "default": "fast", "invisible": true},
     "video_stt_provider_id": {"type": "string", "default": "", "description": "语音转写模型", "hint": "可选。优先使用已配置的语音转写服务。"},
-    "enable_bcut": {"type": "bool", "default": true, "description": "允许使用必剪转写", "hint": "缺少可用字幕时可能将音频上传到第三方。涉及隐私的环境请关闭。"},
+    "enable_bcut": {"type": "bool", "default": false, "description": "允许使用必剪转写", "hint": "缺少可用字幕时可能将音频上传到第三方。默认关闭，请确认有权上传后再开启。"},
     "short_video_threshold_sec": {"type": "int", "default": 60, "invisible": true}
   }},
   "search": {"type": "object", "description": "旧版搜索参数", "invisible": true, "items": {

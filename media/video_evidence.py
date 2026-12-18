@@ -17,7 +17,6 @@ from PIL import ImageFilter, Image, ImageChops, ImageDraw, ImageFont, ImageOps, 
 from .core.logging import get_logger
 from .core.tasks import finish_thread
 from .media_io import VisualReadError, find_ffmpeg, image_data_url, probe_local_video, run_ffmpeg
-from .transcription.local_audio import transcribe_local_audio
 
 
 logger = get_logger("MediaSurf/Evidence")
@@ -453,7 +452,7 @@ def _bcut_lines(result: str | dict, duration: float, offset: float) -> str:
 
 async def transcribe_video(
     source: str | Path, *, sensevoice: SpeechEngine | None = None,
-    bcut: SpeechEngine | None = transcribe_local_audio, offset: float = 0,
+    bcut: SpeechEngine | None = None, offset: float = 0,
     tmp_dir: str | Path | None = None, budget: float = 100, require_video: bool = True,
     probe: tuple[float, bool] | None = None, short_threshold: int = _SENSE_FIRST_MAX,
 ) -> str:

@@ -100,7 +100,6 @@ def _json_text(column, path):
 
 def load_materials(host_data, media_data, sources, private_terms=(), now=None, *, bili_rows=None, tieba_rows=None):
     """Return newest-first dictionaries with internal IDs and prompt-safe text."""
-    root = Path(host_data).absolute() / "plugin_data"
     media_data = Path(media_data).absolute()
     local_tz = datetime.now().astimezone().tzinfo
     current = _stamp(now if now is not None else datetime.now().astimezone(), local_tz)
@@ -153,9 +152,7 @@ def load_materials(host_data, media_data, sources, private_terms=(), now=None, *
                     add("bili", key, ep.get("watched_at"), 7, season.get("title"), ep.get("title"), review)
 
     db_path = os.getenv("MEDIA_SURF_COMPANION_DB")
-    companion = Path(db_path) if db_path else root / (
-        "astrbot_plugin_private_companion/companion-7/installations/main/runtime/companion-v2.sqlite3"
-    )
+    companion = Path(db_path) if db_path and Path(db_path).is_absolute() else None
     if companion and "news" in sources:
         opened = _json_text("event_json", "$.opened_at")
         title = _json_text("event_json", "$.article.title")

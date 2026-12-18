@@ -4,7 +4,9 @@ import base64
 import json
 import logging
 import os
+import time
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -33,36 +35,77 @@ def share_threshold(settings):
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
 
-def _key(context):
-    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-        if value := os.getenv(name, "").strip():
-            return value
+_warn_after = 0.0
+
+
+def _endpoint(base):
+    if not base or not base.strip():
+        return ENDPOINT
+    url = urlsplit(base.strip())
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError("invalid decision endpoint")
+    path = url.path.rstrip("/")
+    if not path.endswith("/decisions"):
+        path = path.removesuffix("/v1beta").removesuffix("/v1") + "/v1beta/decisions"
+    return urlunsplit((url.scheme, url.netloc, path, url.query, ""))
+
+
+def _key(source):
+    if not isinstance(source, dict):
+        source = _provider(source, "")
+    keys = source.get("key") or ()
+    if isinstance(keys, str):
+        return keys.strip()
+    if not isinstance(keys, (list, tuple)):
+        return ""
+    return next((k.strip() for k in keys if isinstance(k, str) and k.strip()), "")
+
+
+def _provider(context, selected):
+    env = [os.getenv(name) for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY")]
+    default = {"key": env}
+    if not selected and _key(default):
+        return default
     config = host_config(context)
     if not config.get("provider_sources") and not config.get("provider"):
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-        config = json.loads((Path(get_astrbot_data_path()) / "cmd_config.json").read_text("utf-8-sig"))
-    providers = [p for p in config.get("provider", ()) if isinstance(p, dict)]
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+            directory = get_astrbot_data_path()
+            if not directory:
+                return default
+            config = json.loads((Path(directory) / "cmd_config.json").read_text("utf-8-sig"))
+            if not isinstance(config, dict):
+                return default
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+            return default
+
     def enabled(row):
         return row.get("enable", row.get("enabled", True)) in (True, "true", "1")
 
-    for source in [*config.get("provider_sources", ()), *providers]:
-        if not isinstance(source, dict) or source.get("type") != "google_gemini" or not enabled(source):
+    providers = [p for p in config.get("provider") or () if isinstance(p, dict)]
+    fallback = default
+    for source in [*(config.get("provider_sources") or ()), *providers]:
+        if not isinstance(source, dict) or not enabled(source):
+            continue
+        kind = str(source.get("type")).lower()
+        if "googlegenai" not in kind and not ("google" in kind and "gemini" in kind):
             continue
         refs = [p for p in providers if source.get("id") and (p.get("provider_source_id") or p.get("source_id")) == source["id"]]
-        if refs and not any(enabled(p) for p in refs):
+        if (refs and not any(map(enabled, refs))) or not _key(source):
             continue
-        keys = source.get("key") or ()
-        for key in ([keys] if isinstance(keys, str) else keys):
-            if isinstance(key, str) and key.strip():
-                return key.strip()
-    return ""
+        if selected and (selected == source.get("id") or any(enabled(p) and p.get("id") == selected for p in refs)):
+            return source
+        if not _key(fallback):
+            fallback = source
+    return fallback
 
 
 def _answer(question, result):
     kind = question["type"]
     value = result.get(kind) if isinstance(result, dict) else result
-    if kind == "score" and type(value) is int and 0 <= value < len(question["criteria"]):
-        return value + 1
+    if kind == "score" and type(value) in (int, float) and 0 <= value <= len(question["criteria"]) - 1:
+        # The API returns the probability-weighted zero-based band index.
+        return int(value + 0.5) + 1
     if kind == "choice" and isinstance(value, str) and value in question["criteria"]:
         return value
     if kind == "noul":
@@ -87,22 +130,31 @@ async def decide(context, settings, proxy, text, questions, *, jpeg=None, purpos
     try:
         from ..daily_brief_web import _SocksProxy, fallback_proxy
         async with asyncio.timeout(12):
-            key = await asyncio.to_thread(_key, context)
+            source = await asyncio.to_thread(_provider, context, settings.get("decision_provider_id"))
+            key = _key(source)
             if not key:
+                global _warn_after
+                now = time.monotonic()
+                if now >= _warn_after:
+                    _warn_after = now + 300
+                    logger.warning("DECISION_API no enabled Gemini provider with a usable key; using text fallback")
                 return None
+            endpoint = _endpoint(source.get("api_base"))
+            host = urlsplit(endpoint).hostname
+            auth = {"x-goog-api-key": key} if host.endswith(".googleapis.com") else {"Authorization": "Bearer " + key}
             model = settings.get("decision_model") or "gemini-decision-2"
             content = text
             if jpeg:
                 content = [{"type": "text", "text": text},
                            {"type": "image", "data": base64.b64encode(jpeg).decode("ascii"),
                             "mime_type": "image/jpeg", "resolution": "low"}]
-            proxy = fallback_proxy(proxy)
+            proxy = fallback_proxy(source.get("proxy") or proxy)
             if proxy and proxy.lower().startswith(("socks5://", "socks5h://")):
                 proxy = _SocksProxy(proxy)
             async with httpx.AsyncClient(proxy=proxy, timeout=9, trust_env=False,
                                          follow_redirects=False) as client:
                 response = await client.post(
-                    ENDPOINT, headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                    endpoint, headers={**auth, "Content-Type": "application/json"},
                     json={"model": model, "input": content, "questions": questions},
                 )
                 response.raise_for_status()

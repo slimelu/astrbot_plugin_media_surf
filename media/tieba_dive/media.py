@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import logging
+import os
 import sqlite3
 from hashlib import sha256
 from pathlib import Path
@@ -113,9 +114,9 @@ async def fetch_images(urls):
         return [result for result in await asyncio.gather(*(fetch(session, url) for url in allowed)) if result]
 
 
-def _companion_runtime(data_dir):
-    return (Path(data_dir) / 'plugin_data/astrbot_plugin_private_companion/companion-7'
-            / 'installations/main/runtime')
+def _companion_runtime():
+    directory = os.getenv("MEDIA_SURF_COMPANION_RUNTIME")
+    return Path(directory) if directory and Path(directory).is_absolute() else None
 
 
 def _reference_image(raw):
@@ -133,7 +134,9 @@ def _reference_image(raw):
 def avatar_reference(data_dir, role=""):
     if not role:
         return ""
-    runtime = _companion_runtime(data_dir)
+    runtime = _companion_runtime()
+    if runtime is None:
+        return ""
     try:
         with readonly(runtime / 'configuration/companion-v2.sqlite3') as db:
             rows = db.execute("""SELECT json_extract(t.target_json, '$.installation_id'),
@@ -183,7 +186,9 @@ def avatar_reference(data_dir, role=""):
 
 
 async def _draw_companion(data_dir, prompt, images, *, meme, include_self):
-    runtime = _companion_runtime(data_dir)
+    runtime = _companion_runtime()
+    if runtime is None:
+        return None
     path = runtime / 'extensions/image/config.json'
     try:
         output = await finish_thread(path.read_text, encoding='utf-8-sig')

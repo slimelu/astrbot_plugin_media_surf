@@ -727,12 +727,10 @@ class ForwardVideos:
         if not self.markers:
             return False
 
-        from data.plugins.astrbot_plugin_private_companion.astrbot_host.dsh_local_hooks import _sanitize_inline
-
         async def describe_one(locator):
             try:
                 response = await asyncio.wait_for(self.analyzer(locator), FORWARD_VIDEO_TIMEOUT_SECONDS)
-                summary = _sanitize_inline(response, len(response))
+                summary = " ".join(response.split())
             except Exception:
                 summary = ""
             return f"[视频：{summary}]" if summary else VIDEO_PLACEHOLDER

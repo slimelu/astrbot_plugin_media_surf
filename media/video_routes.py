@@ -523,7 +523,7 @@ class VideoPipeline:
         config = self.config or PluginConfig()
         return await transcribe_video(
             path, sensevoice=await self.speech_engine(umo),
-            bcut=transcribe_local_audio if getattr(config, "enable_bcut", True) else None,
+            bcut=transcribe_local_audio if getattr(config, "enable_bcut", False) else None,
             short_threshold=getattr(config, "short_video_threshold_sec", 60),
             require_video=require_video, offset=offset, probe=probe, tmp_dir=tmp_dir,
         )
@@ -626,7 +626,7 @@ class VideoPipeline:
             frame_limit, frame_limit_with_asr, surf, background, direct, alignment is not None, subtitle_cap,
             tuple(_provider_key(item) for item in providers),
             _provider_key(await self.speech_provider(umo)) if allow_audio else (),
-            type(self).__name__, getattr(config, "enable_bcut", True),
+            type(self).__name__, getattr(config, "enable_bcut", False),
             getattr(config, "short_video_threshold_sec", 60), getattr(config, "storyboard_timeout_sec", 60),
         )
         try:

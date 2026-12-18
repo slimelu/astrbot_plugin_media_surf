@@ -126,7 +126,7 @@
     video_visual_provider_id: "",
     vision_provider_id: "",
     video_stt_provider_id: "",
-    enable_bcut: true,
+    enable_bcut: false,
     short_video_threshold_sec: 60,
     storyboard_timeout_sec: 60,
     processing_timeout: 90,
@@ -420,6 +420,11 @@
       '"': "&quot;",
       "'": "&#39;",
     }[ch]));
+  }
+
+  function metric(value) {
+    return value == null || value === "" || value === "—" || value === "--"
+      ? '<span class="empty-value">—</span>' : esc(value);
   }
 
   function num(val, fallback = 0) {
@@ -790,7 +795,7 @@
     } else if (state.stage === "brief") {
       ctx.innerHTML = `
         <button class="btn btn-ghost btn-sm ctx-secondary" type="button" data-open-settings="sharing">采集设置</button>
-        <button class="btn btn-sm" type="button" data-top-act="brief-refresh">刷新简报</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-top-act="brief-refresh">刷新简报</button>
       `;
     } else if (state.stage === "douyin") {
       const dy = state.douyin || ov.douyin;
@@ -825,10 +830,26 @@
           <span>本机网关 ${media.codex_gateway_up ? "在线" : "离线"}</span>
         </span>`}
         <span class="status-pill ctx-secondary tnum">重看缓存 ${num(media.rewatch_cached_count)}/${num(media.rewatch_capacity, 8)}</span>
-        <button class="btn btn-danger-ghost btn-sm" type="button" data-ui-cache-jump aria-controls="mdCacheConfirm" ${num(media.rewatch_cached_count) ? "" : "disabled"}>清空重看缓存</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-ui-cache-jump aria-controls="mdCacheConfirm" ${num(media.rewatch_cached_count) ? "" : "disabled"}>清空重看缓存</button>
         <button class="btn btn-ghost btn-sm" type="button" data-top-act="media-refresh">刷新诊断</button>
       `;
     }
+    const paths = {
+      refresh: "M20 4v6h-6 M20 10a8 8 0 1 0-.6 6",
+      run: "M6 4l13 8-13 8Z",
+      add: "M12 4v16M4 12h16",
+      clear: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+    };
+    ctx.querySelectorAll("button.btn").forEach(btn => {
+      const act = btn.dataset.topAct || "";
+      const text = btn.textContent.trim();
+      btn.title = text;
+      btn.setAttribute("aria-label", text);
+      if (btn.querySelector("svg") || btn.hasAttribute("data-open-settings")) return;
+      const icon = btn.hasAttribute("data-ui-cache-jump") ? "clear"
+        : act.endsWith("-run") ? "run" : act === "tieba-new-post" ? "add" : "refresh";
+      btn.innerHTML = `<svg class="compact-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[icon]}"/></svg><span>${esc(text)}</span>`;
+    });
   }
 
   function switchStage(stage) {
@@ -1117,8 +1138,8 @@
       ${renderNodes(model.biliNodes, rBili, "bili")}
       ${renderNodes(model.tiebaNodes, rTieba, "tieba")}
       ${renderNodes(model.douyinNodes, rDouyin, "douyin")}
-      <text class="clock-center-time" x="${cx}" y="${cy - 3}">${esc(nowStr)}</text>
-      <text class="clock-center-state" x="${cx}" y="${cy + 16}">${esc(model.companionLabel)}</text>
+      <text class="clock-center-time" x="${cx}" y="${cy - 6}">${esc(nowStr)}</text>
+      <text class="clock-center-state" x="${cx}" y="${cy + 18}">${esc(model.companionLabel)}</text>
     </svg>
   `;
 
@@ -1210,7 +1231,7 @@
 
   function copyLinkButton(raw) {
     const url = publicLink(raw);
-    return url ? `<button type="button" class="copy-link" data-copy-url="${esc(url)}">复制链接</button>` : "";
+    return url ? `<button type="button" class="copy-link" title="复制原文链接" data-copy-url="${esc(url)}">复制链接</button>` : "";
   }
 
   async function copyLink(button) {
@@ -1274,8 +1295,17 @@
     const hint = !state.favoritesAvailable ? "收藏暂不可用" : active ? "取消收藏" : "加入我的收藏";
     return `<span class="library-actions${compact ? " is-compact" : ""}" data-lib-item="${esc(JSON.stringify(item))}">
     <button type="button" class="btn btn-ghost btn-sm lib-star" data-lib-star aria-pressed="${active}" aria-label="${esc(hint)}" title="${esc(hint)}" ${disabled ? "disabled" : ""}>${active ? "★" : "☆"}</button>
-    <button type="button" class="btn btn-ghost btn-sm lib-copy" data-lib-copy title="复制提示词，拿去和机器人再聊" aria-label="复制回聊提示词">${LIB_COPY_HTML}</button>
+    <button type="button" class="btn btn-ghost btn-sm lib-copy" data-lib-copy title="复制回聊提示词（含标题和可用摘要）" aria-label="复制回聊提示词">${LIB_COPY_HTML}</button>
   </span>`;
+  }
+
+  // 链接与复制按钮成对生成，渲染后把同一按钮放到本行收藏星标前。
+  function alignCopyLinks(container, selector) {
+    container.querySelectorAll(selector).forEach((row) => {
+      const button = row.querySelector(".copy-link");
+      const actions = row.querySelector(".library-actions");
+      if (button && actions && button.parentElement !== actions) actions.prepend(button);
+    });
   }
 
   function syncStars() {
@@ -1339,6 +1369,7 @@
       <p class="empty-title">还没有收藏内容</p>
       <p class="fav-empty-hint">点任意条目旁的 ☆，把想留存的看片笔记、帖子或简报收进这里。</p>
     </div>`;
+    alignCopyLinks($("favoriteList"), ".favorite-entry");
   }
 
   async function loadFavorites() {
@@ -1375,7 +1406,7 @@
           if (button.isConnected) {
             button.classList.remove("is-copied");
             button.innerHTML = LIB_COPY_HTML;
-            button.title = "复制提示词，拿去和机器人再聊";
+            button.title = "复制回聊提示词（含标题和可用摘要）";
           }
           delete button._copyTimer;
         }, 1500);
@@ -1437,14 +1468,14 @@
       <div class="ov-quota-cell">
         <div class="ov-quota-top">
           <span class="ov-quota-label">${esc(label)}</span>
-          <span class="ov-quota-val tnum">${known ? `${usedN}<span class="ov-quota-denom"> / ${limitN}</span>` : "—"}</span>
+          <span class="ov-quota-val tnum">${known ? `${usedN}<span class="ov-quota-denom"> / ${limitN}</span>` : metric(null)}</span>
         </div>
         <div class="meter-track" role="progressbar" aria-label="${esc(label)}" aria-valuenow="${usedN}" aria-valuemin="0" aria-valuemax="${Math.max(1, limitN)}" aria-valuetext="${esc(known ? `${usedN}/${limitN}` : "未知")}">
           <div class="meter-fill ${full ? "is-warn" : fillCls}" style="width:${pct}%"></div>
         </div>
         <div class="ov-quota-foot tnum">
           <span>${esc(remainTxt)}</span>
-          <span>${known ? `${pct}%` : "—"}</span>
+          <span>${known ? `${pct}%` : metric(null)}</span>
         </div>
       </div>
     `;
@@ -1535,7 +1566,7 @@
               .map(
                 (item, i) => `
                 <div class="brief-teaser">
-                  <span class="brief-rank tnum">${String(i + 1).padStart(2, "0")}</span>
+                  <span class="brief-rank tnum${i < 3 ? " is-top" : ""}">${String(i + 1).padStart(2, "0")}</span>
                   <button type="button" class="recent-title" data-jump-stage="brief" data-brief-rank="${i}" title="${esc(item.title)}">${esc(item.title)}</button>
                   ${savedActions("brief", item, true)}
                 </div>
@@ -1555,7 +1586,7 @@
       ["今日观看", num(d.today_watched) + " 条"],
       ["今日轮次", `${rounds}/${num(d.rounds_per_day)}`],
       ["累计观看", num(d.total_watched)],
-      ["成功分享", d.shared ?? "—"],
+      ["成功分享", d.shared],
     ];
 
     if (compact) {
@@ -1563,18 +1594,26 @@
       return `<span class="pulse-head">
         <span class="pulse-title-group">
           <strong class="pulse-title">抖音冲浪</strong>
-          <span class="pill ${statusTone}">${esc(d.status || "待命")}</span>
-          <span class="pill pill-muted">${esc(d.login || "待核实")}</span>
+          <span class="pill pill-xs ${statusTone}">${esc(d.status || "待命")}</span>
         </span>
-        <span class="section-meta tnum">${roundPct}% 每日轮次</span>
+        <span class="pill pill-xs pill-muted">${esc(d.login || "待核实")}</span>
       </span>
-      <span class="pulse-metrics tnum">${metrics.map(([label, value]) =>
-        `<span class="metric-cell"><span class="metric-val">${esc(value)}</span><span class="metric-lbl">${esc(label)}</span></span>`
+      <span class="ov-kpi-hero">
+        <span class="ov-kpi-primary">
+          <span class="ov-kpi-num tnum">${num(d.today_watched)}<span class="ov-kpi-denom">条</span></span>
+          <span class="ov-kpi-label">今日观看</span>
+        </span>
+        <span class="ov-meta-text tnum">${roundPct}% 每日轮次</span>
+      </span>
+      <span class="ov-kpi-meter">
+        <span class="meter-track" role="progressbar" aria-label="抖音今日轮次进度" aria-valuenow="${rounds}" aria-valuemin="0" aria-valuemax="${roundsMax}">
+          <span class="meter-fill st-fill-douyin" style="width:${roundPct}%"></span>
+        </span>
+      </span>
+      <span class="ov-kpi-substats tnum">${metrics.slice(1).map(([label, value]) =>
+        `<span class="ov-substat"><span class="ov-substat-val">${metric(value)}</span><span class="ov-substat-lbl">${esc(label)}</span></span>`
       ).join("")}</span>
-      <span class="meter-track" role="progressbar" aria-label="抖音今日轮次进度" aria-valuenow="${rounds}" aria-valuemin="0" aria-valuemax="${roundsMax}">
-        <span class="meter-fill st-fill-douyin" style="width:${roundPct}%"></span>
-      </span>
-      <span class="pulse-foot"><span>预计下轮 ${esc(d.next_at || "—")}</span><span>进入 →</span></span>`;
+      <span class="pulse-foot"><span class="ov-kpi-foot-note">预计下轮 ${metric(d.next_at)}</span><span>进入 →</span></span>`;
     }
 
     const statusTone = d.paused ? "pill-warn" : d.enabled ? "pill-douyin" : "pill-muted";
@@ -1586,11 +1625,11 @@
         <span class="pill pill-muted">${esc(d.login || "待核实")}</span>
       </div>
       <div class="st-dy-stats tnum">${metrics.map(([label, value]) =>
-        `<div class="st-dy-stat"><span class="st-dy-stat-val">${esc(value)}</span><span class="st-dy-stat-lbl">${esc(label)}</span></div>`
+        `<div class="st-dy-stat"><span class="st-dy-stat-val">${metric(value)}</span><span class="st-dy-stat-lbl">${esc(label)}</span></div>`
       ).join("")}</div>
     </div>
     <div class="st-dy-bar-foot tnum">
-      <span>预计下轮 ${esc(d.next_at || "—")} · 均分 ${esc(d.average_score ?? "—")}</span>
+      <span>预计下轮 ${metric(d.next_at)} · 均分 ${metric(d.average_score)}</span>
       <span>冲浪 ${d.enabled ? "开" : "关"} · 分享 ${d.share_enabled ? "开" : "关"} · QQ 卡片 ${d.qq_video_card ? "开" : "关"}</span>
     </div>`;
   }
@@ -1614,7 +1653,7 @@
 
       const scoreVal = r.score != null && Number.isFinite(Number(r.score)) ? Number(r.score) : null;
       const scoreTier = scoreVal != null ? (scoreVal >= 9 ? "is-top" : scoreVal >= 8 ? "is-high" : "") : "";
-      const scoreText = scoreVal != null ? `${scoreVal.toFixed(1)}` : "—";
+      const scoreText = scoreVal?.toFixed(1);
 
       const ev = Object.hasOwn(EVIDENCE_BADGE, r.evidence_level) ? EVIDENCE_BADGE[r.evidence_level] : null;
       const evHtml = ev
@@ -1651,16 +1690,19 @@
             ${metaText ? `<div class="watch-meta-line tnum">${esc(metaText)}</div>` : ""}
           </div>
           <div class="st-row-aside">
-            <span class="score-pill tnum ${scoreTier}">${esc(scoreText)}</span>
+            <span class="score-pill tnum ${scoreTier}">${metric(scoreText)}</span>
             ${evHtml}
             ${shareHtml}
+          </div>
+          <div class="dy-actions">
             ${savedActions("douyin", r, true)}
-            ${hasDetail ? `<button type="button" class="btn btn-ghost btn-icon st-expand-btn" data-ui-toggle-dy aria-expanded="true" aria-label="展开或收起详情"><span class="chevron" aria-hidden="true">▸</span></button>` : ""}
+            ${hasDetail ? `<button type="button" class="btn btn-ghost btn-icon st-expand-btn" data-ui-toggle-dy aria-expanded="true" aria-label="展开或收起详情"><span class="chevron" aria-hidden="true"></span></button>` : ""}
           </div>
         </div>
         ${hasDetail ? `<div class="watch-detail"><div class="notes-grid">${noteBlocks.join("")}</div></div>` : ""}
       </article>`;
     }).join("") || `<div class="empty-state is-compact">${history.length ? "没有匹配的短片，试试其他关键词或筛选条件。" : "暂无观看记录。可在设置中开启抖音冲浪，并按登录提示完成验证。"}</div>`;
+    alignCopyLinks($("dyHistory"), ".st-row-dy");
   }
 
   async function loadDouyin() {
@@ -1668,6 +1710,7 @@
     state.douyin = d;
     $("btnDyWindow").hidden = !d.desktop_available;
     $("dySummary").innerHTML = d.available ? douyinSummary(d, false) : "";
+    markZeroCounts($("dySummary"), ".st-dy-stat-val");
     $("dySummary").hidden = !d.available;
 
     const alertEl = $("dyAlert");
@@ -1694,19 +1737,20 @@
     }
 
     const profileMap = {
-      ready: { text: "已找到登录资料", cls: "pill-ok" },
+      ready: { text: "已找到登录资料", cls: "pill-muted" },
       missing: { text: "首次登录", cls: "pill-muted" },
       incomplete: { text: "待完成扫码", cls: "pill-warn" },
     };
-    const prof = profileMap[d.profile_status] || { text: "待验证", cls: "pill-muted" };
+    const prof = d.login === "已登录" && d.profile_status !== "ready" ? { text: "已登录", cls: "pill-muted" } : profileMap[d.profile_status] || { text: "待验证", cls: "pill-muted" };
     const profileEl = $("dyProfile");
     profileEl.textContent = prof.text;
     profileEl.className = `pill ${prof.cls}`;
 
     const guideEl = $("dyGuide");
-    const isReady = d.profile_status === "ready";
+    const isReady = d.profile_status === "ready" || d.login === "已登录";
     const isPaused = Boolean(d.available && d.paused);
     guideEl.classList.toggle("is-ready", isReady);
+    $("btnDyQr").classList.toggle("btn-primary", !isReady);
     guideEl.classList.toggle("is-paused", isPaused);
 
     const hintEl = $("dyGuideHint");
@@ -1714,6 +1758,8 @@
       ? `暂停原因：${d.pause_reason || "触发登录或风控校验，完成后可点击右侧按钮恢复。"}`
       : !isReady ? "扫码后登录资料仅保存在本机。" : d.pause_reason || (d.enabled ? "登录资料已就绪，按计划自动冲浪。资料仅保存在本机。" : "定时冲浪已关闭，可在分享设置里开启。");
     hintEl.classList.toggle("st-warn-text", isPaused);
+    profileEl.title = hintEl.textContent;
+    guideEl.classList.toggle("is-compact", isReady && !isPaused && !d.pause_reason);
 
     $("btnDyUnpause").hidden = !isPaused;
     renderDouyinHistory();
@@ -1810,7 +1856,7 @@
     const tbToday = tb.today || {};
     const tbPub = num(tbToday.verified_public);
     const tbShad = num(tbToday.shadowbanned);
-    const tbRate = tbPub + tbShad > 0 ? `${Math.round((tbPub / (tbPub + tbShad)) * 100)}%` : "—";
+    const tbRate = tbPub + tbShad > 0 ? `${Math.round((tbPub / (tbPub + tbShad)) * 100)}%` : null;
     const tbReplies = num(tbToday.replies);
     const tbReplyLimit = num(tbToday.reply_limit, 25);
     const tbPct = tbReplyLimit > 0 ? clamp(Math.round((tbReplies / tbReplyLimit) * 100), 0, 100) : 0;
@@ -1844,7 +1890,7 @@
     </div>
     <div class="ov-kpi-substats tnum">
       <div class="ov-substat"><span class="ov-substat-val">${num(tbToday.reads)}</span><span class="ov-substat-lbl">浏览帖子</span></div>
-      <div class="ov-substat"><span class="ov-substat-val">${tbRate}</span><span class="ov-substat-lbl">公开可见率</span></div>
+      <div class="ov-substat"><span class="ov-substat-val">${metric(tbRate)}</span><span class="ov-substat-lbl">公开可见率</span></div>
       <div class="ov-substat"><span class="ov-substat-val">${num(tbToday.signs)}</span><span class="ov-substat-lbl">今日签到</span></div>
     </div>
     <div class="pulse-foot">
@@ -1879,13 +1925,9 @@
         <div class="ov-kpi-num tnum">${mediaTotal}<span class="ov-kpi-denom">次</span></div>
         <div class="ov-kpi-label">今日媒体解析</div>
       </div>
-      <span class="ov-meta-text mono">${esc(media.visual_provider_id || "自动选择")}</span>
+      <span class="ov-meta-text tnum">重看缓存 ${cacheUsed} / ${cacheCap}</span>
     </div>
     <div class="ov-kpi-meter">
-      <div class="ov-kpi-meter-row tnum">
-        <span>重看缓存</span>
-        <span>${cacheUsed} / ${cacheCap}</span>
-      </div>
       <div class="meter-track" role="progressbar" aria-label="重看缓存占用" aria-valuenow="${cacheUsed}" aria-valuemin="0" aria-valuemax="${Math.max(1, cacheCap)}">
         <div class="meter-fill is-media" style="width:${cachePct}%"></div>
       </div>
@@ -1896,13 +1938,14 @@
       <div class="ov-substat"><span class="ov-substat-val">${num(tc.image_doc)}</span><span class="ov-substat-lbl">长图文档</span></div>
     </div>
     <div class="pulse-foot">
-      <span class="ov-kpi-foot-note" title="图文 ${num(tc.media)} 次 · 转写 ${esc(sttLabel)} · 必剪${media.enable_bcut ? "开启" : "关闭"}">图文 ${num(tc.media)} · 转写 ${esc(sttLabel)} · 必剪${media.enable_bcut ? "开" : "关"}</span>
+      <span class="ov-kpi-foot-note" title="视觉模型 ${esc(media.visual_provider_id || "自动选择")} · 图文 ${num(tc.media)} 次 · 转写 ${esc(sttLabel)} · 必剪${media.enable_bcut ? "开启" : "关闭"}">图文 ${num(tc.media)} · 转写 ${esc(sttLabel)} · 必剪${media.enable_bcut ? "开" : "关"}</span>
       <div class="pulse-actions">
         <button class="btn btn-ghost btn-sm" type="button" data-jump-stage="media">查看诊断 →</button>
       </div>
     </div>
   `;
 
+    markZeroCounts($("stageOverview"), ".ov-kpi-num, .ov-substat-val");
     renderOverviewRecent();
   }
 
@@ -1923,7 +1966,7 @@
                 ${
                   pic
                     ? `<img src="${esc(pic)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-cover-fallback="1" />`
-                    : '<span class="ov-thumb-ph">B站</span>'
+                    : '<span class="watch-cover-ph" aria-hidden="true"></span>'
                 }
               </div>
               <div class="recent-body">
@@ -1999,6 +2042,12 @@
     `;
   }
 
+  function markZeroCounts(root, selector) {
+    root.querySelectorAll(selector).forEach(el => {
+      el.classList.toggle("is-zero", /^0(?:\s|\/|$)/.test(el.firstChild?.textContent.trim() || ""));
+    });
+  }
+
   function renderBiliSubnav() {
     document.querySelectorAll("[data-bili-tab]").forEach((btn) => {
       const active = btn.dataset.biliTab === state.biliTab;
@@ -2021,6 +2070,7 @@
     $("cntVerify").textContent = String(
       (state.verifyPm.verifications?.length || 0) + (state.verifyPm.pms?.length || 0)
     );
+    markZeroCounts($("stageBili"), ".count-tag");
   }
 
   function renderWatchPager() {
@@ -2107,7 +2157,7 @@
                 <div class="bvid-interact-item">
                   <div class="bvid-interact-head">
                     <span class="pill pill-xs ${cls}">检查可见性 · ${esc(v.status_cn || "待检查可见性")}</span>
-                    <span class="section-meta tnum">90s：${esc(v.check_90s || "—")} · 10m：${esc(v.check_10m || "—")} · ${esc(v.time_str || "")}</span>
+                    <span class="section-meta tnum">90s：${metric(v.check_90s)} · 10m：${metric(v.check_10m)} · ${esc(v.time_str || "")}</span>
                   </div>
                   ${v.comment_text && !bvidActions.some((a) => a.text === v.comment_text) ? `<div class="bvid-interact-text">${esc(v.comment_text)}</div>` : ""}
                 </div>
@@ -2131,7 +2181,7 @@
                 <div class="watch-cover">
                   ${pic
                     ? `<img src="${esc(pic)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-cover-fallback="1" />`
-                    : `<div class="watch-cover-ph"><span>B站</span></div>`}
+                    : `<div class="watch-cover-ph" aria-hidden="true"></div>`}
                 </div>
                 <div class="watch-main-col">
                   <div class="watch-title-line">
@@ -2140,16 +2190,16 @@
                   <div class="watch-meta-line tnum">
                     ${row.author ? `<span>${esc(row.author)}</span>` : ""}
                     ${row.tname ? `<span>· ${esc(row.tname)}</span>` : ""}
-                    <span>${row.author || row.tname ? "· " : ""}${esc(row.time_str || "--")}</span>
+                    <span>${row.author || row.tname ? "· " : ""}${metric(row.time_str)}</span>
                   </div>
                 </div>
                 <span class="cell-preview" title="${esc(row.my_reaction || row.objective_fact || "")}">${esc(row.my_reaction || row.objective_fact || "")}</span>
                 <span class="st-row-aside">
-                  ${scoreText ? `<span class="score-pill tnum ${scoreTier}">${esc(scoreText)}</span>` : ""}
+                  ${scoreText ? `<span class="score-pill tnum ${scoreTier}">${metric(scoreText)}</span>` : ""}
                   <span class="ev-badge ${ev.cls}">${esc(ev.text)}</span>
                   ${marks || verifyPill ? `<span class="cell-marks">${marks}${verifyPill}</span>` : ""}
                 </span>
-                <span class="chevron" aria-hidden="true">▸</span>
+                <span class="chevron" aria-hidden="true"></span>
               </button>
               ${savedActions("bilibili", row, true)}
             </div>
@@ -2184,6 +2234,7 @@
 
     if (append) container.insertAdjacentHTML("beforeend", html);
     else container.innerHTML = html;
+    alignCopyLinks(container, ".watch-entry");
   }
 
   function renderWatchlist() {
@@ -2318,7 +2369,7 @@
                 <div class="flat-copy">
                   <div class="flat-title">${esc(row.comment_text || row.title || row.bvid)}</div>
                   <div class="flat-sub">
-                    ${esc(row.title || row.bvid)} · 90s：${esc(row.check_90s || "—")} · 10m：${esc(row.check_10m || "—")}
+                    ${esc(row.title || row.bvid)} · 90s：${metric(row.check_90s)} · 10m：${metric(row.check_10m)}
                   </div>
                 </div>
               </div>
@@ -2424,20 +2475,25 @@
         pills.push(`<span class="bar-chip">${esc(normalizeBarName(b.name))}${lvl ? ` <span>${esc(lvl)} ${esc(b.level_name || "")}</span>` : ""}${xp}</span>`);
       });
     } else if (Array.isArray(tb.schedule?.bars) && tb.schedule.bars.length) {
-      pills.push(`<span class="pill">常驻：${esc(tb.schedule.bars.map(normalizeBarName).join("、"))}</span>`);
+      const bars = tb.schedule.bars.map(normalizeBarName);
+      const preview = bars.slice(0, 2).join("、");
+      const label = preview.length > 16 ? `常驻 ${bars.length} 吧`
+        : `常驻：${preview}${bars.length > 2 ? ` 等 ${bars.length} 吧` : ""}`;
+      pills.push(`<span class="pill" title="${esc(bars.join("、"))}">${esc(label)}</span>`);
     }
     $("tiebaAccountPills").innerHTML = pills.join("");
 
     const today = tb.today || {};
     const pub = num(today.verified_public);
     const shad = num(today.shadowbanned);
-    const rate = pub + shad > 0 ? `${Math.round((pub / (pub + shad)) * 100)}%` : "--";
+    const rate = pub + shad > 0 ? `${Math.round((pub / (pub + shad)) * 100)}%` : null;
     $("tiebaTodayCompact").innerHTML = `
       <span>签到 <strong>${num(today.signs)}</strong></span>
       <span>读帖 <strong>${num(today.reads)}</strong></span>
-      <span>公开率 <strong>${rate}</strong></span>
+      <span>公开率 <strong>${metric(rate)}</strong></span>
       <span>模型 <strong>${num(today.model_calls)}/${num(today.model_limit, 240)}</strong></span>
     `;
+    markZeroCounts($("tiebaTodayCompact"), "strong");
 
     renderTiebaBreaker();
   }
@@ -2499,6 +2555,7 @@
     $("cntTiebaDigests").textContent = String(state.tiebaDigests.length);
     $("cntTiebaGallery").textContent = String(state.tiebaGallery.length + state.tiebaPeers.length);
     $("cntTiebaBars").textContent = String(getMergedTiebaBarRules().length);
+    markZeroCounts($("stageTieba"), ".count-tag");
   }
 
   function tiebaEntryKind(item) {
@@ -2647,6 +2704,7 @@
         <span class="tnum st-filter-cnt">${flatPool.filter((e) => matchTiebaEntryFilter(e, id)).length}</span>
       </button>
     `).join("");
+    markZeroCounts($("tiebaFilterPills"), ".st-filter-cnt");
 
     const container = $("listTiebaThreads");
     const pager = $("tiebaThreadsPager");
@@ -2733,6 +2791,7 @@
           .join("");
       }
 
+      alignCopyLinks(container, ".thread-card-head");
       pager.hidden = !state.tiebaThreads.length;
       $("tiebaThreadsPagerMeta").textContent = `已加载 ${state.tiebaThreads.length} 个帖子（当前匹配 ${filteredThreads.length} 帖）`;
       $("btnMoreTiebaThreads").hidden = !state.hasMoreTiebaThreads;
@@ -2778,7 +2837,7 @@
           return `
             <section class="day-group">
               <button class="day-group-head" type="button" data-tb-day="${esc(day)}" aria-expanded="${open ? "true" : "false"}">
-                <span class="day-group-arrow" aria-hidden="true">▸</span>
+                <span class="day-group-arrow" aria-hidden="true"></span>
                 <strong>${esc(label)}</strong>
                 <span class="section-meta tnum">共 ${items.length} 条</span>
                 <span class="day-group-stats tnum">${abnormal ? `<span class="st-danger-text">异常 ${abnormal}</span>` : ""}</span>
@@ -2792,6 +2851,7 @@
         .join("");
     }
 
+    alignCopyLinks(container, ".floor-head");
     pager.hidden = !state.tiebaActions.length;
     $("tiebaThreadsPagerMeta").textContent = `已加载 ${state.tiebaActions.length} 条记录（当前匹配 ${filteredActions.length} 条）`;
     $("btnMoreTiebaThreads").hidden = !state.tiebaActionsHasMore;
@@ -2856,6 +2916,7 @@
         .join("");
     }
 
+    alignCopyLinks(box, ".digest-head");
     const pager = $("tiebaDigestsPager");
     pager.hidden = !state.tiebaDigests.length;
     $("tiebaDigestsPagerMeta").textContent = `已加载 ${state.tiebaDigests.length} 条见闻`;
@@ -2985,13 +3046,13 @@
           ${state.tiebaQuickBarsDraft.length
             ? state.tiebaQuickBarsDraft
                 .map(
-                  (b, idx) => `<span class="tag-chip">${esc(normalizeBarName(b))}<button type="button" data-quick-bar-del="${idx}" aria-label="移除 ${esc(b)}">×</button></span>`
+                  (b, idx) => `<span class="tag-chip" title="${esc(normalizeBarName(b))}"><span>${esc(normalizeBarName(b))}</span><button type="button" data-quick-bar-del="${idx}" aria-label="移除 ${esc(b)}">×</button></span>`
                 )
                 .join("")
             : `<span class="s-hint">暂未配置常驻贴吧</span>`}
         </div>
         <div class="chip-input-row">
-          <input id="inpQuickBarAdd" class="field-input" type="text" placeholder="输入贴吧名（如 摄影），回车添加" />
+          <input id="inpQuickBarAdd" class="field-input" type="text" placeholder="输入吧名，回车添加" />
           <button id="btnQuickBarAdd" class="btn btn-sm" type="button">添加贴吧</button>
         </div>
       </div>
@@ -3042,7 +3103,7 @@
                 <span>主人补充规矩</span>
                 <span class="pill pill-xs pill-warn" data-rule-dirty="${esc(bar)}" ${isDirty ? "" : "hidden"}>未保存</span>
               </div>
-              <textarea class="field-textarea st-rule-textarea" data-rule-custom="${esc(bar)}" placeholder="补充该吧禁区或发言偏好（仅对本吧生效）">${esc(draftCustom)}</textarea>
+              <textarea class="field-textarea st-rule-textarea" data-rule-custom="${esc(bar)}" placeholder="补充本吧发言偏好">${esc(draftCustom)}</textarea>
             </div>
             <div class="rule-card-foot">
               <span class="s-hint">发帖与回帖前自动注入自检</span>
@@ -3168,7 +3229,10 @@
             </div>
             <p class="card-sub">按当前配置与已挂载能力展示，受会话权限约束；海外站点按需优先经代理调用，连通性不预检。</p>
           </div>
-          <button class="btn btn-ghost btn-sm" type="button" data-open-settings="platforms">去调整开关 →</button>
+          <div class="st-head-actions">
+            <button class="btn btn-sm" type="button" data-ui-feed-jump aria-controls="listMediaFeeds">解析流水 ↓</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-open-settings="platforms">去调整开关 →</button>
+          </div>
         </div>
         ${matrixBody}
         <div class="md-today-strip tnum">
@@ -3316,7 +3380,7 @@
       const s = String(raw || "").trim();
       const m = /^(\d{4}-\d{2}-\d{2}|\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)$/.exec(s);
       if (m) return { day: m[1], clock: m[2] };
-      return { day: "", clock: s || "--" };
+      return { day: "", clock: s === "--" ? "" : s };
     };
 
     const formatDayHeading = (day) => {
@@ -3366,7 +3430,7 @@
           .map(({ r, clock }) => {
             const dotCls = statusTone(r.status);
             const platCls = platformPill(r.platform);
-            const duration = Number.isFinite(r.ms) ? `${(r.ms / 1000).toFixed(1)}s` : "--";
+            const duration = Number.isFinite(r.ms) ? `${(r.ms / 1000).toFixed(1)}s` : "";
             return `
               <div class="md-tl-row">
                 <span class="md-tl-time mono tnum">${esc(clock)}</span>
@@ -3384,8 +3448,8 @@
                   </div>
                 </div>
                 <div class="md-tl-status tnum">
-                  <span class="md-tl-ms mono">${esc(duration)}</span>
-                  <span class="md-tl-state"><i class="dot ${dotCls}" aria-hidden="true"></i><span>${esc(r.status || "未知")}</span></span>
+                  ${duration ? `<span class="md-tl-ms mono">${esc(duration)}</span>` : ""}
+                  ${r.status && r.status !== "--" ? `<span class="md-tl-state"><i class="dot ${dotCls}" aria-hidden="true"></i><span>${esc(r.status)}</span></span>` : ""}
                 </div>
               </div>
             `;
@@ -3394,6 +3458,7 @@
         return dayHeader + dayRows;
       })
       .join("");
+    alignCopyLinks(feedBox, ".md-tl-sub");
   }
 
   /* ───────────────────── 热榜简报 ───────────────────── */
@@ -3426,7 +3491,7 @@
         <strong class="bf-health-name">${esc(row.name)}</strong>
         ${row.status !== "ok" ? `<span class="health-state">${label}</span>` : ""}
         <span class="health-data">
-          <span class="bf-health-latency mono tnum">${esc(latency)}</span>
+          <span class="bf-health-latency mono tnum">${metric(latency)}</span>
           <span class="bf-health-sep" aria-hidden="true">·</span>
           <span class="bf-health-count tnum">${esc(countTxt)}</span>
         </span>
@@ -3457,6 +3522,7 @@
         <span class="bf-dy-title">${row.url ? `<a href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">${esc(row.title)} ↗</a>${copyLinkButton(row.url)}` : esc(row.title)}</span>
         ${savedActions("brief", { ...row, source: "抖音热榜" }, true)}
       </li>`).join("")}</ol>` : emptyHtml}`;
+    alignCopyLinks($("dyHot"), ".bf-dy-item");
   }
 
   function renderBriefItems(data) {
@@ -3485,13 +3551,13 @@
         <summary>
           <span class="brief-rank tnum${i < 3 ? " is-top" : ""}">${rank}</span>
           <span class="watch-main-col bf-story-main">
-            <strong class="brief-title">${esc(item.title)}</strong>
+            <strong class="brief-title" title="${esc(item.title)}">${esc(item.title)}</strong>
             <span class="watch-meta-line bf-story-meta">
               <span class="bf-story-source">${esc(item.source || "热榜简报")}</span>
               ${item.category ? `<span class="bf-meta-dot" aria-hidden="true">·</span><span class="pill pill-xs pill-brief">${esc(item.category)}</span>` : ""}
             </span>
           </span>
-          <span class="chevron" aria-hidden="true">▸</span>
+          <span class="chevron" aria-hidden="true"></span>
         </summary>
         <div class="watch-detail">
           <div class="note-box">
@@ -3507,6 +3573,7 @@
         </div>
       </details>`;
     }).join("");
+    alignCopyLinks(listEl, ".bf-story-foot");
   }
 
   async function loadBriefDay(date) {
@@ -3623,7 +3690,7 @@
         <input type="text" class="input-inline bf-rss-name" maxlength="64" data-rss-field="name" aria-label="订阅 ${i + 1} 名称"
                placeholder="订阅名称" value="${esc(source.name)}" autocomplete="off" />
         <input type="url" class="input-inline mono bf-rss-url" maxlength="2048" data-rss-field="url" aria-label="订阅 ${i + 1} 地址"
-               placeholder="公开 RSS 或 Atom 网址" value="${esc(source.url)}" autocomplete="off" spellcheck="false" />
+               placeholder="RSS/Atom 地址" value="${esc(source.url)}" autocomplete="off" spellcheck="false" />
         <div class="bf-rss-row-actions">
           <button type="button" class="btn btn-ghost btn-sm" data-rss-test>试抓前 3 条</button>
           <button type="button" class="btn btn-sm btn-danger-ghost" data-rss-remove aria-label="移除第 ${i + 1} 个订阅">移除</button>
@@ -3661,9 +3728,10 @@
         </div>
         <ol class="bf-preview-list">${rows.map((item, idx) => {
           const link = publicLink(item.url);
+          const title = esc(item.title).replace(/\s+·\s+/g, "\u00a0·\u00a0");
           const titleHtml = link
-            ? `<a class="bf-preview-title" href="${esc(link)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(item.title)} ↗</a>${copyLinkButton(link)}`
-            : `<span class="bf-preview-title">${esc(item.title)}</span>`;
+            ? `<a class="bf-preview-title" href="${esc(link)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${title} ↗</a>${copyLinkButton(link)}`
+            : `<span class="bf-preview-title">${title}</span>`;
           const snippetHtml = item.summary
             ? `<span class="bf-preview-snippet">${esc(item.summary)}</span>`
             : "";
@@ -3767,6 +3835,7 @@
   }
 
   function renderProviderCombo(scope, field, value, list, emptyLabel, placeholder) {
+    value = value || "";
     const known = list.some((i) => i.id === value);
     const selVal = value === "" ? "" : known ? value : "__custom__";
     const opts = [
@@ -3776,8 +3845,10 @@
     ].join("");
     return `
       <div class="provider-combo">
-        <select class="field-select w-md" data-prov-select="${scope}.${field}" aria-label="${esc(emptyLabel)}">${opts}</select>
-        <input class="field-input w-md mono" type="text" data-bind="${scope}.${field}" value="${esc(value || "")}" placeholder="${esc(placeholder)}" />
+        <select class="field-select w-md" data-prov-select="${scope}.${field}" aria-label="${esc(emptyLabel)}">
+          <button type="button"><selectedcontent></selectedcontent></button>${opts}
+        </select>
+        <input class="field-input w-md mono" type="text" aria-label="自定义模型 ID" ${selVal === "__custom__" ? "" : "hidden"} data-bind="${scope}.${field}" value="${esc(value || "")}" placeholder="${esc(placeholder)}" />
       </div>
     `;
   }
@@ -3795,7 +3866,7 @@
     const chips = (items || [])
       .map(
         (item, idx) =>
-          `<span class="tag-chip">${esc(item)}<button type="button" data-chip-del="${scope}.${field}" data-idx="${idx}" aria-label="删除 ${esc(item)}">×</button></span>`
+          `<span class="tag-chip" title="${esc(item)}"><span>${esc(item)}</span><button type="button" data-chip-del="${scope}.${field}" data-idx="${idx}" aria-label="删除 ${esc(item)}">×</button></span>`
       )
       .join("");
     return `
@@ -3868,12 +3939,12 @@
               </div>
               <div class="inline-params">
                 ${s.schedule_mode !== "manual"
-                  ? `<label class="param-pair">每日轮数 <input class="field-input" type="number" min="1" max="8" data-bind-int="surf.rounds_per_day" value="${esc(s.rounds_per_day)}" /> 轮</label>
-                     <label class="param-pair">最小间隔 <input class="field-input" type="number" min="1" max="720" data-bind-int="surf.min_gap_minutes" value="${esc(s.min_gap_minutes)}" /> 分</label>`
-                  : `<label class="param-pair set-param-wide">固定时间点 <input class="field-input w-wide-left mono" type="text" data-bind="surf.manual_times" value="${esc(s.manual_times)}" placeholder="09:30, 14:00, 20:00" /></label>`}
-                <label class="param-pair">单轮上限 <input class="field-input" type="number" min="1" max="15" data-bind-int="surf.per_round_limit" value="${esc(s.per_round_limit)}" /> 部</label>
-                <label class="param-pair">热门入池 <input class="field-input" type="number" min="4" max="6" data-bind-int="surf.popular_max_candidates" value="${esc(s.popular_max_candidates)}" /> 部</label>
-                <label class="param-pair">全天上限 <input class="field-input" type="number" min="1" max="120" data-bind-int="surf.daily_watch_limit" value="${esc(s.daily_watch_limit)}" /> 部</label>
+                  ? `<label class="param-pair">每日轮数（轮）<input class="field-input" type="number" min="1" max="8" data-bind-int="surf.rounds_per_day" value="${esc(s.rounds_per_day)}" /></label>
+                     <label class="param-pair">最小间隔（分）<input class="field-input" type="number" min="1" max="720" data-bind-int="surf.min_gap_minutes" value="${esc(s.min_gap_minutes)}" /></label>`
+                  : `<label class="param-pair set-param-wide">固定时间点<input class="field-input w-wide-left mono" type="text" data-bind="surf.manual_times" value="${esc(s.manual_times)}" placeholder="如 09:30" /></label>`}
+                <label class="param-pair">单轮上限（部）<input class="field-input" type="number" min="1" max="15" data-bind-int="surf.per_round_limit" value="${esc(s.per_round_limit)}" /></label>
+                <label class="param-pair">热门入池（部）<input class="field-input" type="number" min="4" max="6" data-bind-int="surf.popular_max_candidates" value="${esc(s.popular_max_candidates)}" /></label>
+                <label class="param-pair">全天上限（部）<input class="field-input" type="number" min="1" max="120" data-bind-int="surf.daily_watch_limit" value="${esc(s.daily_watch_limit)}" /></label>
               </div>
             </div>
 
@@ -3883,9 +3954,8 @@
                 <div class="s-hint">${biliLinked ? "当前跟随陪伴作息。切换到自定义时间后可编辑。" : "允许跨过午夜。静默时段内暂停定时浏览与主动分享。"}</div>
               </div>
               <div class="s-ctrl inline-params">
-                <input class="field-input w-time" type="time" data-bind="surf.sleep_start" value="${esc(s.sleep_start)}" ${biliLinked ? "disabled" : ""} />
-                <span>至</span>
-                <input class="field-input w-time" type="time" data-bind="surf.sleep_end" value="${esc(s.sleep_end)}" ${biliLinked ? "disabled" : ""} />
+                <label class="param-pair">开始时间<input class="field-input w-time" type="time" data-bind="surf.sleep_start" value="${esc(s.sleep_start)}" ${biliLinked ? "disabled" : ""} /></label>
+                <label class="param-pair">结束时间<input class="field-input w-time" type="time" data-bind="surf.sleep_end" value="${esc(s.sleep_end)}" ${biliLinked ? "disabled" : ""} /></label>
               </div>
             </div>
 
@@ -3919,12 +3989,12 @@
               </div>
               <div class="inline-params">
                 ${t.schedule_mode !== "fixed"
-                  ? `<label class="param-pair">最少轮数 <input class="field-input" type="number" min="1" max="24" data-bind-int="tieba.DAILY_ROUNDS_MIN" value="${esc(t.DAILY_ROUNDS_MIN)}" /> 轮</label>
-                     <label class="param-pair">最多轮数 <input class="field-input" type="number" min="1" max="24" data-bind-int="tieba.DAILY_ROUNDS_MAX" value="${esc(t.DAILY_ROUNDS_MAX)}" /> 轮</label>
-                     <label class="param-pair">最小间隔 <input class="field-input" type="number" min="1" max="720" data-bind-int="tieba.MIN_ROUND_GAP_MINUTES" value="${esc(t.MIN_ROUND_GAP_MINUTES)}" /> 分</label>`
+                  ? `<label class="param-pair">最少轮数（轮）<input class="field-input" type="number" min="1" max="24" data-bind-int="tieba.DAILY_ROUNDS_MIN" value="${esc(t.DAILY_ROUNDS_MIN)}" /></label>
+                     <label class="param-pair">最多轮数（轮）<input class="field-input" type="number" min="1" max="24" data-bind-int="tieba.DAILY_ROUNDS_MAX" value="${esc(t.DAILY_ROUNDS_MAX)}" /></label>
+                     <label class="param-pair">最小间隔（分）<input class="field-input" type="number" min="1" max="720" data-bind-int="tieba.MIN_ROUND_GAP_MINUTES" value="${esc(t.MIN_ROUND_GAP_MINUTES)}" /></label>`
                   : ""}
-                <label class="param-pair">检查新消息间隔 <input class="field-input" type="number" min="1" max="1440" data-bind-int="tieba.NOTICE_POLL_MINUTES" value="${esc(t.NOTICE_POLL_MINUTES)}" /> 分</label>
-                <label class="param-pair">互动暂停 <input class="field-input" type="number" min="1" max="719" data-bind-int="tieba.BREAKER_MINUTES" value="${esc(t.BREAKER_MINUTES)}" /> 分</label>
+                <label class="param-pair">检查新消息间隔（分）<input class="field-input" type="number" min="1" max="1440" data-bind-int="tieba.NOTICE_POLL_MINUTES" value="${esc(t.NOTICE_POLL_MINUTES)}" /></label>
+                <label class="param-pair">互动暂停（分）<input class="field-input" type="number" min="1" max="719" data-bind-int="tieba.BREAKER_MINUTES" value="${esc(t.BREAKER_MINUTES)}" /></label>
               </div>
               ${t.schedule_mode === "fixed"
                 ? `<div class="set-subblock">
@@ -3950,9 +4020,8 @@
                 <div class="s-hint">${tiebaLinked ? "当前跟随陪伴作息。切换到自定义时间后可编辑。" : "休眠时段内暂停定时逛吧与主动推荐。"}</div>
               </div>
               <div class="s-ctrl inline-params">
-                <input class="field-input w-time" type="time" data-bind="tieba.SLEEP_START" value="${esc(t.SLEEP_START)}" ${tiebaLinked ? "disabled" : ""} />
-                <span>至</span>
-                <input class="field-input w-time" type="time" data-bind="tieba.SLEEP_END" value="${esc(t.SLEEP_END)}" ${tiebaLinked ? "disabled" : ""} />
+                <label class="param-pair">开始时间<input class="field-input w-time" type="time" data-bind="tieba.SLEEP_START" value="${esc(t.SLEEP_START)}" ${tiebaLinked ? "disabled" : ""} /></label>
+                <label class="param-pair">结束时间<input class="field-input w-time" type="time" data-bind="tieba.SLEEP_END" value="${esc(t.SLEEP_END)}" ${tiebaLinked ? "disabled" : ""} /></label>
               </div>
             </div>
           </div>
@@ -3994,7 +4063,7 @@
                   <div class="s-label">自定义人设</div>
                   <span id="personaPromptCount" class="section-meta tnum">${num(pp.custom_prompt.length)} / 2000</span>
                 </div>
-                <textarea class="field-textarea" maxlength="2000" data-bind="public_persona.custom_prompt" placeholder="填写公开发言的语气和性格">${esc(pp.custom_prompt)}</textarea>
+                <textarea class="field-textarea" maxlength="2000" data-bind="public_persona.custom_prompt" placeholder="公开发言语气和性格">${esc(pp.custom_prompt)}</textarea>
               </div>` : ""}
           </div>
         </section>
@@ -4011,7 +4080,7 @@
                 <div class="s-hint">留空时先使用宿主的图片描述模型，再尝试当前会话或默认模型。纯文本模型使用字幕或正文。</div>
               </div>
               <div class="s-ctrl">
-                ${renderProviderCombo("media", "video_visual_provider_id", m.video_visual_provider_id, state.providers.chat, "自动选择", "留空自动或填模型 ID")}
+                ${renderProviderCombo("media", "video_visual_provider_id", m.video_visual_provider_id, state.providers.chat, "自动选择", "自定义模型 ID")}
               </div>
             </div>
 
@@ -4041,8 +4110,8 @@
                 <div class="s-hint">短片优先用 AstrBot 的转写服务；启用必剪后，长片优先用必剪。</div>
               </div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">短片时长上限 <input class="field-input" type="number" min="10" max="300" data-bind-int="media.short_video_threshold_sec" value="${esc(m.short_video_threshold_sec)}" /> 秒</label>
-                <label class="param-pair">画面分析超时 <input class="field-input" type="number" min="10" max="150" data-bind-int="media.storyboard_timeout_sec" value="${esc(m.storyboard_timeout_sec)}" /> 秒</label>
+                <label class="param-pair">短片时长上限（秒）<input class="field-input" type="number" min="10" max="300" data-bind-int="media.short_video_threshold_sec" value="${esc(m.short_video_threshold_sec)}" /></label>
+                <label class="param-pair">画面分析超时（秒）<input class="field-input" type="number" min="10" max="150" data-bind-int="media.storyboard_timeout_sec" value="${esc(m.storyboard_timeout_sec)}" /></label>
               </div>
             </div>
           </div>
@@ -4148,8 +4217,8 @@
               </div>
               <div class="inline-params">
                 <input class="field-input w-model mono" type="text" data-bind="tieba.IMAGE_GEN_PROVIDER_ID" value="${esc(t.IMAGE_GEN_PROVIDER_ID)}" placeholder="绘图模型 ID" />
-                <label class="param-pair">日插画上限 <input class="field-input" type="number" min="0" max="100" data-bind-int="tieba.DAILY_DRAW_LIMIT" value="${esc(t.DAILY_DRAW_LIMIT)}" /> 张</label>
-                <label class="param-pair">日表情包上限 <input class="field-input" type="number" min="0" max="100" data-bind-int="tieba.DAILY_MEME_LIMIT" value="${esc(t.DAILY_MEME_LIMIT)}" /> 张</label>
+                <label class="param-pair">日插画上限（张）<input class="field-input" type="number" min="0" max="100" data-bind-int="tieba.DAILY_DRAW_LIMIT" value="${esc(t.DAILY_DRAW_LIMIT)}" /></label>
+                <label class="param-pair">日表情包上限（张）<input class="field-input" type="number" min="0" max="100" data-bind-int="tieba.DAILY_MEME_LIMIT" value="${esc(t.DAILY_MEME_LIMIT)}" /></label>
               </div>
             </div>
 
@@ -4159,7 +4228,7 @@
                 <div class="s-hint">用于查找相似的帖子摘要，减少重复记录。</div>
               </div>
               <div class="s-ctrl">
-                <input class="field-input w-model mono" type="text" data-bind="tieba.EMBEDDING_PROVIDER_ID" value="${esc(t.EMBEDDING_PROVIDER_ID)}" placeholder="Embedding 模型 ID" />
+                <input class="field-input w-model mono" type="text" data-bind="tieba.EMBEDDING_PROVIDER_ID" value="${esc(t.EMBEDDING_PROVIDER_ID)}" placeholder="向量模型 ID" />
               </div>
             </div>
           </div>
@@ -4206,8 +4275,8 @@
                 ).join("")}
               </div>
               <div class="inline-params">
-                <label class="param-pair">最大抽帧 <input class="field-input" type="number" min="4" max="12" data-bind-int="surf.frame_limit" value="${esc(s.frame_limit)}" /> 格</label>
-                <label class="param-pair">单部最长 <input class="field-input" type="number" min="1" max="240" data-bind-int="surf.max_duration_minutes" value="${esc(s.max_duration_minutes)}" /> 分</label>
+                <label class="param-pair">最大抽帧（格）<input class="field-input" type="number" min="4" max="12" data-bind-int="surf.frame_limit" value="${esc(s.frame_limit)}" /></label>
+                <label class="param-pair">单部最长（分）<input class="field-input" type="number" min="1" max="240" data-bind-int="surf.max_duration_minutes" value="${esc(s.max_duration_minutes)}" /></label>
               </div>
             </div>
 
@@ -4221,7 +4290,7 @@
             ${s.chat_topics
               ? `<div class="s-row is-stack">
                    <div class="s-meta"><div class="s-label">授权提取话头的群聊（脱敏回显）</div><div class="s-hint">仅从主人私聊与下列群近 24h 提取脱敏通用兴趣词，绝不跨群串原话。</div></div>
-                   ${renderChipEditor("surf", "chat_groups", s.chat_groups, "输入群号或 chatroom ID 后回车", false)}
+                   ${renderChipEditor("surf", "chat_groups", s.chat_groups, "群号或群聊 ID", false)}
                  </div>`
               : ""}
           </div>
@@ -4236,8 +4305,8 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">点赞</div><div class="s-hint">评分达到门槛时自动点赞（永久不投币）。</div></div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">最低分 <input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.like_min_score" value="${esc(s.like_min_score)}" /></label>
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.like_daily_limit" value="${esc(s.like_daily_limit)}" /></label>
+                <label class="param-pair">最低分<input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.like_min_score" value="${esc(s.like_min_score)}" /></label>
+                <label class="param-pair">日上限<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.like_daily_limit" value="${esc(s.like_daily_limit)}" /></label>
                 ${renderToggle("surf", "like_enabled", s.like_enabled)}
               </div>
             </div>
@@ -4246,8 +4315,8 @@
               <div class="s-meta"><div class="s-label">收藏与指定收藏夹 ID</div><div class="s-hint">留空走默认收藏夹。</div></div>
               <div class="s-ctrl inline-params">
                 <input class="field-input w-id mono" type="text" data-bind="surf.favorite_folder_id" value="${esc(s.favorite_folder_id)}" placeholder="收藏夹ID" />
-                <label class="param-pair">最低分 <input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.favorite_min_score" value="${esc(s.favorite_min_score)}" /></label>
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.favorite_daily_limit" value="${esc(s.favorite_daily_limit)}" /></label>
+                <label class="param-pair">最低分<input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.favorite_min_score" value="${esc(s.favorite_min_score)}" /></label>
+                <label class="param-pair">日上限<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.favorite_daily_limit" value="${esc(s.favorite_daily_limit)}" /></label>
                 ${renderToggle("surf", "favorite_enabled", s.favorite_enabled)}
               </div>
             </div>
@@ -4255,8 +4324,8 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">关注 UP 主</div><div class="s-hint">仅对极高分作品触发关注。</div></div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">最低分 <input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.follow_min_score" value="${esc(s.follow_min_score)}" /></label>
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.follow_daily_limit" value="${esc(s.follow_daily_limit)}" /></label>
+                <label class="param-pair">最低分<input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.follow_min_score" value="${esc(s.follow_min_score)}" /></label>
+                <label class="param-pair">日上限<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.follow_daily_limit" value="${esc(s.follow_daily_limit)}" /></label>
                 ${renderToggle("surf", "follow_enabled", s.follow_enabled)}
               </div>
             </div>
@@ -4264,8 +4333,8 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">主动短评与公开可见性检查</div><div class="s-hint">评论发出 90 秒和 10 分钟后，分别检查其他人是否能看到。</div></div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">最低分 <input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.comment_min_score" value="${esc(s.comment_min_score)}" /></label>
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.comment_daily_limit" value="${esc(s.comment_daily_limit)}" /></label>
+                <label class="param-pair">最低分<input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.comment_min_score" value="${esc(s.comment_min_score)}" /></label>
+                <label class="param-pair">日上限<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.comment_daily_limit" value="${esc(s.comment_daily_limit)}" /></label>
                 <span class="param-pair">检查可见性 ${renderToggle("surf", "verify_enabled", s.verify_enabled)}</span>
                 ${renderToggle("surf", "comment_enabled", s.comment_enabled)}
               </div>
@@ -4274,8 +4343,8 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">评论回复通知</div><div class="s-hint">定时检查网友追评，过滤广告与杠精。</div></div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">检查间隔 <input class="field-input" type="number" min="1" max="1440" data-bind-int="surf.reply_interval_minutes" value="${esc(s.reply_interval_minutes)}" /> 分</label>
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.reply_daily_limit" value="${esc(s.reply_daily_limit)}" /></label>
+                <label class="param-pair">检查间隔（分）<input class="field-input" type="number" min="1" max="1440" data-bind-int="surf.reply_interval_minutes" value="${esc(s.reply_interval_minutes)}" /></label>
+                <label class="param-pair">日上限<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.reply_daily_limit" value="${esc(s.reply_daily_limit)}" /></label>
                 ${renderToggle("surf", "reply_enabled", s.reply_enabled)}
               </div>
             </div>
@@ -4283,10 +4352,9 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">每日空间动态</div><div class="s-hint">在允许时段分享当天印象最深的看片碎碎念。</div></div>
               <div class="s-ctrl inline-params">
-                <input class="field-input w-time" type="time" data-bind="surf.dynamic_start" value="${esc(s.dynamic_start)}" />
-                <span>–</span>
-                <input class="field-input w-time" type="time" data-bind="surf.dynamic_end" value="${esc(s.dynamic_end)}" />
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.dynamic_daily_limit" value="${esc(s.dynamic_daily_limit)}" /></label>
+                <label class="param-pair">开始时间<input class="field-input w-time" type="time" data-bind="surf.dynamic_start" value="${esc(s.dynamic_start)}" /></label>
+                <label class="param-pair">结束时间<input class="field-input w-time" type="time" data-bind="surf.dynamic_end" value="${esc(s.dynamic_end)}" /></label>
+                <label class="param-pair">日上限<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.dynamic_daily_limit" value="${esc(s.dynamic_daily_limit)}" /></label>
                 ${renderToggle("surf", "dynamic_enabled", s.dynamic_enabled)}
               </div>
             </div>
@@ -4294,9 +4362,9 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">私信处理</div><div class="s-hint">避免重复回复，拦截引导访问外链的私信。</div></div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">检查间隔 <input class="field-input" type="number" min="1" max="1440" data-bind-int="surf.pm_interval_minutes" value="${esc(s.pm_interval_minutes)}" /> 分</label>
-                <label class="param-pair">单人/日 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.pm_peer_daily_limit" value="${esc(s.pm_peer_daily_limit)}" /></label>
-                <label class="param-pair">全局/日 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.pm_daily_limit" value="${esc(s.pm_daily_limit)}" /></label>
+                <label class="param-pair">检查间隔（分）<input class="field-input" type="number" min="1" max="1440" data-bind-int="surf.pm_interval_minutes" value="${esc(s.pm_interval_minutes)}" /></label>
+                <label class="param-pair">单人/日<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.pm_peer_daily_limit" value="${esc(s.pm_peer_daily_limit)}" /></label>
+                <label class="param-pair">全局/日<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.pm_daily_limit" value="${esc(s.pm_daily_limit)}" /></label>
                 <span class="param-pair">拦外链 ${renderToggle("surf", "pm_block_links", s.pm_block_links)}</span>
                 ${renderToggle("surf", "pm_enabled", s.pm_enabled)}
               </div>
@@ -4305,8 +4373,8 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">主动推片给主人 &amp; 72h 补看回聊</div></div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">推片分 <input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.share_min_score" value="${esc(s.share_min_score)}" /></label>
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="200" data-bind-int="surf.share_daily_limit" value="${esc(s.share_daily_limit)}" /></label>
+                <label class="param-pair">推片分<input class="field-input" type="number" step="0.5" min="0" max="10" data-bind-float="surf.share_min_score" value="${esc(s.share_min_score)}" /></label>
+                <label class="param-pair">日上限<input class="field-input" type="number" min="0" max="200" data-bind-int="surf.share_daily_limit" value="${esc(s.share_daily_limit)}" /></label>
                 <span class="param-pair">补看回聊 ${renderToggle("surf", "watchlist_callback_enabled", s.watchlist_callback_enabled)}</span>
                 ${renderToggle("surf", "share_enabled", s.share_enabled)}
               </div>
@@ -4321,9 +4389,9 @@
             <p class="set-group-desc">定制选片口味、屏蔽雷区关键词与特别关注的 UP 主。</p>
           </div>
           <div class="set-group-body">
-            <div class="s-row is-stack"><div class="s-label">偏爱标签</div>${renderChipEditor("surf", "prefer_tags", s.prefer_tags, "如：单机游戏、硬件实测、猫狗日常", false)}</div>
+            <div class="s-row is-stack"><div class="s-label">偏爱标签</div>${renderChipEditor("surf", "prefer_tags", s.prefer_tags, "如单机游戏、猫狗日常", false)}</div>
             <div class="s-row is-stack"><div class="s-label">雷点屏蔽</div>${renderChipEditor("surf", "avoid_tags", s.avoid_tags, "如：标题党、引战挂人", false)}</div>
-            <div class="s-row is-stack"><div class="s-label">新鲜探索种子</div>${renderChipEditor("surf", "explore_seeds", s.explore_seeds, "偶尔换口味探索的新领域", false)}</div>
+            <div class="s-row is-stack"><div class="s-label">新鲜探索种子</div>${renderChipEditor("surf", "explore_seeds", s.explore_seeds, "想探索的新领域", false)}</div>
             <div class="s-row is-stack"><div class="s-label">标题屏蔽词</div>${renderChipEditor("surf", "blocked_words", s.blocked_words, "命中即跳过", false)}</div>
             <div class="s-row is-stack">
               <div class="s-label">特关 UP 主 UID / 屏蔽 UP 主 UID</div>
@@ -4338,7 +4406,7 @@
                 <div class="s-label">补充冲浪叮嘱</div>
                 <span id="extraPromptCount" class="section-meta tnum">${num(s.extra_prompt?.length)} / 2000</span>
               </div>
-              <textarea class="field-textarea" maxlength="2000" data-bind="surf.extra_prompt" placeholder="追加在 B 站冲浪与互动提示词后的叮嘱，留空不追加…">${esc(s.extra_prompt || "")}</textarea>
+              <textarea class="field-textarea" maxlength="2000" data-bind="surf.extra_prompt" placeholder="追加冲浪叮嘱（可选）">${esc(s.extra_prompt || "")}</textarea>
             </div>
           </div>
         </section>
@@ -4371,15 +4439,16 @@
               `<div class="s-row"><div class="s-meta"><div class="s-label">${esc(label)}</div></div><div class="s-ctrl">${renderToggle("tieba", key, t[key])}</div></div>`).join("")}
             <div class="s-row is-stack">
               <div class="s-meta"><div class="s-label">常驻贴吧名单</div><div class="s-hint">每日签到与定时逛吧的目标范围。</div></div>
-              ${renderChipEditor("tieba", "BARS", t.BARS, "输入贴吧名（如 摄影）后回车", false)}
+              ${renderChipEditor("tieba", "BARS", t.BARS, "输入吧名，回车添加", false)}
             </div>
             <div class="s-row is-stack">
               <div class="s-meta"><div class="s-label">跨吧漫游上限</div><div class="s-hint">点赞和回复还需开启对应总开关。每吧每天最多回帖三次。</div></div>
               <div class="inline-params">
-                <label class="param-pair">活跃吧 <input class="field-input" type="number" min="0" data-bind-int="tieba.ROAM_MAX_ACTIVE_BARS" value="${esc(t.ROAM_MAX_ACTIVE_BARS)}" /></label>
-                <label class="param-pair">日回帖 <input class="field-input" type="number" min="0" max="12" data-bind-int="tieba.ROAM_DAILY_REPLY_LIMIT" value="${esc(t.ROAM_DAILY_REPLY_LIMIT)}" /></label>
-                <label class="param-pair">日点赞 <input class="field-input" type="number" min="0" max="15" data-bind-int="tieba.ROAM_DAILY_LIKE_LIMIT" value="${esc(t.ROAM_DAILY_LIKE_LIMIT)}" /></label>
+                <label class="param-pair">活跃吧<input class="field-input" type="number" min="0" data-bind-int="tieba.ROAM_MAX_ACTIVE_BARS" value="${esc(t.ROAM_MAX_ACTIVE_BARS)}" /></label>
+                <label class="param-pair">日回帖<input class="field-input" type="number" min="0" max="12" data-bind-int="tieba.ROAM_DAILY_REPLY_LIMIT" value="${esc(t.ROAM_DAILY_REPLY_LIMIT)}" /></label>
+                <label class="param-pair">日点赞<input class="field-input" type="number" min="0" max="15" data-bind-int="tieba.ROAM_DAILY_LIKE_LIMIT" value="${esc(t.ROAM_DAILY_LIKE_LIMIT)}" /></label>
               </div>
+              <div class="s-label">禁入贴吧</div>
               ${renderChipEditor("tieba", "ROAM_BLOCKED_BARS", t.ROAM_BLOCKED_BARS, "输入禁入吧名后回车", false)}
             </div>
 
@@ -4395,11 +4464,11 @@
             <div class="s-row is-stack">
               <div class="s-meta"><div class="s-label">浏览与回帖上限</div></div>
               <div class="inline-params">
-                <label class="param-pair">日回帖上限 <input class="field-input" type="number" min="0" max="500" data-bind-int="tieba.DAILY_REPLY_LIMIT" value="${esc(t.DAILY_REPLY_LIMIT)}" /></label>
-                <label class="param-pair">单轮回帖 <input class="field-input" type="number" min="0" max="100" data-bind-int="tieba.ROUND_REPLY_LIMIT" value="${esc(t.ROUND_REPLY_LIMIT)}" /></label>
-                <label class="param-pair">每轮读帖 <input class="field-input" type="number" min="1" max="100" data-bind-int="tieba.THREADS_PER_ROUND" value="${esc(t.THREADS_PER_ROUND)}" /></label>
-                <label class="param-pair">单帖日上限 <input class="field-input" type="number" min="0" max="50" data-bind-int="tieba.PER_THREAD_DAILY_LIMIT" value="${esc(t.PER_THREAD_DAILY_LIMIT)}" /></label>
-                <label class="param-pair">单人日上限 <input class="field-input" type="number" min="0" max="50" data-bind-int="tieba.PER_USER_DAILY_LIMIT" value="${esc(t.PER_USER_DAILY_LIMIT)}" /></label>
+                <label class="param-pair">日回帖上限<input class="field-input" type="number" min="0" max="500" data-bind-int="tieba.DAILY_REPLY_LIMIT" value="${esc(t.DAILY_REPLY_LIMIT)}" /></label>
+                <label class="param-pair">单轮回帖<input class="field-input" type="number" min="0" max="100" data-bind-int="tieba.ROUND_REPLY_LIMIT" value="${esc(t.ROUND_REPLY_LIMIT)}" /></label>
+                <label class="param-pair">每轮读帖<input class="field-input" type="number" min="1" max="100" data-bind-int="tieba.THREADS_PER_ROUND" value="${esc(t.THREADS_PER_ROUND)}" /></label>
+                <label class="param-pair">单帖日上限<input class="field-input" type="number" min="0" max="50" data-bind-int="tieba.PER_THREAD_DAILY_LIMIT" value="${esc(t.PER_THREAD_DAILY_LIMIT)}" /></label>
+                <label class="param-pair">单人日上限<input class="field-input" type="number" min="0" max="50" data-bind-int="tieba.PER_USER_DAILY_LIMIT" value="${esc(t.PER_USER_DAILY_LIMIT)}" /></label>
               </div>
             </div>
 
@@ -4409,8 +4478,8 @@
                 <div class="s-hint">最后回复超过 N 天的老帖只看不回；发帖后隔指定秒数无痕检查可见性。</div>
               </div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">老帖硬锁 <input class="field-input" type="number" min="0" max="3650" data-bind-int="tieba.MAX_THREAD_IDLE_DAYS" value="${esc(t.MAX_THREAD_IDLE_DAYS)}" /> 天</label>
-                <label class="param-pair">检查可见性延迟 <input class="field-input" type="number" min="30" max="3600" data-bind-int="tieba.VERIFY_DELAY_SECONDS" value="${esc(t.VERIFY_DELAY_SECONDS)}" /> 秒</label>
+                <label class="param-pair">老帖硬锁（天）<input class="field-input" type="number" min="0" max="3650" data-bind-int="tieba.MAX_THREAD_IDLE_DAYS" value="${esc(t.MAX_THREAD_IDLE_DAYS)}" /></label>
+                <label class="param-pair">检查可见性延迟（秒）<input class="field-input" type="number" min="30" max="3600" data-bind-int="tieba.VERIFY_DELAY_SECONDS" value="${esc(t.VERIFY_DELAY_SECONDS)}" /></label>
               </div>
             </div>
 
@@ -4420,7 +4489,7 @@
                 <div class="s-hint">关闭后仅回帖不主动开新帖（日新帖上限自动置灰）。</div>
               </div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">日新帖上限 <input class="field-input" type="number" min="0" max="50" data-bind-int="tieba.DAILY_NEW_THREAD_LIMIT" value="${esc(t.DAILY_NEW_THREAD_LIMIT)}" /></label>
+                <label class="param-pair">日新帖上限<input class="field-input" type="number" min="0" max="50" data-bind-int="tieba.DAILY_NEW_THREAD_LIMIT" value="${esc(t.DAILY_NEW_THREAD_LIMIT)}" /></label>
                 ${renderToggle("tieba", "ENABLE_NEW_THREAD", t.ENABLE_NEW_THREAD)}
               </div>
             </div>
@@ -4431,7 +4500,7 @@
                 <div class="s-hint">设为 0 关闭贴吧私聊推帖。</div>
               </div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">日上限 <input class="field-input" type="number" min="0" max="20" data-bind-int="tieba.RECOMMEND_OWNER_DAILY_LIMIT" value="${esc(t.RECOMMEND_OWNER_DAILY_LIMIT)}" /> 帖</label>
+                <label class="param-pair">日上限（帖）<input class="field-input" type="number" min="0" max="20" data-bind-int="tieba.RECOMMEND_OWNER_DAILY_LIMIT" value="${esc(t.RECOMMEND_OWNER_DAILY_LIMIT)}" /></label>
               </div>
             </div>
 
@@ -4457,7 +4526,7 @@
               </summary>
               <div class="secret-fold-body">
                 <div class="chip-input-row">
-                  <input id="inpTiebaBduss" class="field-input w-lg mono" type="password" autocomplete="new-password" placeholder="粘贴新凭据覆盖当前登录态（留空表示不修改）" />
+                  <input id="inpTiebaBduss" class="field-input w-lg mono" type="password" autocomplete="new-password" placeholder="新凭据，留空不修改" />
                 </div>
                 <span class="s-hint">此处不显示已保存的登录凭据。日常使用建议选择上方「贴吧扫码登录」。</span>
               </div>
@@ -4492,9 +4561,9 @@
                 <div class="s-hint">需要单独完成抖音登录。每天最多 6 轮，每轮最多 8 条。实际轮数取决于清醒时段和间隔。</div>
               </div>
               <div class="s-ctrl inline-params">
-                <label class="param-pair">每天 <input class="field-input" type="number" min="1" max="6" data-bind-int="douyin_surf.rounds_per_day" value="${num(d.rounds_per_day, 2)}" /> 轮</label>
-                <label class="param-pair">每轮 <input class="field-input" type="number" min="1" max="8" data-bind-int="douyin_surf.per_round_limit" value="${num(d.per_round_limit, 3)}" /> 条</label>
-                <label class="param-pair">最小间隔 <input class="field-input" type="number" min="30" max="720" data-bind-int="douyin_surf.min_gap_minutes" value="${num(d.min_gap_minutes, 150)}" /> 分</label>
+                <label class="param-pair">每天（轮）<input class="field-input" type="number" min="1" max="6" data-bind-int="douyin_surf.rounds_per_day" value="${num(d.rounds_per_day, 2)}" /></label>
+                <label class="param-pair">每轮（条）<input class="field-input" type="number" min="1" max="8" data-bind-int="douyin_surf.per_round_limit" value="${num(d.per_round_limit, 3)}" /></label>
+                <label class="param-pair">最小间隔（分）<input class="field-input" type="number" min="30" max="720" data-bind-int="douyin_surf.min_gap_minutes" value="${num(d.min_gap_minutes, 150)}" /></label>
               </div>
             </div>
             ${toggle("douyin_surf", "share_enabled", "私聊推荐短片", d.share_enabled)}
@@ -4581,7 +4650,7 @@
             </label>
             <div class="s-row is-stack">
               <div class="s-meta"><div class="s-label">群聊列表</div><div class="s-hint">留空时不限制群聊。已保存的群号会隐藏，私聊不受此项影响。</div></div>
-              ${renderChipEditor("media", "group_list", m.group_list, "输入群号或群聊会话后回车", false)}
+              ${renderChipEditor("media", "group_list", m.group_list, "群号或群聊会话", false)}
             </div>
           </div>
         </section>
@@ -4589,7 +4658,12 @@
     }
 
     if ($("inpTiebaBduss")) $("inpTiebaBduss").value = state.tiebaBdussDraft;
+    $("settingsPane").querySelectorAll("select").forEach(updateSelectTitle);
     syncSettingsControls();
+  }
+
+  function updateSelectTitle(select) {
+    select.title = select.selectedOptions[0]?.textContent || "";
   }
 
   function syncSettingsControls() {
@@ -5807,6 +5881,11 @@
 
   function bindEvents() {
     bindBriefAndLibrary();
+    $("mediaDiagGrid").addEventListener("click", event => {
+      if (!event.target.closest("[data-ui-feed-jump]")) return;
+      $("listMediaFeeds").closest(".md-feed-card").scrollIntoView({ block: "start" });
+      $("mediaSearch").focus({ preventScroll: true });
+    });
     $("dySearch").addEventListener("input", renderDouyinHistory);
     $("dyFilters").addEventListener("click", event => {
       const selected = event.target.closest("[data-filter]");
@@ -5833,7 +5912,7 @@
         } else if (img.dataset.coverFallback) {
           const ph = document.createElement("div");
           ph.className = "watch-cover-ph";
-          ph.innerHTML = "<span>B站</span>";
+          ph.setAttribute("aria-hidden", "true");
           img.replaceWith(ph);
         }
       },
@@ -6469,6 +6548,7 @@
     const settingsPane = $("settingsPane");
     settingsPane.addEventListener("change", (e) => {
       const el = e.target;
+      if (el instanceof HTMLSelectElement) updateSelectTitle(el);
       if (el.dataset.platform) {
         const selected = Array.from(settingsPane.querySelectorAll("[data-platform]:checked"), (box) => box.dataset.platform);
         setDraftValue("media.disabled_platforms", selected);
@@ -6476,12 +6556,14 @@
       }
       if (el.dataset.provSelect) {
         const path = el.dataset.provSelect;
-        if (el.value !== "__custom__") {
+        const input = el.closest(".provider-combo").querySelector("[data-bind]");
+        input.hidden = el.value !== "__custom__";
+        if (input.hidden) {
+          input.value = el.value;
           setDraftValue(path, el.value);
-          const input = settingsPane.querySelector(`[data-bind="${path}"]`);
-          if (input) input.value = el.value;
         } else {
-          settingsPane.querySelector(`[data-bind="${path}"]`)?.focus();
+          input.focus();
+          input.select();
         }
         return;
       }
@@ -6521,11 +6603,6 @@
         if (["surf.extra_prompt", "public_persona.custom_prompt"].includes(el.dataset.bind)) {
           const counter = $(el.dataset.bind === "surf.extra_prompt" ? "extraPromptCount" : "personaPromptCount");
           if (counter) counter.textContent = `${el.value.length} / 2000`;
-        }
-        const sel = settingsPane.querySelector(`[data-prov-select="${el.dataset.bind}"]`);
-        if (sel) {
-          const has = Array.from(sel.options).some((o) => o.value === el.value && o.value !== "__custom__");
-          sel.value = el.value === "" ? "" : has ? el.value : "__custom__";
         }
       } else if (el.dataset.bindInt) {
         const parsed = parseInt(el.value, 10);
@@ -6664,6 +6741,7 @@
         if (!detail) return;
         const open = entry.classList.toggle("is-open");
         detail.hidden = !open;
+        entry.classList.toggle("is-expanded", open);
         dyToggle.setAttribute("aria-expanded", String(open));
       }
     });
@@ -6710,7 +6788,7 @@
       }
     });
 
-    // ── 总导演：顶栏清空重看缓存 → 内联确认 ──
+    // ── 顶栏清空重看缓存 → 内联确认 ──
     document.addEventListener("click", (event) => {
       // 顶栏「清空重看缓存」：滚到媒体页重看缓存区，展开内联二次确认（真正清空仍需点「确认清空」）
       const jump = event.target.closest("[data-ui-cache-jump]");
@@ -6727,7 +6805,24 @@
 
   /* ───────────────────── Boot ───────────────────── */
 
+  function initControls() {
+    const hints = {
+      inpWatchSearch: "搜标题、BV或感想", inpWatchRef: "BV号或B站链接", inpWatchNote: "附一句叮嘱（可选）",
+      inpTiebaSearch: "搜吧名、标题或原话", inpDigestSearch: "搜吧名、标题或见闻", inpPeerSearch: "搜昵称、贴吧或印象",
+      dySearch: "搜标题、作者或感想", mediaSearch: "搜标题、来源或域名",
+      postTitleInput: "标题（最多31字）", postContentInput: "写点想跟吧友聊的",
+    };
+    for (const [id, hint] of Object.entries(hints)) {
+      const field = $(id);
+      field.title ||= field.placeholder;
+      field.placeholder = hint;
+    }
+    document.querySelectorAll(".diag-arrow").forEach((el) => el.replaceChildren());
+    document.querySelectorAll(".switcher, .settings-nav, .health-strip").forEach((el) => el.classList.add("scroll-fade"));
+  }
+
   async function boot() {
+    initControls();
     updateThemeIcon();
     bindEvents();
     renderTopbar();
