@@ -10,7 +10,6 @@ from importlib.util import find_spec
 import ipaddress
 from itertools import pairwise
 import json
-from astrbot.api import logger
 import os
 import re
 import ssl
@@ -22,7 +21,7 @@ from xml.etree import ElementTree as ET
 import aiohttp
 import httpx
 
-from .activity import _public_label
+from .activity import _public_label, logger
 from .public_http import PublicResolver, anonymous_session, public_ip, public_target
 
 MAX_FEED_BYTES = 2 * 1024**2
@@ -134,10 +133,12 @@ def fallback_proxy(configured):
                     or any(char.isspace() or char == "\\" for char in value)):
                 raise ValueError
         except (ValueError, httpx.InvalidURL):
-            logger.debug("Daily brief proxy ignored (invalid URL)")
+            if logger is not None:
+                logger.debug("Daily brief proxy ignored (invalid URL)")
             continue
         if proxy.scheme.startswith("socks5") and find_spec("socksio") is None:
-            logger.debug("Daily brief SOCKS proxy ignored (socksio unavailable)")
+            if logger is not None:
+                logger.debug("Daily brief SOCKS proxy ignored (socksio unavailable)")
             continue
         return value
     return None
@@ -210,7 +211,8 @@ async def _web_response(target, proxy, *, validators=None, pin_direct=False):
         try:
             from aiohttp_socks import ProxyConnectionError, ProxyConnector, ProxyError, ProxyTimeoutError, ProxyType
         except ImportError:
-            logger.warning("未安装 aiohttp-socks，无法为此 HTTP 订阅建立安全代理隧道，已跳过代理。")
+            if logger is not None:
+                logger.warning("未安装 aiohttp-socks，无法为此 HTTP 订阅建立安全代理隧道，已跳过代理。")
             raise OSError("HTTP proxy tunnel unavailable") from None
 
         endpoint = httpx.URL(proxy)
@@ -277,7 +279,7 @@ async def read_public(url, limit, *, media_types=None, proxy=None, feed_source=N
                         if feed is not None and request_state:
                             request_state.title = feed.title
                             request_state.complete(headers, body)
-                        if active_proxy:
+                        if active_proxy and logger is not None:
                             logger.debug("Daily brief proxy succeeded")
                         return body, str(target), charset
                 raise ValueError("too many redirects")
@@ -287,7 +289,7 @@ async def read_public(url, limit, *, media_types=None, proxy=None, feed_source=N
             if not trial and attempt == 0 and isinstance(error, (*_WEB_ERRORS, _RetryableStatus)):
                 if active_proxy := fallback_proxy(proxy):
                     continue
-            elif active_proxy:
+            elif active_proxy and logger is not None:
                 logger.debug("Daily brief proxy failed (%s)", type(error).__name__)
             raise
 
@@ -453,7 +455,8 @@ async def fetch_rss(url, source, *, proxy=None, request_state=None):
         return body if isinstance(body, list) else parse_rss(body, final_url, source)
     except (aiohttp.ClientError, httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError,
             ValueError, LookupError, ImportError, ET.ParseError) as error:
-        logger.debug("RSS unavailable (%s)", type(error).__name__)
+        if logger is not None:
+            logger.debug("RSS unavailable (%s)", type(error).__name__)
         return None
 
 
@@ -551,12 +554,24 @@ def _brief_item(row, index):
     }
 
 
-def douyin_error(value):
-    if isinstance(value, str) and re.fullmatch(
-            r"http_[1-5]\d\d|timeout|empty_word_list|parse_error|restricted|inactive|"
-            r"unavailable|connect_error|network_error", value):
-        return value
-    return ""
+def health_error(value, code=0):
+    reason = value.strip().lower()[:128] if isinstance(value, str) else ""
+    if reason in {"dns失败", "连接超时", "连接失败", "抓取为空", "解析失败", "访问受限", "源未启用",
+                  "请求失败", "http 4xx", "http 5xx"}:
+        return reason.replace("http", "HTTP").replace("dns", "DNS")
+    if match := re.fullmatch(r"http[ _]?([45]\d\d)", reason):
+        code = int(match[1])
+    if 400 <= code <= 599:
+        return f"HTTP {code // 100}xx"
+    if "dns" in reason or "gaierror" in reason or "getaddrinfo" in reason:
+        return "DNS失败"
+    if "timeout" in reason or "timed out" in reason or "超时" in reason:
+        return "连接超时"
+    if "connect" in reason or reason == "network_error":
+        return "连接失败"
+    if reason in {"empty_word_list", "empty", "empty_result", "未能获取有效内容"} or (not reason and code == 200):
+        return "抓取为空"
+    return {"parse_error": "解析失败", "restricted": "访问受限", "inactive": "源未启用"}.get(reason, "请求失败")
 
 
 def _health_snapshot(rounds):
@@ -579,13 +594,12 @@ def _health_snapshot(rounds):
                 status = "ok" if row.get("ok") else "error"
             http = row.get("http_status", 0)
             http = http if type(http) is int and 100 <= http <= 599 else 0
-            detail = douyin_error(row.get("error")) if name == "douyin" else ""
             count = row.get("item_count", row.get("count", 0))
             latest[name] = {
                 "source": _public_label(name, 100), "status": status, "http_status": http,
                 "item_count": count if type(count) is int else 0, "latency_ms": row.get("latency_ms", 0),
                 "not_modified": status == "304", "updated_at": row.get("updated_at", stamp),
-                "error": "" if status != "error" else detail or (f"HTTP {http}" if http and http != 200 else "未能获取有效内容"),
+                "error": health_error(row.get("error"), http) if status == "error" else "",
             }
     return list(latest.values())
 

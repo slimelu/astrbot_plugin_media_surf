@@ -202,7 +202,7 @@
     "fallback_provider_id": {"type": "string", "default": "", "invisible": true}
   }},
   "share_gate": {"type": "object", "description": "主动分享 · 还需开启对应来源", "items": {
-    "daily_limit": {"type": "int", "default": 4, "description": "每天主动分享总上限", "hint": "所有来源共用，填 0 可暂停分享。每次分享至少间隔 90 分钟。"},
+    "daily_limit": {"type": "int", "default": 4, "description": "每天主动分享总上限", "hint": "所有来源共用，填 0 可暂停分享。每次分享至少间隔 55 分钟。"},
     "route_mode": {"type": "string", "default": "active_recent", "description": "私聊投递方式", "options": ["active_recent", "qq_only"], "hint": "按最近活跃会话投递，或仅投递到 QQ。"},
     "qq_video_card": {"type": "bool", "default": true, "description": "QQ 视频优先发卡片", "hint": "平台不支持卡片时改发文字链接。"},
     "sleep_start": {"type": "string", "default": "23:00", "invisible": true},

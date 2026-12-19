@@ -49,6 +49,8 @@ def test_independent_rounds(tmp_path):
     (503, b"", "http_503"), (0, b"", "timeout"),
 ])
 async def test_hot_health_and_cache(tmp_path, monkeypatch, code, body, error):
+    display = {"": "", "empty_word_list": "抓取为空", "parse_error": "解析失败",
+               "http_403": "HTTP 4xx", "http_503": "HTTP 5xx", "timeout": "连接超时"}
     calls = []
 
     async def reply(request):
@@ -75,7 +77,7 @@ async def test_hot_health_and_cache(tmp_path, monkeypatch, code, body, error):
             assert (row["http_status"], row["error"]) == (code, error)
             assert row["item_count"] == int(not error)
             view = webui._health(_health_snapshot([(1, json.dumps(health))]), ())[0]
-            assert (view["http_status"], view["error"]) == (code, error)
+            assert (view["http_status"], view["error"]) == (code, display[error])
         assert len(calls) == 1
         assert dy.hot_cache[0] - service.time.monotonic() == pytest.approx(300 if error else 3600, abs=5)
         dy.hot_cache = (0, [])

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from astrbot.api import logger
 import os
 import re
 import sqlite3
@@ -19,6 +18,13 @@ from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
 from .core.tasks import finish_thread
+
+try:
+    from astrbot.api import logger
+except ModuleNotFoundError as exc:  # The isolated extractor runs without AstrBot.
+    if exc.name not in {"astrbot", "astrbot.api"}:
+        raise
+    logger = None
 
 PLATFORMS = {
     "bilibili": "B 站",
@@ -375,7 +381,8 @@ class MediaActivity:
         try:
             _write_snapshot(self.path, rows)
         except OSError:
-            logger.warning("Media activity snapshot unavailable")
+            if logger is not None:
+                logger.warning("Media activity snapshot unavailable")
 
     async def _flush(self):
         while self._dirty:

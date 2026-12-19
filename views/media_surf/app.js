@@ -4740,6 +4740,7 @@
     if (!biliBusy && !tiebaBusy) return;
 
     state.pollTimer = setTimeout(async () => {
+      if (document.hidden) return refreshRunningPoll();
       try {
         await loadOverview();
         if (state.stage === "bili" && !state.overview?.surf?.running && !state.overview?.surf?.queued) {
@@ -5305,7 +5306,6 @@
         state.watches.length ? Promise.resolve() : loadWatches(false).catch(() => {}),
         state.tiebaThreads.length ? Promise.resolve() : loadTiebaThreads(false).catch(() => {}),
       ]);
-      renderOverviewStage();
     } else if (state.stage === "bili") {
       await Promise.all([loadOverview(), loadBiliTab()]);
     } else if (state.stage === "tieba") {
@@ -5840,7 +5840,7 @@
       renderRssEditor("已恢复上次保存的订阅。");
     });
     window.addEventListener("beforeunload", event => {
-      if (!state.rssDirty) return;
+      if (!(state.dirty || state.rssDirty)) return;
       event.preventDefault();
       event.returnValue = "";
     });
@@ -6512,7 +6512,7 @@
       if (!btn) return;
       state.mediaFilter = btn.dataset.mf;
       document.querySelectorAll("[data-mf]").forEach((b) => b.classList.toggle("is-active", b === btn));
-      renderMediaStage();
+      renderFeeds();
     });
     $("btnClearAllCache").addEventListener("click", clearAllMediaCache);
     $("btnRefreshMedia").addEventListener("click", async () => {
@@ -6741,22 +6741,12 @@
         if (!detail) return;
         const open = entry.classList.toggle("is-open");
         detail.hidden = !open;
-        entry.classList.toggle("is-expanded", open);
         dyToggle.setAttribute("aria-expanded", String(open));
       }
     });
 
-    // ── 临时文件清理文案 / 重看缓存内联二次确认（data-ui-*）──
+    // ── 重看缓存内联二次确认（data-ui-*）──
     document.addEventListener("click", (event) => {
-      const cleanBtn = event.target.closest("[data-ui-clean-trigger]");
-      if (cleanBtn) {
-        const q = $("cleanQuestion");
-        if (q) {
-          q.textContent = `确认清理临时文件？将释放约 ${storageSize(state.storage?.total_bytes)}，不影响数据库与登录态。`;
-        }
-        return;
-      }
-
       const armBtn = event.target.closest("[data-ui-cache-arm]");
       if (armBtn && !armBtn.disabled) {
         const card = $("mediaCacheCard");

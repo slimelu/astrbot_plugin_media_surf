@@ -41,17 +41,31 @@ class TooLong(ValueError):
     pass
 
 
+class QuotaUnavailable(Exception):
+    pass
+
+
+class MediaToolError(RuntimeError):
+    pass
+
+
+def media_tool(name):
+    return shutil.which(name)
+
+
 def run_media(name, *args):
-    exe = shutil.which(name)
+    exe = media_tool(name)
     if not exe:
-        raise RuntimeError(f"{name} unavailable on PATH")
+        raise MediaToolError(f"未找到 {name}，请检查安装")
     try:
         proc = subprocess.run([exe, *args], stdin=subprocess.DEVNULL, capture_output=True,
                               timeout=600 if name == "ffmpeg" else 35, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.TimeoutExpired):
-        raise RuntimeError(f"{name} unavailable or timed out") from None
+    except OSError:
+        raise MediaToolError(f"无法启动 {name}，请检查安装") from None
+    except subprocess.TimeoutExpired:
+        raise MediaToolError(f"{name} 处理超时") from None
     if proc.returncode:
-        raise RuntimeError(f"{name} failed ({proc.returncode}): check video and codecs")
+        raise MediaToolError(f"{name} 处理失败，请检查媒体格式")
     return proc.stdout
 
 
@@ -67,7 +81,7 @@ def probe(path):
     return info["format"], video, audio
 
 
-def prepare_video(src_path, tmp_dir, max_sec=0, max_mb=512, max_height=720):
+def prepare_video(src_path, tmp_dir, max_sec=0, max_mb=512, max_height=720, *, audio_path=None):
     src = Path(src_path).resolve(strict=True)
     fmt, video, audio = probe(src)
     seconds = max(float(fmt["duration"]), float(video.get("duration") or 0), float(audio.get("duration") or 0))
@@ -79,7 +93,7 @@ def prepare_video(src_path, tmp_dir, max_sec=0, max_mb=512, max_height=720):
     limit = min(512, max_mb) * 1_000_000
     if min(limit, max_height) <= 0:
         raise ValueError("Invalid duration or limits")
-    if (src.suffix.lower() == ".mp4" and "mp4" in fmt["format_name"].split(",")
+    if (not audio_path and src.suffix.lower() == ".mp4" and "mp4" in fmt["format_name"].split(",")
             and video["codec_name"] == "h264" and audio.get("codec_name") == "aac"
             and video["height"] <= max_height and src.stat().st_size <= limit
             and not any(s.get("rotation") for s in video.get("side_data_list", ()))):
@@ -90,9 +104,12 @@ def prepare_video(src_path, tmp_dir, max_sec=0, max_mb=512, max_height=720):
     with tempfile.NamedTemporaryFile(dir=tmp_dir, suffix=".mp4", delete=False) as f:
         dst = Path(f.name)
     try:
-        inputs = [] if audio else ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono"]
+        if audio_path:
+            inputs = [*LOCAL, "-i", Path(audio_path).resolve(strict=True)]
+        else:
+            inputs = [] if audio else ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono"]
         run_media("ffmpeg", "-v", "error", "-y", *LOCAL, "-i", src, *inputs, "-t", str(seconds),
-                  "-map", "0:V:0", "-map", "0:a:0" if audio else "1:a:0",
+                  "-map", "0:V:0", "-map", "1:a:0" if inputs else "0:a:0",
                   "-vf", f"scale=-2:trunc(min(ih\\,{max_height})/2)*2", "-pix_fmt", "yuv420p",
                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                   "-maxrate", f"{rate}k", "-bufsize", f"{rate}k",
@@ -129,10 +146,13 @@ def credentials(config):
     return key, proxy or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or None
 
 
-def analyze(path, question, config, cancelled):
-    model = config.native_video_model
+def analyze(path, question, config, cancelled, *, audio_path=None):
+    model = config.native_video_model.strip()
+    if not model or not isinstance(question, str) or config.native_video_daily_limit < 0:
+        raise ValueError("Invalid native video parameters")
     with tempfile.TemporaryDirectory(prefix="native-video-") as work:
-        video = prepare_video(path, work, max_sec=config.native_video_max_sec, max_mb=config.native_video_max_mb)
+        video = prepare_video(path, work, max_sec=config.native_video_max_sec, max_mb=config.native_video_max_mb,
+                              audio_path=audio_path)
         key, proxy = credentials(config)
         with httpx.Client(proxy=proxy, trust_env=False, timeout=httpx.Timeout(360, connect=20), follow_redirects=False,
                           headers={"Authorization": "Bearer " + key}) as client:
@@ -141,6 +161,14 @@ def analyze(path, question, config, cancelled):
             file_id = None
             try:
                 with video.open("rb") as stream:
+                    try:
+                        allowed = reserve_call(config.native_video_daily_limit)
+                    except (OSError, sqlite3.Error) as error:
+                        raise QuotaUnavailable from error
+                    if not allowed:
+                        raise QuotaUnavailable
+                    if cancelled.is_set():
+                        raise TimeoutError
                     upload = client.post(BASE + "/files", data={
                         "purpose": "user_data", "expires_after[anchor]": "created_at",
                         "expires_after[seconds]": "3600",
@@ -296,12 +324,14 @@ def reserve_call(limit, *, day=None):
                           "SET used=used+1 WHERE used < ?", (today, limit)).rowcount == 1
 
 
-def _pinned_read(work, path, question, config, cancelled):
+def _pinned_read(work, path, question, config, cancelled, audio_path):
     with work:
+        if audio_path:
+            return analyze(path, question, config, cancelled, audio_path=audio_path)
         return analyze(path, question, config, cancelled)
 
 
-async def inspect(event, config, path, question="", *, context=None):
+async def inspect(event, config, path, question="", *, context=None, audio_path=None):
     if not requested(event, config) or getattr(event, "_native_claimed", False):
         return ""
     event._native_claimed = True
@@ -309,13 +339,6 @@ async def inspect(event, config, path, question="", *, context=None):
     if config.enable_native_video_api is not True:
         reason = "原生视频精看未开启"
     else:
-        try:
-            allowed = await finish_thread(reserve_call, config.native_video_daily_limit)
-        except (OSError, sqlite3.Error):
-            allowed = False
-        if not allowed:
-            event._native_notice = "今日精看配额已满或不可用，已回退到常规音画解析。"
-            return ""
         with timing("native_video"):
             async with AckSession(event, "video_native_inspect", config=config, context=context):
                 cancelled = getattr(event, "_native_card_cancelled", None) or Event()
@@ -324,6 +347,10 @@ async def inspect(event, config, path, question="", *, context=None):
                     pin = Path(work.name) / ("source" + path.suffix)
                     try:
                         await finish_thread(shutil.copyfile, path, pin)
+                        audio_pin = None
+                        if audio_path:
+                            audio_pin = Path(work.name) / ("audio" + Path(audio_path).suffix)
+                            await finish_thread(shutil.copyfile, audio_path, audio_pin)
                     except BaseException:
                         work.cleanup()
                         raise
@@ -332,12 +359,16 @@ async def inspect(event, config, path, question="", *, context=None):
                         return ""
                     async with asyncio.timeout(NATIVE_TIMEOUT):
                         answer = await asyncio.to_thread(_pinned_read, work, pin, question or event._native_instruction,
-                                                         config, cancelled)
+                                                         config, cancelled, audio_pin)
                     if cancelled.is_set():
                         return ""
                     event._native_notice = ""
                     event._native_answer = answer
                     return answer
+                except QuotaUnavailable:
+                    reason = "今日精看配额已满或不可用"
+                except MediaToolError as error:
+                    reason = str(error)
                 except TooLong:
                     reason = f"视频超过精看时长上限 {config.native_video_max_sec} 秒"
                 except asyncio.CancelledError:

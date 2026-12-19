@@ -1010,14 +1010,20 @@ class Dive:
             if target.get('kind') in ('atme', 'replyme') and not pid:
                 return
             key = f'{tid}:{pid or 0}'
-            now = time.time()
+            owner = self.account
             try:
+                token = await self.client.tbs()
+                if (not token or (not manual and not await self.is_awake(time.time()))
+                        or self.account is not owner or not self.writable()
+                        or not self.permits("ENABLE_LIKE", target.get("bar"))):
+                    return
+                now = time.time()
                 if not self.store.claim('like', key, now):
                     return
                 if not self.store.reserve_count('like', now, DAILY_LIKE_LIMIT):
                     self.store.unclaim('like', key)
                     return
-                await self.client.agree(tid, pid, is_comment=bool(child))
+                await self.client.agree(tid, pid, is_comment=bool(child), token=token)
             except (AuthError, RiskError) as error:
                 self.write_rejected(error)
                 await self.health()

@@ -1,5 +1,7 @@
 import ast
 import logging
+import subprocess
+import sys
 from pathlib import Path
 
 from astrbot_plugin_media_surf.media.core.logging import get_logger
@@ -15,6 +17,8 @@ def test_no_stdlib_logging_in_plugin():
                 assert all(n.name.split(".")[0] != "logging" for n in node.names), path
             elif isinstance(node, ast.ImportFrom) and not node.level:
                 assert node.module.split(".")[0] != "logging", path
+                if node.module == "astrbot":
+                    assert all(n.name != "logger" for n in node.names), path
 
 
 def test_tagged_host_logging(caplog):
@@ -34,3 +38,24 @@ def test_tagged_host_logging(caplog):
         "[Test] level=error", "[Test] failed sample",
     ]
     assert records[-1].exc_info[0] is ValueError
+
+
+def test_worker_without_host():
+    root = Path(__file__).resolve().parents[1]
+    check = '''
+import sys
+sys.modules["astrbot"] = None
+sys.path.insert(0, sys.argv[1])
+from media import overseas_extract
+assert overseas_extract.web.logger is None
+assert overseas_extract.web.fallback_proxy("not a url") is None
+'''
+    subprocess.run([sys.executable, "-I", "-B", "-c", check, str(root)], check=True, timeout=25,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def test_worker_modules_use_the_host_logger():
+    from astrbot.api import logger
+    from astrbot_plugin_media_surf.media import activity, daily_brief_web
+
+    assert activity.logger is daily_brief_web.logger is logger

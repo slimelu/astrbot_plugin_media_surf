@@ -602,7 +602,8 @@ class VideoPipeline:
                                                    storyboard_path=storyboard_path, allow_truncate=allow_truncate,
                                                    max_chars=max_chars, frame_limit=frame_limit, umo=umo,
                                                    peaks=peaks, alignment=alignment, subtitle_cap=subtitle_cap)
-                if answer := await inspect(event, config, source, context=self.context):
+                if answer := await inspect(event, config, source, context=self.context,
+                                           audio_path=separate_audio[0] if allow_audio and separate_audio else None):
                     ref = ""
                     if scope:
                         try:

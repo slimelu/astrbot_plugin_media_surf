@@ -23,7 +23,8 @@ from .sqlite import connect, readonly
 from .tasks import finish_thread
 
 
-COOLDOWN = 90 * 60
+COOLDOWN = 55 * 60  # 所有来源共用，首次发送至少间隔 55 分钟。
+_COOLDOWN_HINT = f"分享间隔至少 {COOLDOWN // 60} 分钟"
 ACTIVE_WINDOW = 6 * 3600
 TOPIC_WINDOW = 48 * 3600
 SOURCE_LIMITS = {"bili": 3, "hot": 2, "tieba": 1}
@@ -394,7 +395,7 @@ class ShareGate:
 
         def cooldown(stamp):
             minutes = math.ceil((stamp + COOLDOWN - now) / 60)
-            return reject("cooldown", f"距上次分享冷却中，剩余 {minutes} 分钟")
+            return reject("cooldown", f"{_COOLDOWN_HINT}，剩余 {minutes} 分钟")
 
         if score is not None and min_score is not None:
             if not all(type(n) in (int, float) and 0 <= n <= 10 for n in (score, min_score)):
@@ -434,13 +435,15 @@ class ShareGate:
     async def _check_route(self, title, url, reject, previous, resolved):
         now = self.clock()
         qq, wechat = self.owners()
+        if in_window(datetime.fromtimestamp(now), self.sleep_start, self.sleep_end):
+            return reject("quiet_hours", "处于夜间免打扰时段")
         target, recent_at, topics = await self._route_history(qq, wechat, now, resolved=resolved)
         self._companion_at = recent_at
         if not private_target(target):
             return reject("no_channel", "无可用发送渠道")
         if recent_at > now - COOLDOWN:
             minutes = math.ceil((recent_at + COOLDOWN - now) / 60)
-            return reject("cooldown", f"距上次分享冷却中，剩余 {minutes} 分钟")
+            return reject("cooldown", f"{_COOLDOWN_HINT}，剩余 {minutes} 分钟")
         topics = previous + topics
         if (title or url) and any(same_topic(title, url, *topic) for topic in topics):
             return reject("same_topic", "近 48 小时已经分享过同一话题")
@@ -455,9 +458,8 @@ class ShareGate:
             if state["busy"]:
                 return reject("conversation_busy", "正在对话，暂缓分享")
             if state.get("available") is False and not state.get("installed"):
-                if in_window(datetime.fromtimestamp(now), self.sleep_start, self.sleep_end):
-                    return reject("quiet_hours", "处于夜间免打扰时段")
-            elif (umo == target or state.get("available")) and not state["idle_ready"]:
+                continue
+            if (umo == target or state.get("available")) and not state["idle_ready"]:
                 return reject("not_idle", "当前会话尚未空闲")
         if (qq, wechat) != tuple(self.owners()):
             return reject("route_changed", "接收渠道已变更，取消本次分享")
@@ -522,13 +524,17 @@ class ShareGate:
                         return False
                     # An interrupted lookup must not consume the key. From the first
                     # send attempt onwards keep it, even when the result is unknown.
+                    # 原链跟随已确认的正文，即使间隔 1.2 秒后进入免打扰窗。
                     if not reserved:
+                        if in_window(datetime.fromtimestamp(self.clock()), self.sleep_start, self.sleep_end):
+                            failure = ("quiet_hours", "处于夜间免打扰时段")
+                            return False
                         self._flush_receipts()
                         day = datetime.fromtimestamp(self.clock()).date().isoformat()
                         with closing(self._connect()) as db, db:
                             latest = db.execute("SELECT MAX(sent_at) FROM surf_shares").fetchone()[0] or 0
                             if max(latest, self._companion_at) > self.clock() - COOLDOWN:
-                                failure = ("cooldown", "分享冷却中")
+                                failure = ("cooldown", _COOLDOWN_HINT)
                                 return False
                             total, used = db.execute("""
                                 SELECT COUNT(*), COUNT(CASE WHEN source = ? THEN 1 END)

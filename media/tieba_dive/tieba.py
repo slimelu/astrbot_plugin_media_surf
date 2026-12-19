@@ -993,12 +993,12 @@ class TiebaClient:
                 "target_uid": target["uid"] or item["target_uid"],
                 "target_portrait": target["portrait"] or item["target_portrait"]}
 
-    async def agree(self, tid, pid=None, *, is_comment=False, token=None):
+    async def agree(self, tid, pid=None, *, is_comment=False, token):
         tid = str(_id_number(tid))
         pid = str(_id_number(pid)) if pid not in (None, '', 0, '0') else '0'
         obj_type = '3' if pid == '0' else '2' if is_comment else '1'
         result = await self._form("/c/c/agree/opAgree", thread_id=tid, post_id=pid,
-                                  obj_type=obj_type, content_type=obj_type, tbs=token if token is not None else await self.tbs(),
+                                  obj_type=obj_type, content_type=obj_type, tbs=token,
                                   agree_type="2", op_type="0")
         if 0 not in _json_codes(result):
             raise ProtocolError("贴吧未确认点赞成功")

@@ -7,6 +7,7 @@ from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, MagicMock
 
+import httpx
 import pytest
 from PIL import Image
 from astrbot.core.message.components import Plain, Reply, Video
@@ -79,8 +80,24 @@ async def test_paid_timeline_roundtrip(service, tmp_path, monkeypatch):
     src = tmp_path / "video.mp4"
     src.write_bytes(b"sample")
     answer = "[00:04] 入场｜你好｜兴奋｜BGM/音效 鼓｜蓝衣\n[01:20] 落幕｜晚安｜平静｜风声｜星空"
-    api = Mock(return_value=answer)
-    monkeypatch.setattr(native, "analyze", api)
+    calls = []
+
+    def respond(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"deleted": True})
+        if request.url.path == "/v1/files":
+            return httpx.Response(200, json={"id": "demo"})
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "video_read_call"}, {"type": "message", "content": [{"type": "output_text", "text": answer}]},
+        ]})
+
+    # Keep the actual quota reservation inside analyze, before the first upload.
+    client = httpx.Client
+    monkeypatch.setattr(native, "prepare_video", lambda path, *args, **kw: path)
+    monkeypatch.setattr(native, "credentials", lambda cfg: ("fixture", None))
+    monkeypatch.setattr(native, "record_usage", Mock())
+    monkeypatch.setattr(native.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
     ev = event("这个人的衣服能不能给我精看清楚")
     result = await svc.pipe.describe(src, event=ev, native_current=True, source_probe=(90, True))
     assert result["ref"] and result["text"] == answer
@@ -92,7 +109,7 @@ async def test_paid_timeline_roundtrip(service, tmp_path, monkeypatch):
     assert "星空" in req.extra_user_content_parts[0].text and "蓝衣" not in req.extra_user_content_parts[0].text
     assert "配额" in await native.recent(svc, event("精看"))
     assert "仅限" in await native.recent(svc, event("不用精看"), tool=True)
-    api.assert_called_once()
+    assert calls == [("POST", "/v1/files"), ("POST", "/v1/responses"), ("DELETE", "/v1/files/demo")]
 
 
 async def test_owner_tool_no_magic_prefix(service, tmp_path, monkeypatch):

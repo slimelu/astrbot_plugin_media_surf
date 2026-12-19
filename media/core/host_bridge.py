@@ -60,6 +60,25 @@ async def mobile_target_context(context, umo):
     return None
 
 
+async def companion_persona(context, umo):
+    from astrbot.core.session_overrides import get_overrides
+
+    overrides = await get_overrides(umo)
+    if overrides.get("agent.config.persona.persona_id") or overrides.get("agent.config.persona_id"):
+        return None
+    resolved = await mobile_target_context(context, umo)
+    if not resolved:
+        return None
+    session, _, ctx = resolved
+    guard = session.runtime.controller.native_extensions.persona_guard
+    persona = await resolve(guard(ctx.scope, ctx.role_binding))
+    if (isinstance(persona, dict) and persona.get("resolved") is True
+            and persona.get("persona_id") == ctx.role_binding.role.subject_id
+            and persona.get("bot_id") == ctx.scope.bot_id and persona.get("account_id") == ctx.scope.account_id):
+        return {"prompt": persona.get("prompt")}
+    return None
+
+
 def quiet_arc(start, end, kind, label):
     return {"start": start, "end": end, "kind": kind, "label": label}
 
@@ -472,7 +491,7 @@ async def send_share_two_part(context, umo, text, url, base_key, on_text_sent, *
             if suffix == "text":
                 on_text_sent()
                 if url:
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(1.2)
         return True
     finally:
         if history and cid:

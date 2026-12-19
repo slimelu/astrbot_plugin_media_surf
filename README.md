@@ -6,7 +6,7 @@
 
 [![AstrBot 4.30+](https://img.shields.io/badge/AstrBot-4.30%2B-5865F2)](https://github.com/AstrBotDevs/AstrBot)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](https://www.python.org/)
-[![Release v3.3.3](https://img.shields.io/badge/Release-v3.3.3-16865B)](https://github.com/slimelu/astrbot_plugin_media_surf/tree/v3.3.3)
+[![Release v3.4.0](https://img.shields.io/badge/Release-v3.4.0-16865B)](https://github.com/slimelu/astrbot_plugin_media_surf/tree/v3.4.0)
 [![MIT](https://img.shields.io/badge/License-MIT-CA8214)](LICENSE)
 
 [核心亮点](#核心亮点一览) · [系统架构](#系统架构) · [快速安装与配置](#快速安装与配置) · [安全边界](#安全与隐私边界) · [FAQ](#常见问题-faq)
@@ -46,7 +46,7 @@
 
 **先筛选，再复评**　默认尝试用 `gemini-decision-2` 的 Decisions API 返回选项和概率，无需生成正文（输出 Token 可为 0）。预筛可用低清图，多模态早停跳过的候选不扣看片配额。没有可用凭据时回退到文本模型。观看评分只用于筛选，分享或互动前还要独立复评，将外部标题、帖子和评论作为不可信数据隔离。
 
-**分享节奏**　各来源共用 ShareGate，默认每天最多 4 条，间隔至少 90 分钟，近 48 小时内相同主题去重，23:00–08:30 免打扰。来源自身的配额也会生效。将 `share_gate.daily_limit` 设为 0 可暂停主动分享。
+**分享节奏**　各来源共用 ShareGate，默认每天最多 4 条，间隔至少 55 分钟，近 48 小时内相同主题去重，23:00–08:30 免打扰。来源自身的配额也会生效。将 `share_gate.daily_limit` 设为 0 可暂停主动分享。
 
 **回看简报**　主人私聊发送 `/简报` 查看今日内容。工作台可按日期回看近 30 天归档、查看来源健康度、在线试抓 RSS 和导入预设订阅包。
 
@@ -115,7 +115,7 @@ python -m pip install -r data/plugins/astrbot_plugin_media_surf/requirements.txt
 
 1. 在 AstrBot 配好常用模型，发一条公开 B 站链接或公众号文章，在「冲浪工作台 → 媒体解析」查看结果。`general.video_visual_provider_id` 留空时依次尝试宿主识图模型、当前会话模型和默认模型。
 2. 如果其他插件也会回复同一链接，在「链接解析与附件 → 跳过这些平台」设置 `discussion.disabled_platforms`。
-3. 需要主人指令或主动分享时，在 `access.owner_qq_umo`（QQ 或其他平台）或 `access.owner_wechat_umo`（微信）填入完整私聊会话标识。按需登录对应平台，再分别开启浏览、互动或分享。
+3. 需要主人指令或主动分享时，在 `access.owner_qq_umo`（QQ 或其他平台）或 `access.owner_wechat_umo`（微信）填入完整私聊会话标识。私聊机器人发 `/sid` 即可复制填入。按需登录对应平台，再分别开启浏览、互动或分享。
 4. 抖音排程可在工作台调整。下表是每日上限，清醒时段不足时实际轮数会减少。
 
 | 配置键 | 范围 | 默认值 |

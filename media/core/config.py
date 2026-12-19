@@ -297,15 +297,19 @@ async def with_private_persona(context, prompt, umo=""):
 
     target = private_target(umo)
     manager = getattr(context, "persona_manager", None)
-    if manager is None or (umo and not target):
+    if umo and not target:
         return with_persona(context, prompt, umo)
 
     body = ""
     if target:
-        body = await _persona_body(lambda: manager.resolve_selected_persona(umo=umo, platform_name=target[0]), 2500)
-        if not body:
+        from .host_bridge import companion_persona
+
+        body = await _persona_body(lambda: companion_persona(context, umo), 2500)
+        if not body and manager is not None:
+            body = await _persona_body(lambda: manager.resolve_selected_persona(umo=umo, platform_name=target[0]), 2500)
+        if not body and manager is not None:
             body = await _persona_body(lambda: manager.get_default_persona_v3(umo), 2500)
-    if not body:
+    if not body and manager is not None:
         body = await _persona_body(lambda: manager.get_default_persona_v3(), 2500)
     if not body:
         return with_persona(context, prompt, umo)

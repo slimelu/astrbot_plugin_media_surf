@@ -132,6 +132,7 @@ class BiliSurf:
         self._verify_task = None
         self._maintenance_task = None
         self._closing = False
+        self._schedule_revision = 0
         self._running = False
         self._watch_log_dirty = False
 
@@ -206,7 +207,7 @@ class BiliSurf:
         times = schedule_times(now, self.settings) if self.settings["enabled"] and mode != "companion" else []
         if mode == "floating":
             completed = [job["due_at"] for job in self.db.jobs("round", since=self.day_start())
-                         if job["status"] in {"running", "done"}
+                         if (job["status"] == "done" or job["status"] == "running" and self._running)
                          and (configured_mode == "companion" or job["key"].startswith("plan:"))]
             last_start = max(self.db.get("last_plan_started", 0), max(completed, default=0))
             if configured_mode == "companion":
@@ -215,6 +216,7 @@ class BiliSurf:
             times = [slot for slot in times if slot.timestamp() >= earliest][:max(0, self.settings["rounds_per_day"] - len(completed))]
         slots = ((f"plan:{slot.strftime('%Y-%m-%d:%H:%M')}", slot.timestamp()) for slot in times if slot >= now)
         self.db.replace_schedule(slots, signature=signature)
+        self._schedule_revision += 1
 
     async def dashboard(self):
         companion = await companion_state(self.context, self.owner_umo)
@@ -281,7 +283,7 @@ class BiliSurf:
     async def add_watchlist(self, video_ref, owner_note="", *, owner_umo=None):
         reference = str(video_ref or "").strip()
         if urlsplit(reference).hostname == "b23.tv":
-            reference = await self.safe_read(self.api.expand_short(reference), "")
+            reference = await self.safe_read(self.api.expand_short(bili_target(reference) or ""), "")
         target = bili_target(reference)
         selected = split_bili_reference(target) if target else None
         if not selected or not selected[0].startswith("BV") or len(str(owner_note or "")) > 4000:
@@ -296,7 +298,7 @@ class BiliSurf:
         now = time.time()
         payload = {"bvid": bvid, "page": page, "owner_note": note, "owner_umo": owner,
                    "expires_at": now + _WATCHLIST_TTL}
-        queued = self.db.enqueue_watchlist(key, f"{key}:{uuid.uuid4().hex[:10]}", payload, now)
+        queued = await finish_thread(self.db.enqueue_watchlist, key, f"{key}:{uuid.uuid4().hex[:10]}", payload, now)
         self._wakeup.set()
         return {"status": "queued" if queued else "already_queued", "bvid": bvid, "page": page, "due_at": now}
 
@@ -328,20 +330,23 @@ class BiliSurf:
             if not all(active.get(field) for field in AUTH_FIELDS):
                 return "login_required"
             identity = credential_key(active)
-            state = self.db.get("credential_check", {})
+            state = await finish_thread(self.db.get, "credential_check", {})
             if state.get("identity") != identity:
                 state = {}
             now = time.time()
             healthy = state.get("status") in {"current", "refreshed"}
+            failures = state.get("failures", 0)
+            failures = min(6, max(0, failures)) if type(failures) is int else 0
             if scheduled:
-                interval = _RENEWAL_INTERVAL if healthy else _RENEWAL_RETRY
+                retry = min(_RENEWAL_INTERVAL, _RENEWAL_RETRY * 2 ** max(0, failures - 1))
+                interval = _RENEWAL_INTERVAL if healthy else retry
             else:
                 interval = 0 if healthy else _MANUAL_RENEWAL_RETRY
             if now - state.get("last_attempt_at", 0) < interval:
                 return state.get("status", "refresh_failed")
             state = {**state, "identity": identity, "last_attempt_at": now, "status": "checking"}
             state.setdefault("last_success_at", 0)
-            self.db.set("credential_check", state)
+            await finish_thread(self.db.set, "credential_check", state)
             status = await self._renew.run()
             current_identity = credential_key(self.services.cookies.get())
             if current_identity != identity or status == "login_expired":
@@ -350,7 +355,8 @@ class BiliSurf:
                 state.update(identity=self._renew.checked_identity, status=status)
                 if self._renew.validated and status in {"current", "refreshed", "refreshed_unconfirmed"}:
                     state["last_success_at"] = time.time()
-                self.db.set("credential_check", state)
+                state["failures"] = min(6, failures + 1) if status == "refresh_failed" else 0
+                await finish_thread(self.db.set, "credential_check", state)
             return status
 
     def clear_cooldown(self):
@@ -469,7 +475,7 @@ class BiliSurf:
         if not self.settings["enabled"]:
             return
         if self.settings["verify_enabled"] and (self._verify_task is None or self._verify_task.done()):
-            due = self.db.due(now, verify=True)
+            due = await finish_thread(self.db.due, now, verify=True)
             if due:
                 self._verify_task = asyncio.create_task(self._run_job(due[0]))
         if self._job_task is not None and not self._job_task.done():
@@ -480,19 +486,23 @@ class BiliSurf:
             return
         due_watchlist = None
         pending_pulse = None
-        for job in self.db.due(now, verify=False):
+        revision = self._schedule_revision
+        due = await finish_thread(self.db.due, now, verify=False)
+        if self._closing or settings is not self.settings or revision != self._schedule_revision:
+            return
+        for job in due:
             key = job["key"]
             if job["kind"] == "watchlist" and now >= job["payload"]["expires_at"]:
-                self.db.mark(key, "expired", result="expired")
+                await finish_thread(self.db.mark, key, "expired", result="expired")
                 continue
             elif job["kind"] == "round" and job["due_at"] < self.day_start():
-                self.db.mark(key, "skipped", result="day_elapsed")
+                await finish_thread(self.db.mark, key, "skipped", result="day_elapsed")
                 continue
             if key.startswith("idle:"):
                 if linked:
                     pending_pulse = job
                 else:
-                    self.db.mark(key, "skipped", result="companion_unavailable")
+                    await finish_thread(self.db.mark, key, "skipped", result="companion_unavailable")
                 continue
             if job["kind"] == "watchlist" and linked:
                 if due_watchlist is None:
@@ -505,9 +515,9 @@ class BiliSurf:
                 earliest = last_start + self.settings["min_gap_minutes"] * 60
                 if now < earliest:
                     if datetime.fromtimestamp(earliest).date() == _clock().date():
-                        self.db.mark(key, "pending", due_at=earliest)
+                        await finish_thread(self.db.mark, key, "pending", due_at=earliest)
                     else:
-                        self.db.mark(key, "skipped", result="day_elapsed")
+                        await finish_thread(self.db.mark, key, "skipped", result="day_elapsed")
                     continue
             if ready:
                 self._job_task = asyncio.create_task(self._run_job(job))
@@ -515,7 +525,7 @@ class BiliSurf:
         if ready and linked and companion["idle_ready"] and self._companion_round_due(now):
             if pending_pulse is None:
                 key = "idle:" + uuid.uuid4().hex
-                self.db.enqueue(key, "round", {}, now)
+                await finish_thread(self.db.enqueue, key, "round", {}, now)
                 pending_pulse = {"key": key, "kind": "round"}
             self._job_task = asyncio.create_task(self._run_job(pending_pulse, watchlist=due_watchlist))
             return
@@ -579,20 +589,42 @@ class BiliSurf:
 
     async def _run_job(self, job, *, watchlist=None):
         claimed = False
+        settling = False
+        started_at = None
+        planned = job["key"].startswith("plan:")
+        revision = self._schedule_revision
+        settings = self.settings
+
+        def stale_plan():
+            return planned and (revision != self._schedule_revision or any(
+                settings[k] != self.settings[k] for k in (*_PLAN_FIELDS, "enabled")
+            ))
+
+        async def release_claim():
+            if stale_plan():
+                await finish_thread(self.db.mark, job["key"], "skipped", result="schedule_changed")
+            else:
+                await finish_thread(self.db.mark, job["key"], "pending")
+
         try:
-            settings = self.settings
             if (not settings["enabled"] or (job["kind"] != "verify" and await self._quiet())
                     or self._closing or settings is not self.settings):
                 return
-            claimed = self.db.claim(job["key"])
+            # finish_thread drains a cancelled claim before re-raising. Preserve its result for rollback.
+            def claim():
+                nonlocal claimed
+                claimed = self.db.claim(job["key"])
+
+            await finish_thread(claim)
             if not claimed:
+                return
+            if self._closing or settings is not self.settings or stale_plan():
+                settling = True
+                await release_claim()
                 return
             if job["kind"] == "round":
                 self._running = True
-                now = time.time()
-                self.db.set("last_round_at", now)
-                if job["key"].startswith("plan:"):
-                    self.db.set("last_plan_started", now)
+                started_at = time.time()
                 if watchlist is None:
                     result = await self._round()
                 else:
@@ -608,14 +640,16 @@ class BiliSurf:
                     result = await self.api.verify(payload["aid"], payload["rpid"], payload.get("root", ""))
                     if payload.get("account") != self._account_hash():
                         result = "account_changed"
+            # A cancellation during the final write must not requeue a completed action.
+            settling = True
             if result == "retry":
-                self.db.mark(job["key"], "pending", due_at=time.time() + 30 * 60)
+                await finish_thread(self.db.mark, job["key"], "pending", due_at=time.time() + 30 * 60)
             else:
-                self.db.mark(job["key"], "done", result=result)
+                await finish_thread(self.db.mark, job["key"], "done", result=result)
         except asyncio.CancelledError:
-            if claimed:
+            if claimed and not settling:
                 try:
-                    self.db.mark(job["key"], "pending")
+                    await release_claim()
                 except Exception as error:
                     logger.warning(f"B站任务取消回退失败 ({type(error).__name__})")
             raise
@@ -623,10 +657,10 @@ class BiliSurf:
             logger.warning(f"B站任务 {job.get('kind', 'unknown')} 跳过 ({type(error).__name__})")
             try:
                 try:
-                    self._risk(error)
+                    await finish_thread(self._risk, error)
                 finally:
                     if claimed:
-                        self.db.mark(job["key"], "skipped", result="failed")
+                        await finish_thread(self.db.mark, job["key"], "skipped", result="failed")
             except Exception as recovery_error:
                 logger.warning(f"B站任务失败处理异常 ({type(recovery_error).__name__})")
         finally:
@@ -638,9 +672,15 @@ class BiliSurf:
                             if await self.safe_read(finish_thread(self.db.export_watch_log), None) is None:
                                 self._watch_log_dirty = True
                     finally:
-                        if job["kind"] == "round":
+                        if started_at is not None:
                             self._running = False
-                            self.db.set("last_round_at", time.time())
+
+                            def record_round():
+                                self.db.set("last_round_at", time.time())
+                                if planned:
+                                    self.db.set("last_plan_started", started_at)
+
+                            await finish_thread(record_round)
                 except Exception as error:
                     logger.warning(f"B站任务收尾失败 ({type(error).__name__})")
 

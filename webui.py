@@ -35,7 +35,6 @@ from astrbot.api.web import (
 from .media import activity, daily_brief_web
 from .media.activity import MediaActivity, PLATFORMS
 from .media.core import share_gate
-from .media.daily_brief_web import douyin_error
 from .media.media_io import find_ffmpeg
 from .media.public_http import public_target
 from .media.auth.qrlogin import LoginStatus
@@ -395,7 +394,7 @@ def _health(rows, private):
         else:
             state = "ok"
         result.append({"http_status": code if 100 <= code <= 599 else 0,
-                       "error": douyin_error(row.get("error")) if name == "douyin" and state == "error" else "",
+                       "error": daily_brief_web.health_error(row.get("error"), code) if state == "error" else "",
                        "name": {"douyin": "抖音热榜", "zhihu": "知乎热榜", "weibo": "微博热搜"}.get(name, name),
                        "status": state, "count": count, "not_modified": cached,
                        "latency_ms": _count(row.get("latency_ms", row.get("ms", row.get("elapsed_ms"))), None)})
@@ -1321,18 +1320,28 @@ class WebUI:
 
     async def media_doctor(self):
         # No login refresh, profile opening, remote probes or test inference.
-        def tools():
-            return bool(find_ffmpeg()), bool(shutil.which("yt-dlp") or find_spec("yt_dlp"))
+        from .media.native_video import credentials, media_tool
 
-        ffmpeg, ytdlp = await finish_thread(tools)
+        cfg = self.services.config
+        enabled = getattr(cfg, "enable_native_video_api", False) is True
+
+        def tools():
+            try:
+                ready = bool(credentials(cfg)[0])
+            except (OSError, ValueError, LookupError, TypeError, AttributeError):
+                ready = False
+            return (bool(find_ffmpeg()), bool(media_tool("ffprobe")), bool(media_tool("ffmpeg")),
+                    bool(shutil.which("yt-dlp") or find_spec("yt_dlp")), ready)
+
+        ffmpeg, ffprobe, native_ffmpeg, ytdlp, ready = await finish_thread(tools)
         checks = []
 
         def check(key, name, state, detail):
             checks.append({"key": key, "name": name, "status": state, "detail": detail})
 
-        for key, name, found in (("ffmpeg", "ffmpeg", ffmpeg), ("yt_dlp", "yt-dlp", ytdlp)):
+        for key, name, found in (("ffmpeg", "ffmpeg", ffmpeg), ("ffprobe", "ffprobe", ffprobe),
+                                 ("yt_dlp", "yt-dlp", ytdlp)):
             check(key, name, "ok" if found else "warn", "已找到" if found else "未找到，请检查安装")
-        cfg = self.services.config
         proxy = getattr(cfg, "fallback_proxy", "")
         resolve = getattr(daily_brief_web, "fallback_proxy", None)
         active = await finish_thread(resolve, proxy) if callable(resolve) else proxy
@@ -1356,7 +1365,15 @@ class WebUI:
                      and is_codex_gateway(provider) and getattr(provider, "client", None) is not None)
         check("native_audio", "原生听音", "ok" if audio else "info",
               "已配置兼容网关，未试调" if audio else "未启用或当前路由不支持")
-        check("native_video", "原生视频", "info", "预留能力，当前使用故事板")
+        model = _text(getattr(cfg, "native_video_model", ""), limit=80)
+        detail = ["已启用" if enabled else "未启用", model or "未设置模型",
+                  "凭据已就绪，未联网验证" if ready else "凭据未就绪"]
+        if enabled and not native_ffmpeg:
+            detail.append("缺少转码用 ffmpeg")
+        if enabled and not ffprobe:
+            detail.append("缺少 ffprobe")
+        state = "ok" if ready and model and native_ffmpeg and ffprobe else "warn"
+        check("native_video", "原生视频", state if enabled else "info", " · ".join(detail))
         bili = getattr(self.services, "is_logged_in", lambda: False)()
         check("bilibili", "B 站登录", "ok" if bili else "warn", "本地已登录" if bili else "待扫码")
         auth = getattr(getattr(self.tieba_dive, "dive", None), "auth_status", None)

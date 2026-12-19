@@ -1,6 +1,7 @@
 """Bilibili web transport and the small set of operations used by surf."""
 
 import asyncio
+from contextlib import AsyncExitStack
 import html
 import json
 import math
@@ -16,6 +17,7 @@ from ..auth.cookies import credential_key, http_cookies
 from ..core.constants import DEFAULT_USER_AGENT
 from ..core.logging import get_logger
 from ..public_http import bounded_chunks
+from ..parsing.message_router import _page_query
 
 
 API = "https://api.bilibili.com"
@@ -155,9 +157,24 @@ class BiliAPI:
         headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": origin + "/", "Origin": origin}
         if active:
             headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in http_cookies(active).items())
-        async with self._session().request(
-            method, url, params=params, data=data, headers=headers, allow_redirects=False,
-        ) as response:
+        options = dict(params=params, data=data, headers=headers, allow_redirects=False)
+        async with AsyncExitStack() as stack:
+            try:
+                response = await stack.enter_async_context(self._session().request(method, url, **options))
+            except (aiohttp.ClientConnectionError, TimeoutError) as error:
+                if (method != "GET" or url != "https://passport.bilibili.com/x/passport-login/web/cookie/info"
+                        or isinstance(error, (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch))):
+                    raise
+                from ..daily_brief_web import fallback_proxy
+
+                configured = getattr(getattr(self.services, "config", None), "fallback_proxy", "")
+                if not isinstance(configured, str) or not configured.strip():
+                    raise
+                proxy = fallback_proxy(configured)
+                if not proxy or urlsplit(proxy).scheme not in {"http", "https"}:
+                    raise
+                self._check_account(identity)
+                response = await stack.enter_async_context(self._session().request(method, url, proxy=proxy, **options))
             status = response.status
             try:
                 # Error responses may carry a login-expired business code too.
@@ -215,10 +232,15 @@ class BiliAPI:
         source = urlsplit(value)
         if source.scheme != "https" or source.netloc != "b23.tv" or not re.fullmatch(r"/[A-Za-z0-9_-]{1,40}", source.path):
             return ""
+        page = _page_query(source)
         async with self._session().get("https://b23.tv" + source.path, allow_redirects=False) as response:
             chosen = response.headers.get("Location", "")
             target = urlsplit(chosen)
-            return chosen if target.scheme == "https" and target.netloc in {"www.bilibili.com", "m.bilibili.com"} else ""
+            if target.scheme != "https" or target.netloc not in {"www.bilibili.com", "m.bilibili.com"}:
+                return ""
+            if page and _page_query(target) is None:
+                return target._replace(query="&".join(filter(None, (target.query, f"p={page}")))).geturl()
+            return chosen
 
     async def profile(self):
         data = await self.read("/x/web-interface/nav")

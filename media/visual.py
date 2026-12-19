@@ -107,6 +107,8 @@ class VideoVisualEvidence:
         except Exception as exc:
             # Optional third-party vision must never discard valid source text.
             code = _error_code(exc)
+            if code == "ffmpeg_unavailable" and extra_timeout(event, config):
+                event._native_notice = "未找到 ffmpeg，请检查安装，已回退到常规资料。"
             if not (result.get("visual_text") or result.get("transcript")):
                 result.update(status="unavailable", text="", frames=[], reason=code[:80])
             logger.info(f"Video visual unavailable: reason={code[:80]}")

@@ -593,15 +593,10 @@ details[open] > summary :is(.diag-arrow, .chevron),
 
 /* Skeleton Placeholders (.sk-*) */
 
-@keyframes skShimmer {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
-}
-
 .sk-group { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); }
 
 .sk-line,
-.sk-thumb,
+.sk-thumb { background: var(--line-strong); }
 
 .sk-row {
   display: flex;
@@ -1321,7 +1316,7 @@ details[open] > summary :is(.diag-arrow, .chevron),
 .st-row-dy .st-row-aside { grid-column: 3; }
 .dy-actions { grid-column: 4; display: flex; align-items: center; gap: 4px; }
 .st-row-dy:hover { background: var(--bg-hover); }
-.dy-watch:is(.is-expanded,:focus-within) .st-row-dy { box-shadow: inset 3px 0 var(--ocean); }
+.dy-watch:is(.is-open,:focus-within) .st-row-dy { box-shadow: inset 3px 0 var(--ocean); }
 .dy-watch .watch-detail { padding: 0 16px 10px; border: 0; background: transparent; }
 .dy-watch .notes-grid { gap: 8px; }
 .dy-watch .note-box { background: rgba(128, 140, 156, .07); padding: 6px 12px; gap: 2px; border-radius: var(--r-sm); }

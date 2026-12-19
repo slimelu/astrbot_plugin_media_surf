@@ -25,7 +25,7 @@ def _load_version() -> str:
         for line in meta.read_text(encoding="utf-8").splitlines():
             key, _, value = line.partition(":")
             if key.strip() == "version":
-                return value.strip().lstrip("vV")
+                return value.strip().strip("\"'").lstrip("vV")
     except OSError:
         pass
     return "0.0.0"
