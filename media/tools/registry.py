@@ -15,7 +15,8 @@ from ..video_ack import AckSession, timing, tool_result
 from ..video_routes import mark_video_turn, protect_video_reply
 
 logger = get_logger("MediaSurf/Tools")
-_VIDEO_TOOL_TIMEOUT = 115
+_VIDEO_TOOL_TIMEOUT = 240
+NATIVE_TOOL_TIMEOUT = 2100  # 240s preparation + 1800s native inspection + 60s cleanup
 _VIDEO_EVIDENCE_LIMIT = 6000
 OWNER_DOCUMENT_TOOL = "media_surf_read_owner_document"
 OWNER_DOCUMENT_TOOLS = frozenset(
@@ -194,6 +195,11 @@ def _make_search_download_tool(services: MediaSurfServices, foreground=None) -> 
             if not isinstance(values, list) or not values or not all(isinstance(value, str) for value in values):
                 return "请提供 BV号、av号或B站视频链接。"
 
+            from ..video_chat import run_tool
+            return await run_tool(services, event, "bili:" + "|".join(values[:3]),
+                                  lambda worker: self._read(worker, values))
+
+        async def _read(self, event, values):
             discussion = services.discussion
             umo = event.unified_msg_origin
             order = discussion.turn_order(event)
@@ -231,6 +237,10 @@ def _make_search_download_tool(services: MediaSurfServices, foreground=None) -> 
                 return "暂未读到视频资料。"
             if not await discussion.still_current(event, scope, umo, records, is_allowed):
                 return "当前会话已切换，请重新读取。"
+            if getattr(event, "_video_chat_worker", False):
+                event._video_chat_tool_ok = any(
+                    r.get("basis") not in {"unavailable", "metadata_only"}
+                    and r.get("evidence_level") != "metadata_only" for r in records)
             result = discussion.render_records(records, umo=umo)
             suffix = "\n（单次可读三条，其余可另读）" if len(values) > 3 else ""
             if len(result) + len(suffix) > _VIDEO_EVIDENCE_LIMIT:
@@ -238,4 +248,4 @@ def _make_search_download_tool(services: MediaSurfServices, foreground=None) -> 
                 result = result[:_VIDEO_EVIDENCE_LIMIT - len(suffix)]
             return result + suffix
 
-    return _ReadVideoTool()
+    return _ReadVideoTool(execution_timeout=NATIVE_TOOL_TIMEOUT)

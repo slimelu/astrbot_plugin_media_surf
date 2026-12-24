@@ -164,6 +164,10 @@ class AckSession:
                 if not signal.done():
                     signal.set_result((self.event, metadata, self.config, self.context))
                 return
+            # Keep the shared signal above for private followers of this flight.
+            if (":GroupMessage:" in self.origin and self.action in {
+                    "video", "video_native_inspect", "video_rewatch", "bilibili_search_download", "xiaohongshu_read"}):
+                return
             if self.parent and self.parent.event is self.event and self.parent.task:
                 return
             if self.live():

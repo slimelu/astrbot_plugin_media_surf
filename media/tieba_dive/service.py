@@ -56,7 +56,7 @@ class TiebaConfig(dict):
 
         for key, value in (("ENABLE_ROAM", False), ("ROAM_MAX_ACTIVE_BARS", 6),
                            ("ROAM_DAILY_REPLY_LIMIT", 12), ("ROAM_DAILY_LIKE_LIMIT", 15),
-                           ("ROAM_BLOCKED_BARS", [])):
+                           ("ROAM_BLOCKED_BARS", []), ("READ_ONLY_BARS", [])):
             self.setdefault(key, value)
 
     def save_config(self):
@@ -118,7 +118,7 @@ class TiebaDive:
             try:
                 self.config.upgrade_schedule()
                 store = Store(directory, self.config)
-                self.dive = Dive(store, TiebaClient(store.cuid, store.credentials), self.context, self.config,
+                self.dive = Dive(store, TiebaClient(store.cuid, store.credentials, self.config), self.context, self.config,
                                  host_data=self.host_data, media_data=self.media_data,
                                  access=self.root_config, bili_rows=self.bili_rows, share_gate=self.share_gate)
                 if self.config["enabled"] is True:
@@ -328,16 +328,18 @@ class TiebaDive:
                 rate = f"{data['verified_public']}/{total}（{data['verified_public'] / total:.0%}）" if total else '暂无验楼'
                 until = data['breaker_until']
                 breaker = datetime.fromtimestamp(until).strftime('%m-%d %H:%M') if until > time.time() else '未熔断'
-                bars = '、'.join(self.config.get('BARS', []))
+                bars = '、'.join(dive.allowed_bars())
+                read_only = '、'.join(dive.read_only_bars())
                 yield event.plain_result(redact_ids(
                     f"登录 {status[data['auth_status']]}\n常驻吧 {bars or '无'}\n"
+                    f"只读吧 {read_only or '无'}\n"
                     f"今日签到 {data['daily_signs']}，读帖 {data['daily_reads']}，回帖 {data['daily_replies']}/{data['daily_limit']}\n"
                     f"验楼公开率 {rate}\n写熔断 {breaker}"))
             elif action in ('刷一轮', 'run'):
-                if dive.auth_status in ('unconfigured', 'expired'):
+                if not dive.allowed_bars() and not dive.read_only_bars():
+                    yield event.plain_result("添加「只逛不发」吧名即可匿名逛一轮；如需常驻签到或互动，请先扫码登录并配置常驻贴吧。")
+                elif not dive.read_only_bars() and dive.auth_status in ('unconfigured', 'expired'):
                     yield event.plain_result('请先用 /tieba 登录 扫码')
-                elif not self.config.get("BARS"):
-                    yield event.plain_result("请先在冲浪工作台添加想逛的贴吧。")
                 elif self.round_running(dive):
                     yield event.plain_result('正在逛贴吧')
                 else:

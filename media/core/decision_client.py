@@ -4,14 +4,33 @@ import base64
 import json
 from astrbot.api import logger
 import os
+import threading
 import time
-from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+from pathlib import Path
 
 import httpx
 
 from .config import host_config
 from .llm_usage import record_usage
+
+_SSL_CTX = None
+_ssl_lock = threading.Lock()
+
+
+def _init_ssl_context():
+    global _SSL_CTX
+    with _ssl_lock:
+        if _SSL_CTX is None:
+            _SSL_CTX = httpx.create_ssl_context(trust_env=False)
+        return _SSL_CTX
+
+
+async def ssl_context():
+    if _SSL_CTX is None:
+        return await asyncio.to_thread(_init_ssl_context)
+    return _SSL_CTX
+
 
 LEVELS = ["很差", "较差", "普通", "出色", "极佳"]
 
@@ -51,7 +70,7 @@ def _endpoint(base):
 
 def _key(source):
     if not isinstance(source, dict):
-        source = _provider(source, "")
+        source = next(iter(_providers(source, "")), {})
     keys = source.get("key") or ()
     if isinstance(keys, str):
         return keys.strip()
@@ -60,29 +79,27 @@ def _key(source):
     return next((k.strip() for k in keys if isinstance(k, str) and k.strip()), "")
 
 
-def _provider(context, selected):
+def _providers(context, selected):
     env = [os.getenv(name) for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY")]
-    default = {"key": env}
-    if not selected and _key(default):
-        return default
     config = host_config(context)
     if not config.get("provider_sources") and not config.get("provider"):
         try:
             from astrbot.core.utils.astrbot_path import get_astrbot_data_path
             directory = get_astrbot_data_path()
             if not directory:
-                return default
-            config = json.loads((Path(directory) / "cmd_config.json").read_text("utf-8-sig"))
-            if not isinstance(config, dict):
-                return default
+                config = {}
+            else:
+                config = json.loads((Path(directory) / "cmd_config.json").read_text("utf-8-sig"))
+                if not isinstance(config, dict):
+                    config = {}
         except (ImportError, OSError, ValueError, TypeError, RuntimeError):
-            return default
+            config = {}
 
     def enabled(row):
         return row.get("enable", row.get("enabled", True)) in (True, "true", "1")
 
     providers = [p for p in config.get("provider") or () if isinstance(p, dict)]
-    fallback = default
+    preferred, others = [], []
     for source in [*(config.get("provider_sources") or ()), *providers]:
         if not isinstance(source, dict) or not enabled(source):
             continue
@@ -93,10 +110,14 @@ def _provider(context, selected):
         if (refs and not any(map(enabled, refs))) or not _key(source):
             continue
         if selected and (selected == source.get("id") or any(enabled(p) and p.get("id") == selected for p in refs)):
-            return source
-        if not _key(fallback):
-            fallback = source
-    return fallback
+            preferred.append(source)
+        else:
+            others.append(source)
+    unique = {}
+    for source in [*preferred, *others, *({"key": k} for k in env if k)]:
+        if key := _key(source):
+            unique.setdefault(key, source)
+    return list(unique.values())
 
 
 def _answer(question, result):
@@ -123,41 +144,58 @@ def _answer(question, result):
     raise ValueError("invalid decision")
 
 
+async def _request(source, proxy, model, content, questions):
+    from ..daily_brief_web import _SocksProxy, fallback_proxy
+    key = _key(source)
+    endpoint = _endpoint(source.get("api_base"))
+    host = urlsplit(endpoint).hostname
+    auth = {"x-goog-api-key": key} if host.endswith(".googleapis.com") else {"Authorization": "Bearer " + key}
+    proxy = fallback_proxy(source.get("proxy") or proxy)
+    if proxy and proxy.lower().startswith(("socks5://", "socks5h://")):
+        proxy = _SocksProxy(proxy)
+    async with httpx.AsyncClient(proxy=proxy, timeout=7, trust_env=False,
+                                 verify=await ssl_context(), follow_redirects=False) as client:
+        response = await client.post(
+            endpoint, headers={**auth, "Content-Type": "application/json"},
+            json={"model": model, "input": content, "questions": questions},
+        )
+        if response.status_code != 200:
+            raise ValueError("decision request failed")
+        data = response.json()
+    return data
+
+
 async def decide(context, settings, proxy, text, questions, *, jpeg=None, purpose=""):
     if not settings.get("enable_decision_model", True):
         return None
+    degraded = False
     try:
-        from ..daily_brief_web import _SocksProxy, fallback_proxy
-        async with asyncio.timeout(12):
-            source = await asyncio.to_thread(_provider, context, settings.get("decision_provider_id"))
-            key = _key(source)
-            if not key:
+        async with asyncio.timeout(14):
+            sources = await asyncio.to_thread(_providers, context, settings.get("decision_provider_id"))
+            if not sources:
                 global _warn_after
                 now = time.monotonic()
                 if now >= _warn_after:
                     _warn_after = now + 300
                     logger.warning("DECISION_API no enabled Gemini provider with a usable key; using text fallback")
                 return None
-            endpoint = _endpoint(source.get("api_base"))
-            host = urlsplit(endpoint).hostname
-            auth = {"x-goog-api-key": key} if host.endswith(".googleapis.com") else {"Authorization": "Bearer " + key}
             model = settings.get("decision_model") or "gemini-decision-2"
             content = text
             if jpeg:
                 content = [{"type": "text", "text": text},
                            {"type": "image", "data": base64.b64encode(jpeg).decode("ascii"),
                             "mime_type": "image/jpeg", "resolution": "low"}]
-            proxy = fallback_proxy(source.get("proxy") or proxy)
-            if proxy and proxy.lower().startswith(("socks5://", "socks5h://")):
-                proxy = _SocksProxy(proxy)
-            async with httpx.AsyncClient(proxy=proxy, timeout=9, trust_env=False,
-                                         follow_redirects=False) as client:
-                response = await client.post(
-                    endpoint, headers={**auth, "Content-Type": "application/json"},
-                    json={"model": model, "input": content, "questions": questions},
-                )
-                response.raise_for_status()
-                data = response.json()
+            for index, source in enumerate(sources):
+                try:
+                    async with asyncio.timeout(7):
+                        data = await _request(source, proxy, model, content, questions)
+                    break
+                except Exception:
+                    if index == 0:
+                        degraded = True
+                        logger.warning("DECISION_API request failed; falling back")
+            else:
+                return None
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
             count = usage.get("total_input_tokens", usage.get("input_tokens"))
             record_usage("DECISION_API", {"decision_purpose": purpose, "usage": {
@@ -170,7 +208,7 @@ async def decide(context, settings, proxy, text, questions, *, jpeg=None, purpos
                     raw = answers[key]
                     result[key] = _answer(question, raw)
                 except (KeyError, TypeError, ValueError) as exc:
-                    logger.warning("DECISION_API %s HTTP %d", type(exc).__name__, response.status_code)
+                    logger.warning("DECISION_API %s HTTP %d", type(exc).__name__, 200)
                     continue
                 if question["type"] == "choice" and isinstance(raw, dict):
                     values = raw.get("probabilities")
@@ -185,6 +223,8 @@ async def decide(context, settings, proxy, text, questions, *, jpeg=None, purpos
                 result["probabilities"] = probabilities
             return result or None
     except Exception as exc:
+        if degraded:
+            return None
         status = getattr(getattr(exc, "response", None), "status_code", None)
         logger.warning("DECISION_API %s HTTP %s", type(exc).__name__, status if type(status) is int else "-")
         return None

@@ -21,6 +21,7 @@ DEFAULTS = {
     "reasoning_effort": "medium",
     "sleep_start": "23:00",
     "sleep_end": "08:30",
+    "earliest_start": "09:00",
     "companion_quiet": True,
     "schedule_mode": "companion",
     "manual_times": "09:30, 14:00, 20:00",
@@ -66,7 +67,7 @@ CHOICES = {
     "schedule_mode": {"companion", "floating", "manual"},
     "strategy": {"auto_funnel", "always_visual", "subtitle_only"},
 }
-CLOCKS = {"sleep_start", "sleep_end", "dynamic_start", "dynamic_end"}
+CLOCKS = {"sleep_start", "sleep_end", "earliest_start", "dynamic_start", "dynamic_end"}
 _TIME = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d\Z")
 
 
@@ -118,20 +119,33 @@ def in_window(moment: datetime, start: str, end: str) -> bool:
     return start <= clock < end if start < end else clock >= start or clock < end
 
 
+def before_earliest_start(moment: datetime, earliest_start: str, sleep_start: str = "23:00") -> bool:
+    """Return True when local clock is before earliest_start (00:00..earliest_start-1m)."""
+    del sleep_start
+    if not isinstance(earliest_start, str) or not _TIME.fullmatch(earliest_start):
+        return False
+    earliest_minutes = int(earliest_start[:2]) * 60 + int(earliest_start[3:])
+    if earliest_minutes <= 0:
+        return False
+    return moment.hour * 60 + moment.minute < earliest_minutes
+
+
 def schedule_times(moment: datetime, settings: dict) -> list[datetime]:
     day = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     if settings["schedule_mode"] == "manual":
         return [day.replace(hour=int(value[:2]), minute=int(value[3:])) for value in manual_times(settings["manual_times"])]
+    earliest = settings.get("earliest_start", "")
     waking = [
         day + timedelta(minutes=i)
         for i in range(1440)
         if not in_window(day + timedelta(minutes=i), settings["sleep_start"], settings["sleep_end"])
+        and not before_earliest_start(day + timedelta(minutes=i), earliest, settings["sleep_start"])
     ]
     if not waking:
         return []
     count = settings["rounds_per_day"]
     gap = timedelta(minutes=settings["min_gap_minutes"])
-    rng = random.Random(f"{day.date()}:{count}:{gap}:{settings['sleep_start']}:{settings['sleep_end']}")
+    rng = random.Random(f"{day.date()}:{count}:{gap}:{settings['sleep_start']}:{settings['sleep_end']}:{earliest}")
     latest = []
     for slot in reversed(waking):
         if not latest or latest[-1] - slot >= gap:

@@ -627,12 +627,21 @@
             <i id="xhsLoginDot" class="dot" aria-hidden="true"></i>
             <span id="xhsLoginState">检查中…</span>
           </span>
-          <span class="card-sub">可选 · 仅游客受限时回退</span>
+          <span class="card-sub">定时冲浪需登录</span>
         </div>
         <div class="st-head-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-open-settings="sharing">冲浪设置</button>
           <button id="btnXhsQr" type="button" class="btn btn-sm">扫码登录小红书</button>
           <button id="btnXhsWindow" type="button" class="btn btn-sm" hidden>打开独立登录窗口</button>
         </div>
+      </section>
+
+      <section class="surface-card section-card" aria-label="小红书冲浪">
+        <div class="card-head">
+          <h2 class="card-title">小红书见闻</h2>
+          <span id="xhsSurfStatus" class="card-sub tnum" role="status">检查中…</span>
+        </div>
+        <div id="xhsSurfNotes" class="set-group-body"></div>
       </section>
 
       <!-- 2 & 3. 平台能力矩阵（通栏）+ 画面 / 转写管线双卡 -->
@@ -894,7 +903,7 @@
             <span class="snav-num tnum">05</span><span>解析与群聊</span>
           </button>
           <button class="snav-btn" type="button" data-sg="sharing">
-            <span class="snav-num tnum">06</span><span>抖音、热榜与分享</span>
+            <span class="snav-num tnum">06</span><span>抖音、小红书与分享</span>
           </button>
         </nav>
 

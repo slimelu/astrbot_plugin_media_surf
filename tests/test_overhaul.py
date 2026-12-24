@@ -303,6 +303,8 @@ async def test_bridge_no_stale_fallback(service, monkeypatch, quoted):
 
 
 async def test_frame_real_ffmpeg_and_isolation(service, tmp_path, monkeypatch):
+    if not (native.media_tool("ffmpeg") and native.media_tool("ffprobe")):
+        pytest.skip("ffmpeg unavailable")
     src = tmp_path / "sample.mp4"
     native.run_media("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:duration=1", "-an", src)
     ref = await service.video_cache.remember(SCOPE+"\nowner", src)
@@ -539,6 +541,8 @@ async def test_media_service_close_and_reopen(tmp_path):
 
 
 async def test_real_long_gop_sparse_sampling(tmp_path):
+    if not (native.media_tool("ffmpeg") and native.media_tool("ffprobe")):
+        pytest.skip("ffmpeg unavailable")
     src = tmp_path / "long.mp4"
     native.run_media("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=2:d=1850",
                      "-an", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-g", "90", src)

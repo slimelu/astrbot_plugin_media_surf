@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit
 
@@ -26,7 +27,33 @@ _QUESTION_UNAVAILABLE = (
     "请直接用内置联网搜索检索该知乎问题链接或题号，"
     "若搜索未收录再自然请对方点进具体回答发带 /answer/ 的链接或截图）。"
 )
-_ANSWER_FIELDS = "content,author,question,voteup_count,comment_count,paid_info"
+_ANSWER_FIELDS = "content,author,question,voteup_count,comment_count,paid_info,created_time,updated_time"
+_CST = timezone(timedelta(hours=8))
+
+
+def _dates(data, prefix):
+    """Use explicit source timestamps only, in the publication's local time."""
+    dates = []
+    for label, keys in (("发布", ("created_time", "created", "publishedTime")),
+                        ("更新", ("updated_time", "updated", "updatedTime"))):
+        for key in keys:
+            value = data.get(key)
+            if not value or isinstance(value, bool):
+                continue
+            try:
+                if isinstance(value, str) and not value.isdecimal():
+                    stamp = datetime.fromisoformat(value)
+                    if stamp.tzinfo:
+                        stamp = stamp.astimezone(_CST)
+                else:
+                    seconds = float(value)
+                    stamp = datetime.fromtimestamp(seconds / 1000 if seconds >= 10**12 else seconds, _CST)
+            except (ValueError, OverflowError, OSError, TypeError):
+                continue
+            if stamp.year >= 2010:
+                dates.append(f"{prefix}{label}：{stamp.date()}")
+                break
+    return dates
 
 
 def _identify(url):
@@ -107,7 +134,7 @@ class _Body(HTMLParser):
 
 def _body(value):
     parser = _Body()
-    parser.feed(str(value or ""))
+    parser.feed(value if isinstance(value, str) else "")
     parser.close()
     text = re.sub(r"\n\s*\n+", "\n\n", "".join(parser.chunks)).strip()
     return text, parser.images
@@ -175,16 +202,19 @@ async def fetch(session, url):
             raise ValueError("Zhihu question ID mismatch")
         title = question.get("title")
     else:
+        failures = []
+
         async def part(path, **params):
             try:
                 return await _api(session, f"questions/{item}{path}", url, **params)
-            except _ERRORS:
+            except _ERRORS as exc:
+                failures.append(exc)
                 return {}
 
         async with asyncio.TaskGroup() as group:
-            details = group.create_task(part("", include="detail,answer_count"))
+            details = group.create_task(part("", include="detail,answer_count,created,updated_time"))
             answers = group.create_task(part("/answers", limit=1, sort_by="default",
-                                            include="data[*].content,author,voteup_count,paid_info,question"))
+                                            include="data[*].content,author,voteup_count,paid_info,question,created_time,updated_time"))
             question = await details
             if str(question.get("id")) != item:
                 question = {}
@@ -206,8 +236,8 @@ async def fetch(session, url):
                     parent_id = as_dict(full.get("question")).get("id")
                     if not parent_id or str(parent_id) == item:
                         post = full
-                except _ERRORS:
-                    pass
+                except _ERRORS as exc:
+                    failures.append(exc)
             if not post.get("content"):
                 metadata.append(_QUESTION_UNAVAILABLE)
         title = question.get("title")
@@ -215,10 +245,15 @@ async def fetch(session, url):
         if type(question.get("answer_count")) is int:
             metadata.append(f"回答数：{question['answer_count']}")
 
-    body, pictures = _body(post.get("content") or post.get("excerpt"))
+    content = post.get("content")
+    body, pictures = _body(content if isinstance(content, str) and content else post.get("excerpt"))
     images.extend(pictures)
     if not (detail or body or images):
+        if kind == "questions" and failures:
+            raise failures[0]
         raise ValueError("Zhihu正文为空")
+    dates = _dates(question, "问题") if kind == "questions" else []
+    dates.extend(_dates(post, "文章" if kind == "articles" else "回答"))
     text = "\n\n".join(filter(None, (detail, body)))
     if post.get("paid_info") or post.get("is_paid") or post.get("is_truncated"):
         text += "\n\n（盐选/付费内容，当前仅读到公开节选）"
@@ -227,19 +262,25 @@ async def fetch(session, url):
             metadata.append(f"{label}：{post[key]}")
     content = dict(platform="zhihu", basis="post", url=url, referer=REFERER, title=str(title or "知乎内容"),
                    author=str(as_dict(post.get("author")).get("name") or ""), text=text, images=images,
-                   metadata=metadata)
+                   metadata=dates + metadata, has_date=bool(dates), http_status=200)
     if kind == "questions":
         content["answer_text"] = body
+        if _QUESTION_UNAVAILABLE in metadata:
+            content["answer_unavailable"] = True
+            if failures:
+                content["http_status"] = getattr(failures[0], "status", None)
     return content
 
 
 async def read(url):
     canonical = target(url)
+    status = None
     if canonical:
         try:
             async with direct_session(_HEADERS) as session:
                 return await fetch(session, canonical)
-        except _ERRORS:
-            pass
-    return dict(platform="zhihu", basis="unavailable", url=url, text=_QUESTION_UNAVAILABLE if canonical and _identify(canonical)[0] == "questions"
+        except _ERRORS as exc:
+            status = getattr(exc, "status", None)
+    return dict(platform="zhihu", basis="unavailable", url=canonical or "", http_status=status,
+                text=_QUESTION_UNAVAILABLE if canonical and _identify(canonical)[0] == "questions"
                 else "暂时无法读取知乎公开内容。")

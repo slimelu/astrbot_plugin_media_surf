@@ -91,7 +91,7 @@ def _caption_input(value: str) -> str:
             if len(root.parents) >= 3:
                 tmp = root.parents[2] / "WeChatBridge" / "data" / "tmp"
                 roots.extend(tmp / name for name in ("inbound_media", "emoticons", "outbound_media"))
-            # AstrBot may redirect TEMP while SnowLuma still uses the system cache.
+            # AstrBot may redirect TEMP while the chat bridge still uses the system cache.
             local_app_data = os.environ.get("LOCALAPPDATA")
             system_tmp = (Path(local_app_data).resolve() / "Temp" if local_app_data
                           else Path(tempfile.gettempdir()).resolve())

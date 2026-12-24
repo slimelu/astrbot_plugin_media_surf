@@ -114,6 +114,30 @@ def cover_url(value):
 
 
 class SurfStore:
+    def _init_bookmarks(self):
+        with self.conn as db:
+            db.execute("BEGIN IMMEDIATE")
+            bookmark_sql = """CREATE TABLE IF NOT EXISTS watch_bookmarks(
+                bvid TEXT,page INTEGER,cid TEXT,account_hash TEXT,schema_ver INTEGER,cursor_s REAL,
+                duration_s REAL,calls_used INTEGER,replays_used INTEGER,jumps_used INTEGER,
+                watched_ranges TEXT,skipped_ranges TEXT,rolling_state_json TEXT,retries INTEGER,
+                updated_at REAL,expires_at REAL,interest REAL,state TEXT,origin TEXT NOT NULL DEFAULT 'normal',
+                task_key TEXT NOT NULL DEFAULT '',PRIMARY KEY(bvid,page,origin,task_key))"""
+            db.execute(bookmark_sql)
+            columns = {row[1]: row[5] for row in db.execute("PRAGMA table_info(watch_bookmarks)")}
+            if "origin" not in columns:
+                db.execute("ALTER TABLE watch_bookmarks ADD COLUMN origin TEXT NOT NULL DEFAULT 'normal'")
+            if "task_key" not in columns:
+                db.execute("ALTER TABLE watch_bookmarks ADD COLUMN task_key TEXT NOT NULL DEFAULT ''")
+            if not columns.get("task_key"):
+                # The old primary key cannot hold two independent views of the same page.
+                db.execute("ALTER TABLE watch_bookmarks RENAME TO old_bookmarks")
+                db.execute(bookmark_sql)
+                db.execute("INSERT INTO watch_bookmarks SELECT * FROM old_bookmarks")
+                db.execute("DROP TABLE old_bookmarks")
+
+        self._bookmarks_ready = True
+
     def __init__(self, data_dir):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -124,6 +148,7 @@ class SurfStore:
         self.conn = connect(self.data_dir / "bili_surf.sqlite3", shared=True)
         try:
             self.conn.executescript(_SCHEMA)
+            self._bookmarks_ready = False
             try:
                 self.conn.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS watch_fts USING fts5(terms, tokenize='unicode61')"
@@ -266,7 +291,7 @@ class SurfStore:
         terms = " ".join(_terms(" ".join(map(str, fields))))
         self.conn.execute("INSERT OR REPLACE INTO watch_fts(rowid,terms) VALUES(?,?)", (rowid, terms))
 
-    def record_watch(self, record, *, migrated=False, day_start=None, daily_limit=None):
+    def record_watch(self, record, *, continuous=False, task_key="", migrated=False, day_start=None, daily_limit=None):
         level = record.get("evidence_level")
         if level not in COMPLETE and not migrated:
             return False
@@ -283,6 +308,11 @@ class SurfStore:
                 self.conn.execute("BEGIN IMMEDIATE")
                 if self.watch_count(day_start) >= daily_limit:
                     return False
+            if continuous and (data.get("write_blocked") or (task_key and not self.running(task_key))):
+                return False
+            if continuous:
+                self.conn.execute("DELETE FROM watch_bookmarks WHERE bvid=? AND page=? AND task_key=?",
+                                  (bvid, page, task_key))
             row = self.conn.execute("""
                 INSERT INTO watch_memory(bvid,page,watched_at,evidence_level,objective_fact,comment_vibe,
                     my_reaction,title,author,score,payload,migrated,pic,tname,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -448,6 +478,7 @@ class SurfStore:
                       ON a.operation_key='share:'||w.bvid||':'||w.page AND a.status='done' AND json_valid(a.payload)
                     WHERE w.watched_at BETWEEN ? AND ? AND w.score BETWEEN 1 AND 10 AND json_valid(w.payload)
                       AND COALESCE(json_extract(w.payload,'$.write_blocked'), 0)=0
+                      AND COALESCE(json_extract(w.payload,'$.interaction_disabled'), 0)=0
                       AND w.evidence_level IN ('visual+audio','visual_only','audio_only')
                 ), signals(kind, label, value) AS (
                     SELECT 'month',mid,score FROM recent
@@ -465,6 +496,7 @@ class SurfStore:
                     SELECT title,score FROM watch_memory WHERE watched_at BETWEEN ? AND ? AND title!=''
                     AND score BETWEEN 1 AND 10 AND score{criterion}
                     AND json_valid(payload) AND COALESCE(json_extract(payload,'$.write_blocked'), 0)=0
+                    AND COALESCE(json_extract(payload,'$.interaction_disabled'), 0)=0
                     AND evidence_level IN ('visual+audio','visual_only','audio_only')
                     ORDER BY score {order},watched_at DESC LIMIT 3""", (now - 30 * 86400, now)))
             return result
@@ -531,20 +563,29 @@ class SurfStore:
                 )
             """, (job_key, encoded(payload), due_at, key, key + ":%")).rowcount == 1
 
-    def remove_watchlist(self, key, owner):
+    def _delete_watchlist_bookmark(self, key):
+        if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_bookmarks'").fetchone():
+            self.conn.execute("DELETE FROM watch_bookmarks WHERE origin='watchlist' AND task_key=?", (key,))
+
+    def remove_watchlist(self, key, owner, *, continuous=False):
         with self._lock, self.conn:
-            return self.conn.execute("""
+            removed = self.conn.execute("""
                 UPDATE jobs SET status='cancelled',result='manual_removed'
                 WHERE key=? AND kind='watchlist' AND status IN ('pending','running')
                 AND COALESCE(json_extract(payload,'$.owner_umo'),'')=?
                 AND NOT EXISTS (SELECT 1 FROM actions WHERE operation_key=jobs.key AND status IN ('attempted','done'))
             """, (key, owner)).rowcount == 1
+            if removed and continuous:
+                self._delete_watchlist_bookmark(key)
+            return removed
 
     def write_blocked(self, aid):
+        if aid and self.get(f"blocked_aid:{aid}"):
+            return True
         with self._lock:
             return self.conn.execute("""
                 SELECT 1 FROM watch_memory WHERE json_valid(payload)
-                AND json_extract(payload, '$.write_blocked')=1
+                AND (json_extract(payload, '$.write_blocked')=1 OR json_extract(payload, '$.interaction_disabled')=1)
                 AND CAST(json_extract(payload, '$.aid') AS TEXT)=? LIMIT 1
             """, (str(aid),)).fetchone() is not None
 
@@ -595,10 +636,12 @@ class SurfStore:
             self._queue_lease = lease
             self._standby = False
 
-    def mark(self, key, status, *, result="", due_at=None):
+    def mark(self, key, status, *, result="", due_at=None, continuous=False):
         with self._lock, self.conn:
             self.conn.execute("UPDATE jobs SET status=?,result=?,due_at=COALESCE(?,due_at) WHERE key=? AND status!='cancelled'",
                               (status, result, due_at, key))
+            if continuous and status not in ("pending", "running"):
+                self._delete_watchlist_bookmark(key)
 
     def claim(self, key):
         with self._lock, self.conn:
@@ -649,6 +692,7 @@ class SurfStore:
                 SELECT bvid, watched_at, title, author, objective_fact, comment_vibe, my_reaction
                 FROM watch_memory WHERE watched_at >= ?
                 AND COALESCE(json_extract(payload, '$.write_blocked'), 0)=0
+                AND COALESCE(json_extract(payload, '$.interaction_disabled'), 0)=0
                 AND (migrated=1 OR evidence_level!='metadata_only')
                 AND (objective_fact!='' OR comment_vibe!='' OR my_reaction!='')
             """, (since,)).fetchall()

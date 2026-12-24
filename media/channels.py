@@ -280,11 +280,17 @@ class ChannelsTurns:
                     except Exception:
                         pass
                     if not target.share and card is None:
+                        if getattr(event, "_video_chat_worker", False):
+                            event._media_surf_current_failed = True
                         return "这张视频号卡片的图片已无法读取，可以重新转发卡片。", []
                 return await read_channels_evidence(
                     self.services, event, share=target.share, card=card, detail=target.quoted,
                 )
         except TimeoutError:
+            if getattr(event, "_video_chat_worker", False):
+                event._media_surf_current_failed = True
             return "视频号读取超时，本轮未取得完整画面与口播。", []
         except Exception:
+            if getattr(event, "_video_chat_worker", False):
+                event._media_surf_current_failed = True
             return "视频号资料暂时无法读取。", []

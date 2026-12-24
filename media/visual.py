@@ -7,7 +7,7 @@ import math
 import re
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -26,9 +26,7 @@ logger = get_logger("MediaSurf/Visual")
 MAX_BYTES = MAX_VIDEO_BYTES
 MAX_AUDIO_BYTES = 20 * 1024**2
 MAX_DURATION = MAX_SPARSE_SECONDS
-TOTAL_TIMEOUT = 120
-REMOTE_TOTAL_TIMEOUT = 165
-DIRECT_REMOTE_TOTAL_TIMEOUT = 220
+TOTAL_TIMEOUT = 240
 DOWNLOAD_TIMEOUT = 45
 _LIMITATION = (
     "仅抽样读取带时间点的画面，未逐帧观看；画面之间的动作和未采样细节可能遗漏，声音另以字幕或转写为准。"
@@ -94,9 +92,8 @@ class VideoVisualEvidence:
         task = asyncio.current_task()
         if task is not None:
             self._tasks.add(task)
-        timeout = DIRECT_REMOTE_TOTAL_TIMEOUT if storyboard_path is not None else REMOTE_TOTAL_TIMEOUT
         from .native_video import extra_timeout
-        timeout += extra_timeout(event, config)
+        timeout = TOTAL_TIMEOUT + extra_timeout(event, config)
         token = joint_deadline.set(asyncio.get_running_loop().time() + timeout)
         try:
             await asyncio.wait_for(self._read(result, info, umo, event=event, detail=detail,
@@ -147,7 +144,7 @@ class VideoVisualEvidence:
         alias = f"https://www.bilibili.com/video/{bvid}" + (f"?p={page}" if page > 1 else "")
 
         def load():
-            return self._playback(bvid, cid, duration, allow_visual, allow_audio, storyboard_path is not None)
+            return self._playback(bvid, cid, duration, allow_visual, allow_audio, surf and event is None and storyboard_path is not None)
 
         result.update(await self._describe(
             None, umo=umo, event=event, detail=detail, alias=alias, source_key=result["source_key"], load=load,
@@ -156,12 +153,13 @@ class VideoVisualEvidence:
         ))
 
     @asynccontextmanager
-    async def _playback(self, bvid, cid, duration, allow_visual, allow_audio, direct):
+    async def _playback(self, bvid, cid, duration, allow_visual, allow_audio, direct, *, background=False):
         """Only the single-flight leader downloads and holds the bounded media slot."""
         ffmpeg = find_ffmpeg()
         if not ffmpeg or not Path(ffmpeg).is_file():
             raise VisualReadError("ffmpeg_unavailable")
-        async with self._slot:
+        async with AsyncExitStack() as lifetime, AsyncExitStack() as download_slot:
+            await download_slot.enter_async_context(self._slot)
             if self._closed:
                 raise VisualReadError("reader_closed")
             payload = await asyncio.wait_for(
@@ -209,52 +207,54 @@ class VideoVisualEvidence:
                 raise VisualReadError("bounded_mp4_stream_unavailable")
             temporary_root = Path(self.services.data_dir) / "video_visual_tmp"
             temporary_root.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="read_", dir=temporary_root) as temporary:
-                directory = Path(temporary)
-                (directory / ".owner.lock").touch(exist_ok=False)
-                media = directory / "source.mp4"
-                sound = directory / "audio.m4a"
+            temporary = lifetime.enter_context(tempfile.TemporaryDirectory(prefix="read_", dir=temporary_root))
+            directory = Path(temporary)
+            (directory / ".owner.lock").touch(exist_ok=False)
+            media = directory / "source.mp4"
+            sound = directory / "audio.m4a"
 
-                async def download(urls, path, seconds, *, audio_only=False):
-                    track = "audio" if audio_only else "video"
-                    try:
-                        async with asyncio.timeout(seconds):
-                            for url in urls[:3]:
-                                try:
-                                    await self._download([url], path, bvid)
-                                    actual, has_audio = await self.probe_local(ffmpeg, path, require_video=not audio_only)
-                                    if abs(actual - duration) <= max(5, duration * 0.05) and (has_audio or not audio_only):
-                                        return actual, has_audio
-                                    logger.warning("Bilibili track=%s reason=probe_mismatch", track)
-                                except (VisualReadError, OSError, TimeoutError, aiohttp.ClientError, ValueError) as exc:
-                                    if audio_only and isinstance(exc, VisualReadError) and exc.args == ("subtitles_already_available",):
-                                        return
-                                    logger.warning("Bilibili track=%s reason=%s", track, _error_code(exc))
-                                path.unlink(missing_ok=True)
-                    except TimeoutError:
-                        logger.warning("Bilibili track=%s reason=TimeoutError", track)
+            async def download(urls, path, seconds, *, audio_only=False):
+                track = "audio" if audio_only else "video"
+                try:
+                    async with asyncio.timeout(seconds):
+                        for url in urls[:3]:
+                            try:
+                                await self._download([url], path, bvid)
+                                actual, has_audio = await self.probe_local(ffmpeg, path, require_video=not audio_only)
+                                if abs(actual - duration) <= max(5, duration * 0.05) and (has_audio or not audio_only):
+                                    return actual, has_audio
+                                logger.warning("Bilibili track=%s reason=probe_mismatch", track)
+                            except (VisualReadError, OSError, TimeoutError, aiohttp.ClientError, ValueError) as exc:
+                                if audio_only and isinstance(exc, VisualReadError) and exc.args == ("subtitles_already_available",):
+                                    return
+                                logger.warning("Bilibili track=%s reason=%s", track, _error_code(exc))
+                            path.unlink(missing_ok=True)
+                except TimeoutError:
+                    logger.warning("Bilibili track=%s reason=TimeoutError", track)
 
-                async with asyncio.TaskGroup() as group:
-                    video_job = group.create_task(download(urls if allow_visual or not audio_urls else (),
-                                                           media, DOWNLOAD_TIMEOUT))
-                    audio_job = group.create_task(download(audio_urls if allow_audio else (), sound, 25, audio_only=True))
-                video_probe, sound_probe = video_job.result(), audio_job.result()
-                has_video, has_sound = video_probe is not None, sound_probe is not None
-                if not has_video and has_sound and allow_visual:
-                    logger.warning("Bilibili degradation=audio_only")
-                if not direct and has_video and has_sound and media.stat().st_size + sound.stat().st_size <= MAX_BYTES:
-                    combined = directory / "complete.mp4"
-                    try:
-                        await run_ffmpeg(ffmpeg, [
-                            "-loglevel", "error", "-f", "mov", "-i", str(media),
-                            "-f", "mov", "-i", str(sound), "-map", "0:V:0", "-map", "1:a:0",
-                            "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", str(combined),
-                        ], timeout=12)
-                        if 0 < combined.stat().st_size <= MAX_BYTES:
-                            media, video_probe, has_sound = combined, (video_probe[0], True), False
-                    except (VisualReadError, OSError, TimeoutError) as exc:
-                        logger.debug("Video merge unavailable (%s)", type(exc).__name__)
-                yield media if has_video else None, video_probe, (sound, sound_probe) if has_sound else None
+            async with asyncio.TaskGroup() as group:
+                video_job = group.create_task(download(urls if allow_visual or not audio_urls else (),
+                                                       media, DOWNLOAD_TIMEOUT))
+                audio_job = group.create_task(download(audio_urls if allow_audio else (), sound, 25, audio_only=True))
+            video_probe, sound_probe = video_job.result(), audio_job.result()
+            has_video, has_sound = video_probe is not None, sound_probe is not None
+            if not has_video and has_sound and allow_visual:
+                logger.warning("Bilibili degradation=audio_only")
+            if not direct and has_video and has_sound and media.stat().st_size + sound.stat().st_size <= MAX_BYTES:
+                combined = directory / "complete.mp4"
+                try:
+                    await run_ffmpeg(ffmpeg, [
+                        "-loglevel", "error", "-f", "mov", "-i", str(media),
+                        "-f", "mov", "-i", str(sound), "-map", "0:V:0", "-map", "1:a:0",
+                        "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", str(combined),
+                    ], timeout=12)
+                    if 0 < combined.stat().st_size <= MAX_BYTES:
+                        media, video_probe, has_sound = combined, (video_probe[0], True), False
+                except (VisualReadError, OSError, TimeoutError) as exc:
+                    logger.debug("Video merge unavailable (%s)", type(exc).__name__)
+            if background:
+                await download_slot.aclose()
+            yield media if has_video else None, video_probe, (sound, sound_probe) if has_sound else None
 
     @staticmethod
     def _track_urls(track):
@@ -293,7 +293,7 @@ class VideoVisualEvidence:
             "provider_id": outcome.get("provider_id", ""),
             "route": outcome.get("route", "metadata"),
             "cache_hit": outcome.get("cache_hit", False),
-            **{k: outcome[k] for k in ("duration", "has_audio", "degradation") if k in outcome},
+            **{k: outcome[k] for k in ("duration", "has_audio", "degradation", "_watch_audio") if k in outcome},
             "scenes": outcome.get("scenes", ()), "frames": [], "sample_times": outcome.get("sample_times", ()),
             "alignment_status": "timed" if outcome.get("sample_times") and alignment else "unaligned",
             **({"storyboard_path": storyboard} if storyboard else {}),

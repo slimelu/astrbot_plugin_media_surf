@@ -20,7 +20,7 @@ from .core.tasks import cancel_tasks
 from .core.transcript_validation import validate_transcript
 from .timeline import normalize_segments
 from .video_ack import start_tool, video_metadata
-from .video_routes import EvidenceFlight, conversation_video_scope, provider_id, storyboard_provider
+from .video_routes import EvidenceFlight, asks_sound, conversation_video_scope, provider_id, storyboard_provider
 from .xhs_media import XhsMediaPipeline
 from .xhs_source import XhsSource, download_images, video_allowed
 
@@ -35,6 +35,7 @@ class XhsVideoService:
         self.services = services
         self.source = XhsSource(Path(services.data_dir), lambda: services.config)
         self.media = XhsMediaPipeline(services)
+        self._links = {}
         self._cache: dict[tuple, dict] = {}
         self._flights: dict[tuple, EvidenceFlight] = {}
         self._closed = False
@@ -49,13 +50,31 @@ class XhsVideoService:
             or not is_allowed(umo, config=config)
         ):
             raise ValueError("xiaohongshu_read_disabled_or_denied")
-        # A tool may spend most of its time resolving the public page. Avoid
-        # starting a receipt here when an existing video entry could match.
-        if not any(key[1] == umo and time.time() - float(row.get("read_at") or 0) < _TTL
-                   and (str(row.get("note_id") or "") in url.lower() or "xhslink." in url.lower())
-                   for key, row in self._cache.items()):
-            start_tool()
+        started = time.monotonic()
         note = await self.source.read(url, umo=umo)
+        link = note.pop("_comment_url", "")
+        gate = note.pop("_comment_gate", "")
+        record = await self._record(note, umo, event, detail, config)
+        # Only keep the resolved share in memory, tied to this exact discussion record.
+        key = (umo, record["source_key"], record["read_at"])
+        if link:
+            self._links[key] = link
+            if len(self._links) > 64:
+                self._links.pop(next(iter(self._links)))
+        record["interactions"] = note.get("interactions", {})
+        if gate == "captcha_blocked":
+            return dict(record, comments=[], comment_status=gate)
+        remaining = getattr(config, "processing_timeout", 90) - (time.monotonic() - started) - 2
+        return await self.with_comments(record, umo, initial=None if gate else note.get("comments"), budget=remaining)
+
+    async def with_comments(self, record, umo, *, initial=None, budget=10):
+        key = (umo, record.get("source_key"), record.get("read_at"))
+        status, rows = await self.source.comments.read(
+            (umo, record["note_id"]), self._links.get(key), self.source, initial=initial, budget=budget,
+            authenticated=bool(record.get("used_login")))
+        return dict(record, comments=rows, comment_status=status)
+
+    async def _record(self, note, umo, event, detail, config):
         if self._closed:
             raise ValueError("xiaohongshu_reader_closed")
         note_id = str(note.get("note_id") or "")
@@ -90,7 +109,6 @@ class XhsVideoService:
             "visual_umo": umo,
         }
         if note.get("note_type") != "video":
-            start_tool()
             record["video_error"] = "note_has_no_video"
             return record
         record["evidence_level"] = "metadata_only"
@@ -113,9 +131,9 @@ class XhsVideoService:
             umo, scope,
             note.get("used_login") is True,
             provider_id(storyboard_provider(context, config, umo)),
-            getattr(config, "video_stt_provider_id", ""), getattr(config, "enable_bcut", False),
+            getattr(config, "video_stt_provider_id", ""), getattr(config, "enable_bcut", True),
             getattr(config, "short_video_threshold_sec", 60), getattr(config, "storyboard_timeout_sec", 60),
-            detail,
+            detail, asks_sound(event),
             bool(getattr(config, "discussion_allow_audio_asr", False)),
             bool(getattr(config, "enable_video_visual_understanding", False)),
         )
@@ -127,6 +145,8 @@ class XhsVideoService:
         }
         if key in self._cache:
             return dict(copy.deepcopy(self._cache[key]), images=record["images"], gallery_urls=record["gallery_urls"])
+        if ":GroupMessage:" not in umo:
+            start_tool()
         flight = self._flights.get(key)
         leader = flight is None or flight.task.cancelling() or flight.task.cancelled()
         if leader:
@@ -284,4 +304,6 @@ class XhsVideoService:
         finally:
             self._flights.clear()
             self._cache.clear()
+            self._links.clear()
+            self.source.comments.cache.clear()
             await self.media.close()

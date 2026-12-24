@@ -17,6 +17,7 @@ from PIL import ImageFilter, Image, ImageChops, ImageDraw, ImageFont, ImageOps, 
 from .core.logging import get_logger
 from .core.tasks import finish_thread
 from .media_io import VisualReadError, find_ffmpeg, image_data_url, probe_local_video, run_ffmpeg
+from .transcription.local_audio import transcribe_local_audio
 
 
 logger = get_logger("MediaSurf/Evidence")
@@ -30,7 +31,7 @@ _FRAME_OUTPUT = ["-q:v", "3", "-threads", "1", "-f", "image2"]
 _AUDIO_FLAGS = ("-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000")
 MAX_SPARSE_SECONDS = 24 * 3600
 _MAX_DURATION = 30 * 60
-_MAX_REWATCH = 30
+_MAX_REWATCH = 60
 _SENSE_CHUNK = 30
 _SENSE_FIRST_MAX = 60
 _SENSE_TIMEOUT = 18
@@ -328,7 +329,7 @@ async def storyboard(
 
 
 async def slice_video(
-    source: str | Path, output: str | Path, start_sec: float, end_sec: float,
+    source: str | Path, output: str | Path, start_sec: float, end_sec: float, *, audio_path=None,
 ) -> Path | None:
     """Extract a seek-accurate, bounded MP4 without leaving a partial destination."""
     source, output = Path(source), Path(output)
@@ -342,11 +343,12 @@ async def slice_video(
     try:
         with TemporaryDirectory(prefix="video-clip-", dir=output.parent) as temporary:
             clip = Path(temporary) / "clip.mp4"
+            extra = ["-ss", f"{start_sec:.3f}", *_INPUT_OPTIONS, "-i", str(audio_path)] if audio_path else []
             await run_ffmpeg(
                 ffmpeg,
                 ["-loglevel", "error", "-ss", f"{start_sec:.3f}", "-to", f"{end_sec:.3f}",
                  *_INPUT_OPTIONS, "-threads", "1", "-i", str(source),
-                 "-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn",
+                 *extra, "-t", f"{end_sec-start_sec:.3f}", "-map", "0:V:0", "-map", "1:a:0" if extra else "0:a:0?", "-sn", "-dn",
                  "-filter_threads", "1", "-vf",
                  "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
                  "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
@@ -364,7 +366,7 @@ async def slice_video(
 async def _audio_file(
     ffmpeg: str, source: Path, output: Path, start: float, duration: float,
 ) -> bool:
-    codec = ("-c:a", "pcm_s16le") if output.suffix == ".wav" else ("-b:a", "32k")
+    codec = ("-c:a", "pcm_s16le") if output.suffix == ".wav" else ("-b:a", "48k")
     try:
         await run_ffmpeg(
             ffmpeg,
@@ -388,7 +390,8 @@ def frame_urls(tiles):
 
 
 async def native_audio(source, directory, probe):
-    if not probe or not probe[1] or not 0 < probe[0] <= 300:
+    # Explicit long-form audio requests are capped below 8 MiB at 48 kbps.
+    if not probe or not probe[1] or not 0 < probe[0] <= 1350:
         return None
     ffmpeg = find_ffmpeg()
     output = directory / "native.mp3"
@@ -452,7 +455,7 @@ def _bcut_lines(result: str | dict, duration: float, offset: float) -> str:
 
 async def transcribe_video(
     source: str | Path, *, sensevoice: SpeechEngine | None = None,
-    bcut: SpeechEngine | None = None, offset: float = 0,
+    bcut: SpeechEngine | None = transcribe_local_audio, offset: float = 0,
     tmp_dir: str | Path | None = None, budget: float = 100, require_video: bool = True,
     probe: tuple[float, bool] | None = None, short_threshold: int = _SENSE_FIRST_MAX,
 ) -> str:

@@ -60,7 +60,7 @@ def parse_html(body, url):
     else:
         images = list(_atlas(atlas))
         streams = []
-    caption = str(photo.get("caption") or "").strip()[:4000]
+    caption = photo["caption"].strip()[:4000] if isinstance(photo.get("caption"), str) else ""
     if not (caption or any(images) or streams):
         raise ValueError("empty work")
     return dict(platform="kuaishou", basis="post", url=url, referer=REFERER,

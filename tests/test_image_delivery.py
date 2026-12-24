@@ -71,7 +71,7 @@ def test_cache_roots_and_size_limits(tmp_path, monkeypatch):
         path = cache / "photo.bmp"
         path.write_bytes(photo("BMP", 60))
         assert decoded(captions._caption_input(path.as_uri())).format == "JPEG"
-    invalid = tmp_path / "SnowLuma/tmp/photo.bmp"
+    invalid = tmp_path / "client/tmp/photo.bmp"
     invalid.parent.mkdir(parents=True)
     invalid.write_bytes(photo("BMP", 60))
     assert not captions._caption_input(str(invalid))

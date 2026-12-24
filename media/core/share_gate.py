@@ -17,7 +17,7 @@ from weakref import WeakValueDictionary
 
 from ..activity import _load, _public_label, _write_snapshot
 from ..bili_surf.settings import in_window
-from .host_bridge import companion_state, mobile_target_context, send_share_two_part
+from .host_bridge import ShareRejected, share_target, companion_state, mobile_target_context, send_share_two_part
 from .owner import private_target
 from .sqlite import connect, readonly
 from .tasks import finish_thread
@@ -27,8 +27,9 @@ COOLDOWN = 55 * 60  # 所有来源共用，首次发送至少间隔 55 分钟。
 _COOLDOWN_HINT = f"分享间隔至少 {COOLDOWN // 60} 分钟"
 ACTIVE_WINDOW = 6 * 3600
 TOPIC_WINDOW = 48 * 3600
-SOURCE_LIMITS = {"bili": 3, "hot": 2, "tieba": 1}
-_SOURCE_LABELS = {"bili": "视频", "hot": "热点", "tieba": "贴吧"}
+_SOURCE_SQL = "CASE WHEN operation_key GLOB 'share:douyin:*' THEN 'douyin' ELSE source END"
+SOURCE_LIMITS = {"bili": 3, "douyin": 2, "hot": 2, "tieba": 1, "xhs": 1}
+_SOURCE_LABELS = {"bili": "B站", "douyin": "抖音", "hot": "热点", "tieba": "贴吧", "xhs": "小红书"}
 _TRACKING = {"spm", "spm_id_from", "from", "source", "share_source", "share_medium",
              "share_session_id", "share_tag", "vd_source", "fbclid", "gclid"}
 _ZHIHU_QUESTION = re.compile(r"^/question/(\d+)(?:/answer/\d+)?/?$")
@@ -215,21 +216,33 @@ class ShareGate:
         self._pending = state.setdefault("_media_surf_share_receipts", {})
         self._initialized = False
         settings = settings if isinstance(settings, dict) else {}
-        self.route_mode = settings.get("route_mode")
-        self.sleep_start = settings.get("sleep_start") or "23:00"
-        self.sleep_end = settings.get("sleep_end") or "08:30"
+        self.route_mode = settings.get("route_mode") or "qq_only"
+        def clock_value(name, default):
+            value = settings.get(name)
+            return value if isinstance(value, str) and re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value) else default
+
+        self.sleep_start = clock_value("sleep_start", "23:30")
+        self.sleep_end = clock_value("sleep_end", "06:30")
         self.qq_video_card = settings.get("qq_video_card", True)
         limit = settings.get("daily_limit")
         self.daily_limit = max(0, limit) if type(limit) is int else 4
         self._companion_at = 0.0
+        self._companion_quiet = None
         self._audit_path = self.path.with_name("share_decisions.json")
+        self._deferred_bili = None
         self._decisions = deque(maxlen=50)
         saved = None if self._audit_path.is_symlink() else _load(self._audit_path)
         if isinstance(saved, list):
             self._decisions.extend(row for row in saved[:50] if isinstance(row, dict))
 
+    def deferred(self, key):
+        return self._deferred_bili == key
+
     def _audit(self, source, identity, title, score, code, reason, url=""):
         # A successful preview is provisional. Only the text receipt represents a sent share.
+        if source == 'bili':
+            temporary = {'quiet_hours', 'silent', 'conversation_busy', 'busy', 'not_idle', 'cooldown'}
+            self._deferred_bili = identity if code in temporary else None
         identity = _public_label(str(identity or ""), 96)
         if "Message:" in identity or "@" in identity:
             identity = ""
@@ -248,7 +261,7 @@ class ShareGate:
     def record_skip(self, source, code, *, item_id="", title="", url="", score=None):
         """Record an upstream decision without opening a delivery route or consuming quota."""
         labels = {
-            "model_skip": "本轮模型未推荐", "metadata_only": "缺少可核实的音画证据",
+            "promotion": "广告或推广内容", "model_skip": "本轮模型未推荐", "metadata_only": "缺少可核实的音画证据",
             "source_limit": "今日来源配额已满", "duplicate_key": "这条内容已有发送记录",
             "quiet_hours": "处于免打扰时段", "same_topic": "近 48 小时已分享同一话题",
         }
@@ -258,6 +271,21 @@ class ShareGate:
         if source == "bili":
             return self.surf_settings().get("share_daily_limit", SOURCE_LIMITS[source]) if limit is None else limit
         return SOURCE_LIMITS[source] if limit is None else min(SOURCE_LIMITS[source], limit)
+
+    def source_full(self, source, limit):
+        cap = self._limit(source, limit)
+        if cap <= 0:
+            return True
+        try:
+            self._flush_receipts()
+            day = datetime.fromtimestamp(self.clock()).date().isoformat()
+            with closing(self._connect()) as db:
+                used, = db.execute(f"SELECT COUNT(*) FROM surf_shares WHERE day=? AND ({_SOURCE_SQL})=? "
+                                   "AND sent_at IS NOT NULL", (day, source)).fetchone()
+            return used >= cap
+        except (OSError, sqlite3.Error) as error:
+            logger.warning("Share quota unavailable (%s)", type(error).__name__)
+            return True
 
     def get_status_snapshot(self) -> dict:
         """Report confirmed receipts and observed cooldown without probing or sending to any channel."""
@@ -271,7 +299,7 @@ class ShareGate:
                 with readonly(self.path) as db:
                     db.execute("BEGIN")
                     total, video = db.execute("""
-                        SELECT COUNT(*), COUNT(CASE WHEN source = 'bili' THEN 1 END)
+                        SELECT COUNT(*), COUNT(CASE WHEN source IN ('bili', 'douyin') OR operation_key GLOB 'share:douyin:*' THEN 1 END)
                         FROM surf_shares WHERE day = ? AND sent_at IS NOT NULL
                     """, (day,)).fetchone()
                     latest = max(latest, db.execute("SELECT MAX(sent_at) FROM surf_shares").fetchone()[0] or 0)
@@ -282,15 +310,20 @@ class ShareGate:
                                          "AND sent_at IS NULL", (key,)).fetchone()
                         if row and pending_day == day:
                             total += 1
-                            video += row[0] == "bili"
+                            video += row[0] in ("bili", "douyin") or key.startswith("share:douyin:")
         except (OSError, sqlite3.Error) as error:
             logger.debug("Share status ledger unavailable (%s)", type(error).__name__)
+        quiet_active = in_window(local, self.sleep_start, self.sleep_end)
+        if self._companion_quiet is not None:
+            observed_at, available, silent = self._companion_quiet
+            if available and 0 <= now - observed_at <= 600:
+                quiet_active = silent
         return {
             "daily_total_used": total, "daily_total_limit": self.daily_limit,
             "video_used": video, "video_limit": self._limit("bili"), "cooldown_sec": COOLDOWN,
             "cooldown_remaining_sec": max(0, math.ceil(latest + COOLDOWN - now)) if latest else 0,
-            "quiet_hours_active": in_window(local, self.sleep_start, self.sleep_end),
-            "quiet_range": f"{self.sleep_start}–{self.sleep_end}",
+            "quiet_hours_active": quiet_active,
+            "quiet_range": f"联动陪伴作息，兜底静默窗 {self.sleep_start}–{self.sleep_end}",
             "recent_decisions": [row.copy() for row in self._decisions.copy()],
         }
 
@@ -375,17 +408,14 @@ class ShareGate:
                         routes[umo] = (session.runtime.database_path, context.key)
             except Exception as error:
                 logger.debug("Share route unavailable (%s)", type(error).__name__)
-        target = qq if private_target(qq) or self.route_mode == "qq_only" else wechat
+        target = share_target(qq, wechat, self.route_mode)
         if not routes:
             return target, 0.0, []
         try:
-            incoming, recent_at, topics = await finish_thread(_companion_history, routes, targets, now)
+            _, recent_at, topics = await finish_thread(_companion_history, routes, targets, now)
         except (OSError, ValueError, sqlite3.Error) as error:
             logger.warning("Share companion history unavailable (%s)", type(error).__name__)
             return target, 0.0, []
-        if self.route_mode != "qq_only" and wechat in routes:
-            if incoming.get(wechat, 0) > incoming.get(qq, 0):
-                target = wechat
         return target, recent_at, topics
 
     async def _eligible(self, source, limit=None, operation_key=None, title="", url="", *,
@@ -416,8 +446,8 @@ class ShareGate:
                 "SELECT 1 FROM surf_shares WHERE operation_key = ?", (operation_key,)
             ).fetchone():
                 return reject("duplicate_key", "这条内容已分享或已有发送记录")
-            total, used = db.execute("""
-                SELECT COUNT(*), COUNT(CASE WHEN source = ? THEN 1 END)
+            total, used = db.execute(f"""
+                SELECT COUNT(*), COUNT(CASE WHEN ({_SOURCE_SQL}) = ? THEN 1 END)
                 FROM surf_shares WHERE day = ? AND sent_at IS NOT NULL
                 """, (source, day)).fetchone()
             if total >= self.daily_limit:
@@ -435,8 +465,6 @@ class ShareGate:
     async def _check_route(self, title, url, reject, previous, resolved):
         now = self.clock()
         qq, wechat = self.owners()
-        if in_window(datetime.fromtimestamp(now), self.sleep_start, self.sleep_end):
-            return reject("quiet_hours", "处于夜间免打扰时段")
         target, recent_at, topics = await self._route_history(qq, wechat, now, resolved=resolved)
         self._companion_at = recent_at
         if not private_target(target):
@@ -448,22 +476,51 @@ class ShareGate:
         if (title or url) and any(same_topic(title, url, *topic) for topic in topics):
             return reject("same_topic", "近 48 小时已经分享过同一话题")
         # A conversation in progress on either private route should win over a share.
+        # Sleep/DND follows the delivery target's own companion schedule so a separate bot's
+        # sleep window does not falsely block an awake target, falling back to sleep_start/end
+        # when companion state is unavailable.
+        companion_ready = False
         for umo in dict.fromkeys((qq, wechat)):
             if not private_target(umo):
                 continue
             async with asyncio.timeout(2):
                 state = await companion_state(self.context, umo)
-            if state["silent"]:
-                return reject("silent", "当前会话已设为静默")
-            if state["busy"]:
-                return reject("conversation_busy", "正在对话，暂缓分享")
-            if state.get("available") is False and not state.get("installed"):
-                continue
-            if (umo == target or state.get("available")) and not state["idle_ready"]:
-                return reject("not_idle", "当前会话尚未空闲")
+            if not isinstance(state, dict):
+                return reject("check_error", "陪伴状态异常，暂缓分享")
+            available = state.get("available") is True
+            uninstalled = state.get("available") is False and state.get("installed") is False
+            silent = state.get("silent")
+            busy = state.get("busy")
+            idle_ready = state.get("idle_ready") is True
+            if not uninstalled and (not isinstance(silent, bool) or not isinstance(busy, bool)):
+                return reject("check_error", "陪伴状态不完整，暂缓分享")
+            if umo == target:
+                if silent is True:
+                    self._companion_quiet = (now, available, True)
+                    return reject("silent", "陪伴处于睡眠或免打扰时段")
+                if busy is True:
+                    return reject("conversation_busy", "正在对话，暂缓分享")
+                if state.get("available") is False:
+                    if uninstalled:
+                        self._companion_quiet = (now, False, False)
+                        continue
+                    return reject("check_error", "陪伴状态暂不可用，暂缓分享")
+                if not idle_ready:
+                    if available:
+                        self._companion_quiet = (now, True, False)
+                    return reject("not_idle", "当前会话尚未空闲")
+                companion_ready = available
+                self._companion_quiet = (now, available, False)
+            else:
+                if busy is True:
+                    return reject("conversation_busy", "正在对话，暂缓分享")
+                if available and silent is False and not idle_ready:
+                    return reject("not_idle", "当前会话尚未空闲")
         if (qq, wechat) != tuple(self.owners()):
             return reject("route_changed", "接收渠道已变更，取消本次分享")
-        return target, topics
+        if not companion_ready and in_window(datetime.fromtimestamp(self.clock()), self.sleep_start, self.sleep_end):
+            return reject("quiet_hours", "处于夜间免打扰时段")
+        return target, topics, companion_ready
 
     async def preview(self, source, *, limit=None, operation_key=None, title="", url="",
                       score=None, min_score=None, item_id=None):
@@ -477,7 +534,7 @@ class ShareGate:
             if result and operation_key:
                 args = (source, limit, operation_key, title, url, score, min_score, tuple(self.owners()), self.route_mode)
                 self._preview = (args, self.clock(), resolved)
-            return result
+            return result[:2] if result else None
         except (OSError, sqlite3.Error, TimeoutError) as error:
             logger.warning("Share check failed (%s)", type(error).__name__)
             self._audit(source, item_id or operation_key, title, score, "check_error", "分享状态检查失败", url)
@@ -507,7 +564,7 @@ class ShareGate:
                                                     score=score, min_score=min_score, item_id=item_id)
                 if not eligible:
                     return False
-                target, _ = eligible
+                target, _, companion_ready = eligible
                 if expected_target is not None and target != expected_target:
                     audit("route_changed", "接收渠道已变更，取消本次分享")
                     return False
@@ -518,15 +575,15 @@ class ShareGate:
 
                 def before_dispatch():
                     nonlocal reserved, failure
-                    if (not self.daily_limit or target not in self.owners()
+                    if (not self.daily_limit or target != share_target(*self.owners(), self.route_mode)
                             or (can_dispatch is not None and not can_dispatch())):
                         failure = ("revoked", "发送条件已变更，取消本次分享")
                         return False
-                    # An interrupted lookup must not consume the key. From the first
-                    # send attempt onwards keep it, even when the result is unknown.
+                    # Preserve unknown outcomes. Only an explicit rejection releases the key.
                     # 原链跟随已确认的正文，即使间隔 1.2 秒后进入免打扰窗。
                     if not reserved:
-                        if in_window(datetime.fromtimestamp(self.clock()), self.sleep_start, self.sleep_end):
+                        if not companion_ready and in_window(
+                                datetime.fromtimestamp(self.clock()), self.sleep_start, self.sleep_end):
                             failure = ("quiet_hours", "处于夜间免打扰时段")
                             return False
                         self._flush_receipts()
@@ -536,8 +593,8 @@ class ShareGate:
                             if max(latest, self._companion_at) > self.clock() - COOLDOWN:
                                 failure = ("cooldown", _COOLDOWN_HINT)
                                 return False
-                            total, used = db.execute("""
-                                SELECT COUNT(*), COUNT(CASE WHEN source = ? THEN 1 END)
+                            total, used = db.execute(f"""
+                                SELECT COUNT(*), COUNT(CASE WHEN ({_SOURCE_SQL}) = ? THEN 1 END)
                                 FROM surf_shares WHERE day = ? AND sent_at IS NOT NULL
                                 """, (source, day)).fetchone()
                             if total >= self.daily_limit:
@@ -570,11 +627,18 @@ class ShareGate:
                     audit("sent", "已确认发送分享正文")
 
                 qq, wechat = self.owners()
-                result = await send_share_two_part(
-                    self.context, target, text, url, base_key, mark_sent, still_owner=before_dispatch,
-                    card=card if self.qq_video_card and target == qq and target != wechat else None,
-                    summary=summary,
-                )
+                try:
+                    result = await send_share_two_part(
+                        self.context, target, text, url, base_key, mark_sent, still_owner=before_dispatch,
+                        card=card if self.qq_video_card and target == qq and target != wechat else None,
+                        summary=summary,
+                    )
+                except ShareRejected:
+                    if reserved and not confirmed:
+                        with closing(self._connect()) as db, db:
+                            db.execute("DELETE FROM surf_shares WHERE operation_key=? AND sent_at IS NULL", (base_key,))
+                        audit("rejected", "正文发送被明确拒绝，已释放本次占位")
+                    return False
                 if not confirmed:
                     audit(*failure)
                 return result

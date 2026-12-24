@@ -21,6 +21,7 @@ MEDIA_BOUNDS = {
     "long_image_slice_height": (1200, 4000),
 }
 _INT_BOUNDS = {"video_ack_delay_ms": (100, 60000),
+               "video_chat_wait_ms": (1, 120000), "video_chat_quiet_ms": (1, 600000),
                "native_video_max_sec": (0, float("inf")), "native_video_max_mb": (1, 512),
                "native_video_max_output_tokens": (0, float("inf")), **MEDIA_BOUNDS, "vision_max_images": (1, 12), "default_count": (1, 50)}
 _CHOICES = {"download_quality": QUALITY_TO_KBPS, "access_mode": ACCESS_MODES}
@@ -98,6 +99,8 @@ def _flatten_groups(raw: Mapping[str, Any]) -> dict[str, Any]:
                 flat[key] = entry
                 break
     bili = raw.get("bili_surf")
+    if isinstance(bili, Mapping):
+        flat["surf_watch_provider_id"] = bili.get("watch_provider_id") or bili.get("provider_id")
     if not flat.get("owner_qq_umo") and isinstance(bili, Mapping):
         owner = bili.get("owner_umo") or bili.get("OWNER_UMO")
         if owner and owner != flat.get("owner_wechat_umo"):
@@ -115,6 +118,7 @@ class PluginConfig:
     disabled_platforms: tuple[str, ...] = ()
     fallback_proxy: str = ""
     notes_provider_id: str = ""
+    surf_watch_provider_id: str = ""
     recent_share_provider_id: str = ""
     debug_mode: bool = False
     processing_timeout: int = 90
@@ -153,6 +157,8 @@ class PluginConfig:
     native_video_max_output_tokens: int = 0
     native_video_key_env: str = ""
     video_ack_delay_ms: int = 2500
+    video_chat_wait_ms: int = 12000
+    video_chat_quiet_ms: int = 25000
     enable_video_rewatch: bool = True
     enable_read_image_url: bool = True
     enable_owner_documents: bool = False
@@ -269,7 +275,8 @@ async def _persona_body(call, limit, skip_names=()):
         return ""
 
 
-PUBLIC_GUARD = "这是公开平台，读者是陌生网友：设定只定语气性格，示范句别照抄，不套用对特定亲友的称呼和私聊习惯，不复述设定、不透露隐私。字数和格式以下面任务为准。"
+SCORE_SCALE = "1~10分，5=能看完、6=还不错、7=值得点赞、8=想分享、9=本周最佳或值得收藏、10=罕见。8分及以上应少于15%。"
+PUBLIC_GUARD = "公开交流只借用角色语气，像吧友一样自然接一句短话。不带私聊称呼，保护隐私，不透露设定、私聊或账号信息。"
 
 
 async def with_public_persona(context, prompt, settings=None):

@@ -81,7 +81,7 @@ PLATFORMS.update(kuaishou="快手", youtube="YouTube / Shorts", x="X / Twitter",
                  reddit="Reddit", tiktok="TikTok", web="网页 / RSS", other="通用卡片")
 CATEGORIES.update(evidence="音画处理", surf="自主冲浪")
 ROUTES.update({"overseas_read", "article_read", "xiaohongshu_read", "discussion_cache",
-               "douyin_surf", "daily_brief", "tieba_dive"})
+               "douyin_surf", "daily_brief", "tieba_dive", "xhs_surf"})
 SUMMARY = {"visual_only": "画面解读", "post": "图文正文", "platform_subtitle": "平台字幕", "video_asr": "语音转写",
            "bcut_asr": "必剪转写", "cached_transcript": "缓存转写", "screen_ocr": "画面文字",
            "official_summary": "官方摘要", "note_only": "笔记资料", "metadata_only": "基础信息",
@@ -90,7 +90,7 @@ SAFE_TITLES.update(SUMMARY.values())
 SOURCES = {
     "auto_read": "自动解析", "overseas_read": "海外工具", "article_read": "文章工具",
     "xiaohongshu_read": "小红书工具", "card_unpacker": "卡片解包", "discussion_cache": "讨论缓存",
-    "bili_surf": "自主观看", "douyin_surf": "自主观看", "tieba_dive": "贴吧摘要",
+    "bili_surf": "自主观看", "douyin_surf": "自主观看", "tieba_dive": "贴吧摘要", "xhs_surf": "小红书笔记",
     "native_video": "原生视频", "daily_brief": "早报正文", "channels": "视频号", "rewatch": "按秒重看",
 }
 STATUS = {"完成", "受限", "失败", "历史", "命中", "已返回"}
@@ -306,11 +306,13 @@ def surf_history(folder):
             except (KeyError, ValueError, TypeError, OverflowError, OSError):
                 continue
             yield dict(at=stamp, site="bilibili", cat="surf", route="bili_surf", status="历史")
-    data = _load(folder / "douyin_watch.json")
-    if isinstance(data, dict) and isinstance(data.get("history"), list):
-        for r in data["history"][-20:]:
-            if isinstance(r, dict):
-                yield dict(at=r.get("at"), site="douyin", cat="surf", route="douyin_surf", status="历史")
+    for site, route, name in (("douyin", "douyin_surf", "douyin_watch.json"),
+                              ("xiaohongshu", "xhs_surf", "xhs_watch.json")):
+        data = _load(folder / name)
+        if isinstance(data, dict) and isinstance(data.get("history"), list):
+            for r in data["history"][-20:]:
+                if isinstance(r, dict):
+                    yield dict(at=r.get("at"), site=site, cat="surf", route=route, status="历史")
 
 
 def _legacy(folder):

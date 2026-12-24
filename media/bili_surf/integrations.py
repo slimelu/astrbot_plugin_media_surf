@@ -1,5 +1,6 @@
 """Host model routing, privacy-scoped chat topics and companion access."""
 
+import asyncio
 import json
 import re
 import sqlite3
@@ -10,6 +11,7 @@ from typing import NamedTuple
 
 from ..core.host_bridge import mobile_target_context
 from ..core.config import with_persona, with_private_persona, with_public_persona
+from ..core import llm_client
 from ..core.llm_client import SURF_CHAT_TIMEOUT, chat_with_fallback, resolve_providers
 from ..core.owner import private_target
 from ..core.sqlite import readonly
@@ -30,7 +32,7 @@ def render(template, **values):
     return _VARIABLE.sub(lambda match: json.dumps(values[match[1]], ensure_ascii=False), template)
 
 
-async def generate(context, settings, prompt, *, purpose, images=(), public_persona=None):
+async def generate(context, settings, prompt, *, purpose, images=(), public_persona=None, audio=None):
     field = {
         "BILI_WATCH": "watch_provider_id",
         "BILI_COMMENT": "comment_provider_id",
@@ -48,7 +50,9 @@ async def generate(context, settings, prompt, *, purpose, images=(), public_pers
     public = purpose in {"BILI_COMMENT", "BILI_REPLY", "BILI_DYNAMIC", "BILI_PM"}
     owner = "" if public else settings.get("owner_umo", "")
     # Task override, shared surf provider, then host caption/session/default.
-    providers = resolve_providers(context, selected, settings.get("provider_id"), visual=bool(images), umo=owner)
+    pair = (llm_client.video_providers(context, selected or settings.get("provider_id"), background=True)
+            if purpose == "BILI_WATCH" else [])
+    providers = pair or resolve_providers(context, selected, settings.get("provider_id"), visual=bool(images), umo=owner)
     if images and not providers:
         providers = resolve_providers(context, selected, settings.get("provider_id"), umo=owner)
         images = ()
@@ -61,6 +65,21 @@ async def generate(context, settings, prompt, *, purpose, images=(), public_pers
         system = with_persona(context, BILI_SYSTEM)
     if extra := settings.get("extra_prompt"):
         system += "\n\n" + extra
+    if purpose == "BILI_WATCH":
+        if pair:
+            urls = [llm_client.image_data_url(await llm_client.finish_thread(i.read_bytes))
+                    if isinstance(i, Path) else i for i in images]
+            def valid_watch(raw):
+                obj = llm_client.extract_json(raw, key="objective_fact")
+                return (obj and all(isinstance(obj.get(k), str) and obj[k].strip()
+                                    for k in ("objective_fact", "my_reaction"))
+                        and not isinstance(obj.get("score"), bool) and 1 <= float(obj.get("score") or 0) <= 10)
+
+            answer, _, _ = await llm_client.video_call(
+                pair, prompt, system=system, purpose=purpose, images=urls, audio=audio,
+                deadline=asyncio.get_running_loop().time() + 100, validate=valid_watch)
+            return answer
+        providers = [p for p in providers if llm_client.provider_id(p) != "codex-astra-chat"]
     return await chat_with_fallback(
         providers, prompt, system, purpose=purpose, images=images, raw_codex=True, allow_text_fallback=purpose != "BILI_WATCH",
         timeout=100 if selected else SURF_CHAT_TIMEOUT, service_tier=settings.get("service_tier", "default"),

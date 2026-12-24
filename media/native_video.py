@@ -30,7 +30,7 @@ BASE = "https://api.openai.com/v1"
 LOCAL = ("-protocol_whitelist", "file", *_INPUT_OPTIONS)
 
 
-NATIVE_TIMEOUT = 1500
+NATIVE_TIMEOUT = 1800
 
 
 def extra_timeout(event, config):
@@ -237,8 +237,12 @@ def veto(text):
                  r"|精看(?:功能)?(?:怎么用|是什么|有啥用|过了)|精看功能吗|(?<!能)(?<!可以)精看吗|怎么用精看|如果我说精看", text, re.I):
         return True
     for clause in re.split(r"[，,。；;！？!?]", text):
-        if (re.search(r"收费|费用|多少钱|扣费|要钱|价格|花钱|付费|花多少|多贵|贵不贵|计费|成本", clause)
-                and not re.search(r"片中|片里|画面里|镜头里|标价|价格标签|价签|字幕上|商品", clause)):
+        if re.search(r"收费|费用|扣费|要钱|花钱|付费|花多少|多贵|贵不贵|计费", clause):
+            return True
+        # Remove only an on-screen price question. A separate fee question still vetoes.
+        rest = re.sub(r"(?:标价|价格标签|价签|片中|片里|视频里|视频中|画面里|镜头里|字幕上)"
+                      r"(?:(?!精看|接口|服务|api).){0,12}?(?:多少钱|价格(?!标签)|成本)", "", clause, flags=re.I)
+        if re.search(r"多少钱|价格(?!标签)|成本", rest):
             return True
     return False
 
@@ -271,7 +275,7 @@ def capture(event, config):
     event._media_surf_has_input = bool(attachments or ids or _urls(raw) or set(kinds) - {"Plain", "At"})
     event._frame_requested = bool(
         re.search(r"截(?:一[下张]|个|下|取)?(?:图|帧|给我|出来)|(?:发|给|传|截).{0,10}(?:帧|截图|原图)"
-                  r"|帧.{0,10}(?:发|给|传|截)|抓帧|抽帧", text)
+                  r"|帧.{0,10}(?:发我|发给|传我|传给|截)|[这那](?:一)?(?:幕|帧|个画面).{0,6}(?:发我|发给|传我|传给|截|给我$)|抓帧|抽帧", text)
         and not re.search(r"(?:别|不要|不用|无需|禁止|不想|取消).{0,10}(?:截|发|给|帧)|(?:截|发).{0,8}(?:不用|不要|取消)", text))
     if not owner(event, config) or veto(text):
         return

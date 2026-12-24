@@ -1,4 +1,4 @@
-"""Remember the latest unconsumed share per group."""
+"""Remember the latest unconsumed share per conversation."""
 
 import asyncio
 import json
@@ -13,6 +13,7 @@ from weakref import WeakValueDictionary
 from .core.decision_client import decide
 from .core.llm_usage import record_usage
 
+_NATIVE_CARD_SECONDS = 20
 ZHIHU_WORDS = r"知乎|(?:知乎|那个|这篇|这条|高赞|首条|原)回答|答主|专栏"
 _MENTION = re.compile(r"[@＠][^\s@＠,，。！？!?、：:；;]+")
 IMAGE_NUM = r"(?:\d{1,4}|[一二两三四五六七八九十]{1,3})"
@@ -64,6 +65,44 @@ class _Card:
     decision_checks: int = 0
 
 
+_NEW_LINK = re.compile(r"(?:[a-z][\w+.-]*://|www\.|(?:[\w-]+\.)+[a-z]{2,}\b|BV[0-9a-z]{10})", re.I)
+COMMENT_QUERY = re.compile(r"评论区?|热评|高赞回复|网友怎么说")
+
+
+def private_origin(origin):
+    return origin.partition(":")[2].partition(":")[0] in {"FriendMessage", "PrivateMessage"}
+
+
+def xhs_directed(event, *, current=False, mention_only=False):
+    """Require a real mention or admitted wake, never promote a background group turn."""
+    text = str(getattr(event, "_media_surf_share_text", event.message_str) or "")
+    parts = getattr(event, "get_messages", lambda: ())() or ()
+    ats = {str(p.qq) for p in parts if type(p).__name__ == "At"}
+    if ats and ats != {str(event.get_self_id())}:
+        return False
+    if not current and any(_NEW_LINK.search(s) or _MENTION.sub("", s).lstrip().startswith(("/", "／", "!"))
+           for s in [text, event.message_str or "", *(p.text or "" for p in parts if type(p).__name__ == "Plain")]):
+        return False
+    state = getattr(event, "get_extra", lambda key: None)("_companion_v2_core_reply_context") or {}
+    private = private_origin(getattr(event, "unified_msg_origin", ""))
+    if state:
+        from .video_ack import _allowed
+        if not _allowed(event, event.unified_msg_origin):
+            return False
+        if private:
+            return True
+        prepared = state.get("prepared") or {}
+        trigger = prepared.get("group_trigger") or {}
+        admission = prepared.get("group_admission") or {}
+        if mention_only:
+            return bool(ats or trigger.get("mentioned") or admission.get("mentioned")
+                        or admission.get("reason") == "mention")
+        return bool(ats or trigger.get("mentioned") or admission.get("mentioned")
+                    or admission.get("reason") in {"direct_word", "mention", "native_wakeup"}
+                    or trigger.get("native_wakeup") and not trigger.get("mentions_all"))
+    return private or bool(ats) or (not mention_only and getattr(event, "is_at_or_wake_command", False) is True)
+
+
 class RecentShares:
     def __init__(self, model_id=""):
         self.model_id = model_id
@@ -77,7 +116,7 @@ class RecentShares:
     @staticmethod
     def _key(event):
         origin = getattr(event, "unified_msg_origin", "")
-        return origin if ":GroupMessage:" in origin else None
+        return origin if ":GroupMessage:" in origin or private_origin(origin) else None
 
     def observe(self, event, target, *, cid="", now=None, title=""):
         key = self._key(event)
@@ -89,6 +128,9 @@ class RecentShares:
         stamp = time.monotonic() if now is None else now
         obj = getattr(event, "message_obj", None)
         json_card = any(type(p).__name__ == "Json" for p in getattr(obj, "message", ()) or ())
+        if private_origin(key) and not json_card:
+            self._items.pop(key, None)
+            return
         previous = self._json_times.get(key)
         if json_card:
             # Retain a short guard even for ambiguous, consumed or recalled cards.
@@ -103,7 +145,7 @@ class RecentShares:
                          target, str(sender), _clean(title, 120), cid)
             card.message_id = mid
             card.json_card = json_card
-            card.ambiguous = previous is not None and stamp - previous <= 20
+            card.ambiguous = previous is not None and stamp - previous <= _NATIVE_CARD_SECONDS
             self._items[key] = card
             if len(self._items) > 128:
                 self._items.popitem(last=False)
@@ -160,14 +202,14 @@ class RecentShares:
     def native_target(self, event, *, cid="", now=None):
         key = self._key(event)
         now = time.monotonic() if now is None else now
-        if key not in self._json_times or now - self._json_times[key] > 60:
+        if key not in self._json_times or not 0 <= now - self._json_times[key] <= _NATIVE_CARD_SECONDS:
             return None
         # A rejected card must not silently select an unrelated cached clip.
         event._native_blocked = True
         card = self._items.get(key)
         if (not card or not card.json_card or card.ambiguous or not card.message_id or card.cid != cid
                 or card.target[0] not in {"bilibili", "douyin", "kuaishou"}
-                or not 0 <= now - card.stamp <= 20
+                or not 0 <= now - card.stamp <= _NATIVE_CARD_SECONDS
                 or str(event.get_sender_id()) != card.sender_id
                 or getattr(event, "_media_surf_share_gap", None) != (card.token, 0)):
             return None
@@ -199,7 +241,7 @@ class RecentShares:
         if not card or card.cid is None or (cid and card.cid and cid != card.cid):
             return None
         age = (time.monotonic() if now is None else now) - card.stamp
-        if age > (60 if card.json_card else 180):
+        if age > 180:
             self._items.pop(key)
             return None
         token, gap = getattr(event, "_media_surf_share_gap", (card.token, card.steps))
@@ -207,7 +249,7 @@ class RecentShares:
             return None
         sender = event.get_sender_id()
         same = str(sender) == card.sender_id
-        if not sender or (not same and (age > 120 or gap > 4)):
+        if not sender or (not same and (age > (180 if card.json_card else 120) or gap > 4)):
             return None
         text = str(event.message_str or "").strip()
         if card.json_card:
@@ -220,10 +262,46 @@ class RecentShares:
                     and str(p.text or "").strip() in {"", text} for p in parts)
                 and ((len(ats) == 1 and (not text or re.fullmatch(r"[@＠][^\s@＠]*", text)))
                      or text in {"@", "＠"} and card.target[0] == "channels"))
+        if any(type(p).__name__ == "Reply" for p in parts):
+            return None
+        # OneBot omits the leading self mention from message_str. Only accept
+        # whitespace or an exact rendered self mention, never arbitrary @text.
+        cross_bare = False
+        if not same and len(ats) == 1 and not private_origin(key):
+            names = {str(event.get_self_id())}
+            names.update(str(p.name) for p in parts if type(p).__name__ == "At" and getattr(p, "name", None))
+
+            def empty_or_self(value):
+                value = str(value or "").replace("\u200b", "").replace("\ufeff", "").strip()
+                return not value or (value[0] in "@＠" and value[1:] in names)
+
+            if empty_or_self(text) and all(type(p).__name__ == "At" or
+                    type(p).__name__ == "Plain" and empty_or_self(p.text) for p in parts):
+                if gap != 0 or not 0 <= age <= (180 if card.json_card else 60):
+                    return None
+                cross_bare = True
         reference = _MENTION.sub("", text).strip()
+        adjacent = same and gap == 0 and 0 <= age <= 20
+        if card.json_card:
+            if cid != card.cid or age < 0 or _NEW_LINK.search(text) or reference.startswith(("/", "／", "!")):
+                return None
+        if card.target[0] == "xiaohongshu":
+            if not xhs_directed(event):
+                return None
+            if not card.json_card and not adjacent and not cross_bare and not (IMAGE_NUMBER.search(reference) or IMAGE_FOLLOWUP.search(reference)
+                                     or re.search(r"刚发的|上面|小红书|这篇笔记|那篇笔记", reference)):
+                return None
+            if adjacent and (
+                bare or COMMENT_QUERY.search(reference) or re.fullmatch(
+                    r"[，, ]*(?:你能不能|能不能|可以|能|请|你)?(?:帮我|帮忙|给我|来)?"
+                    r"(?:这(?:个|条|篇)?|这个是)?(?:看看|瞅瞅|看一?下|看一眼|咋回事|怎么回事|咋了|啥情况|讲讲|解读|分析|总结)"
+                    r"(?:一?下|这个|这条|这篇)?[啊呀呢吧呗吗嘛啦？?！!。~～ ]*", reference)
+            ):
+                if not peek:
+                    self._items.pop(key)
+                return card.target
         if card.json_card:
             # Narrow implicit references to the very next same-speaker turn.
-            adjacent = same and gap == 0 and age <= 20
             explicit = re.search(r"(?:上面(?:的)?|刚发的|[这那][个篇条期份]?)(?:视频(?!会议|通话)|卡片|链接|稿件|文章)", reference)
             question = re.fullmatch(
                 r"(?:[\u3400-\u9fffA-Za-z]{1,8}[，, ]+)?[，, ]*(?:你能不能|你能|你|能不能|帮我|给我|快|来|请)?"
@@ -233,15 +311,20 @@ class RecentShares:
                 r"|是真的吗|(?:讲|说)(?:的|了)?(?:啥|什么)|看看|看一下|看下|总结|能打开|打开看看)"
                 r"(?:一下|下|了|看|得了|出来|懂|到)?(?:这个)?[呀啊呗呢吗嘛不喵吧啦哦？?！!。~～ ]*",
                 reference)
-            if not ((same and bare) or explicit or _CROSS.fullmatch(reference.rstrip("？?。！!"))
-                    or (card.target[0] in {"xiaohongshu", "zhihu", "weibo", "tieba", "wechat_article"}
+            if not ((same and bare) or cross_bare or explicit or _CROSS.fullmatch(reference.rstrip("？?。！!"))
+                    or (card.target[0] in {"xiaohongshu", "zhihu", "weibo", "tieba", "wechat", "wechat_article"}
                         and (IMAGE_NUMBER.search(reference) or IMAGE_FOLLOWUP.search(reference)))
                     or (adjacent and question)):
+                if not (adjacent and context is not None and not peek and xhs_directed(event, mention_only=True)):
+                    return None
+                message = _clean(reference, 240)
+                if re.search(r"\w", message):
+                    return self._decide(context, key, card, age, same, gap, message)
                 return None
             if not peek:
                 self._items.pop(key)
             return card.target
-        if ((same and bare) or (_REFERENCE if same else _CROSS).search(reference)
+        if ((same and bare) or cross_bare or (_REFERENCE if same else _CROSS).search(reference)
                 or IMAGE_NUMBER.search(reference) or IMAGE_FOLLOWUP.search(reference)):
             if not peek:
                 self._items.pop(key)

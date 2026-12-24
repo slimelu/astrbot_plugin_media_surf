@@ -82,7 +82,7 @@ async def read(url, *, force_visual=False, pipeline=None, event=None, audio=True
     record = dict(platform="", basis="unavailable", url="", text="", images=[], metadata=[])
     try:
         from .native_video import NATIVE_TIMEOUT
-        async with asyncio.timeout(115 + (NATIVE_TIMEOUT if native else 0)) as deadline:
+        async with asyncio.timeout(240 + (NATIVE_TIMEOUT if native else 0)) as deadline:
             platform, url, code = await resolve(url)
             record.update(platform=platform, url=url, source_key=f"{platform}:{code}")
             if platform in ("x", "reddit"):

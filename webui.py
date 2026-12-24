@@ -32,7 +32,7 @@ from astrbot.api.web import (
     request,
 )
 
-from .media import activity, daily_brief_web
+from .media import activity, daily_brief_web, xhs_surf
 from .media.activity import MediaActivity, PLATFORMS
 from .media.core import share_gate
 from .media.media_io import find_ffmpeg
@@ -92,6 +92,7 @@ MEDIA_FIELDS = frozenset({
 })
 
 WORKBENCH_SECTIONS = {
+    "xhs_surf": xhs_surf.DEFAULTS,
     "public_persona": {"mode": "name", "persona_id": "", "custom_prompt": ""},
     "douyin_surf": {"enabled": False, "share_enabled": False, "rounds_per_day": 2, "per_round_limit": 3, "min_gap_minutes": 150},
     "hot_topics": {"enabled": False, "share_enabled": False},
@@ -112,6 +113,10 @@ def _workbench_patch(body):
         if not isinstance(items, dict) or items.keys() - defaults.keys():
             raise ValueError("未知的工作台设置")
         for key, value in items.items():
+            if group == "xhs_surf":
+                if not xhs_surf.valid(key, value):
+                    raise ValueError("小红书冲浪参数超出范围或格式不正确")
+                continue
             if type(value) is not type(defaults[key]):
                 raise ValueError("工作台配置格式不正确")
             if key == "mode" and value not in {"name", "host", "custom"}:
@@ -853,7 +858,13 @@ class WebUI:
         return await self._browser_action("xhs", self.plugin.browser_qr.cancel)
 
     async def xhs_login_status(self):
-        return _ok(self.plugin.browser_qr.status(), no_store=True)
+        return _ok(await self._xhs_status(), no_store=True)
+
+    async def _xhs_status(self):
+        status = self.plugin.browser_qr.status()
+        if surf := getattr(self.services, "xhs_surf", None):
+            status["surf"] = await finish_thread(surf.snapshot)
+        return status
 
     async def douyin_overview(self):
         data = await finish_thread(self._douyin_snapshot, True, hot_only=_query_param("hot_only") == "1")
@@ -912,14 +923,14 @@ class WebUI:
         session = dy.session
         if detail:
             secrets = (*self._secret_values(), getattr(self.surf, "owner_umo", ""))
-            deadline, cached = dy.hot_cache[:2]
-            # DouyinSurf.hot stores a one-hour monotonic deadline, not a wall clock.
-            fetched = time.time() + deadline - time.monotonic() - 3600
+            fetched, cached = dy.hot_display()
             if cached and (not hot or fetched >= hot[0][1]):
                 hot = [(item.get("title"), fetched) for item in cached[:15]]
             hot = [dict(title=clean(title), at=_format_ts(at)) for title, at in hot]
             if hot_only:
-                return {"hot": hot}
+                profile = dy.diagnostics()
+                return {"hot": hot, "profile_status": profile["profile_status"],
+                        "login_saved": profile["login_saved"] or bool(session)}
 
         try:
             state = json.loads(dy.file.read_text("utf8"))
@@ -1387,10 +1398,10 @@ class WebUI:
             check("douyin", "抖音登录", "info", "本地资料已就绪，未联网验证")
         else:
             check("douyin", "抖音登录", "warn" if status else "info", "待扫码" if status else "暂无状态")
-        xhs = self.plugin.browser_qr.status()
+        xhs = await self._xhs_status()
         xhs["desktop_available"] = xhs["desktop_available"] and _local_dashboard()
         check("xhs", "小红书登录", "ok" if xhs["logged_in"] else "info",
-              "本地登录资料可用，未联网验证" if xhs["logged_in"] else "可选，仅游客受限时使用")
+              "本地登录资料可用，未联网验证" if xhs["logged_in"] else "定时冲浪需登录")
         return _ok({"checks": checks, "xhs": xhs}, no_store=True)
 
     async def _tieba_summary(self, dive):
@@ -1409,6 +1420,7 @@ class WebUI:
         brief = getattr(self.plugin, "hot_topics", None)
         surf = {"bilibili": self._surf_values()["enabled"],
                 "douyin": bool(getattr(dy, "active", False)),
+                "xiaohongshu": bool(getattr(getattr(self.services, "xhs_surf", None), "active", False)),
                 "tieba": bool(getattr(self.tieba_dive, "config", {}).get("enabled"))}
         native_ready = cfg["enable_native_video_read"] and (
             cfg["enable_video_visual_understanding"] or cfg["discussion_allow_audio_asr"])
@@ -1751,6 +1763,8 @@ class WebUI:
                 if "share_gate" in section_changes:
                     for key, value in settings["share_gate"].items():
                         setattr(self.plugin.share_gate, key, value)
+                if "xhs_surf" in section_changes:
+                    await self.services.xhs_surf.apply_settings(settings["xhs_surf"])
                 if "douyin_surf" in section_changes:
                     await self.services.douyin_surf.apply_settings(settings["douyin_surf"])
                 if "hot_topics" in section_changes:

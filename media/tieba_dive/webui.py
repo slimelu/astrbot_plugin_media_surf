@@ -17,6 +17,7 @@ from . import roam
 from .drawn_gallery import DRAWN_ID, DRAW_LIMIT, MEME_LIMIT
 from .jobs import CLOCK_TIME, configured_terms
 from .qrlogin import QRLogin
+from .tieba import read_only_bars
 from .store import DAILY_MODEL_LIMIT, day_at, safe_text
 
 
@@ -157,7 +158,7 @@ class WebUI:
         companion = companion or {'available': False, 'silent': False, 'busy': False, 'idle_ready': False}
         return {
             'enabled': self.setting('enabled'), 'auth_status': dive.auth_status,
-            'can_post': self.setting('enabled') and self.setting('ENABLE_NEW_THREAD') and bool(self.setting('BARS')),
+            'can_post': self.setting('enabled') and self.setting('ENABLE_NEW_THREAD') and bool(dive.allowed_bars()),
             'account': {'uid_masked': ('***' + uid[-4:] if len(uid) >= 6 else '***') if uid else '',
                         'name': safe_text(account.get('name'), secrets),
                         'tb_age': safe_text(account.get('tb_age'), secrets),
@@ -178,7 +179,8 @@ class WebUI:
                          'schedule_mode': mode, 'companion_state': companion,
                          'skipped_round_times': plan.get('skipped', []),
                          'sleep_start': self.setting('SLEEP_START'), 'sleep_end': self.setting('SLEEP_END'),
-                         'bars': [safe_text(bar, secrets) for bar in self.setting('BARS')]},
+                         'read_only_bars': [safe_text(bar, secrets) for bar in dive.read_only_bars()],
+                         'bars': [safe_text(bar, secrets) for bar in dive.allowed_bars()]},
         }
 
     @staticmethod
@@ -317,7 +319,9 @@ class WebUI:
         if not all(isinstance(value, str) for value in (raw, title, content, code)):
             return error_response('发帖参数格式不正确')
         raw, title, content = raw.strip(), title.strip(), content.strip()
-        bars = self.setting('BARS')
+        if dive.is_read_only_bar(raw):
+            return error_response("该吧已设为「只逛不发」，无法发新帖")
+        bars = dive.allowed_bars()
         bar = raw if raw in bars else next((name for name in bars
              if raw and raw.removesuffix('吧') == name.removesuffix('吧')), '')
         if not bar or not 1 <= len(title) <= 31 or not 1 <= len(content) <= 2000:
@@ -370,7 +374,7 @@ class WebUI:
         dive = self.plugin.dive
         if dive is None:
             return error_response('插件尚未就绪', status_code=503)
-        residents = roam.excluded_names(dive.allowed_bars())
+        residents = roam.excluded_names(dive.allowed_bars()) | set(dive.read_only_bars())
         configured = roam.excluded_names(self.setting("ROAM_BLOCKED_BARS"))
         bars = []
         for row in dive.store.roam_bars():
@@ -393,8 +397,11 @@ class WebUI:
             dive = self.plugin.dive
             if dive is None:
                 return error_response('插件尚未就绪', status_code=503)
+            if action == "promote" and dive.is_read_only_bar(bar):
+                return error_response("该吧已在「只逛不发」名单中，请先移出后再升为常驻")
             row = next((r for r in dive.store.roam_bars() if r["bar_name"] == bar), None)
-            if not row or not roam.allowed(bar, roam.excluded_names(dive.allowed_bars()), dive.prompt_secrets()):
+            residents = roam.excluded_names(dive.allowed_bars()) | set(dive.read_only_bars())
+            if not row or not roam.allowed(bar, residents, dive.prompt_secrets()):
                 return error_response("未知漫游吧")
             config = self.plugin.config
             restricted = roam.key(bar) in roam.excluded_names(self.setting("ROAM_BLOCKED_BARS"))
@@ -409,7 +416,7 @@ class WebUI:
                 if restricted or row["state"] in ("blocked", "cooldown"):
                     return error_response("禁入或冷却中的吧不能升为常驻")
                 previous = dict(config)
-                config["BARS"] = [*dive.allowed_bars(), bar]
+                config["BARS"] = [*self.setting("BARS"), bar]
                 try:
                     config.save_config()
                 except Exception:
@@ -425,7 +432,7 @@ class WebUI:
         dive = self.plugin.dive
         if dive is None:
             return error_response('插件尚未就绪', status_code=503)
-        return ok({'bars': [dive.store.bar_rules(bar) for bar in self.setting('BARS')]})
+        return ok({'bars': [dive.store.bar_rules(bar) for bar in dive.allowed_bars()]})
 
     async def save_bar_rules(self):
         dive = self.plugin.dive
@@ -434,7 +441,7 @@ class WebUI:
         body = await request.json()
         bar = body.get('bar') if isinstance(body, dict) else None
         text = body.get('custom_rules') if isinstance(body, dict) else None
-        if bar not in self.setting('BARS') or not isinstance(text, str):
+        if bar not in dive.allowed_bars() or not isinstance(text, str):
             return error_response('吧名或补充吧规格式不正确')
         dive.store.save_custom_rules(bar, text)
         return ok(dive.store.bar_rules(bar))
@@ -445,20 +452,20 @@ class WebUI:
         dive = self.plugin.dive
         if dive is None:
             return error_response('插件尚未就绪', status_code=503)
-        if bar not in self.setting('BARS'):
+        if bar not in dive.allowed_bars():
             return error_response('该吧未配置')
         row = await self.plugin.start_task(dive.refresh_bar_rules(bar, force=True), 'web_refresh_rules')
         if row is None:
             return error_response('置顶吧规刷新失败', status_code=502)
-        return ok({**row, 'bars': [dive.store.bar_rules(name) for name in self.setting('BARS')]})
+        return ok({**row, 'bars': [dive.store.bar_rules(name) for name in dive.allowed_bars()]})
 
     async def run_round(self):
         dive = self.plugin.dive
         if dive is None:
             return error_response('插件尚未就绪', status_code=503)
-        if dive.auth_status != 'ok':
+        if dive.auth_status != 'ok' and not dive.read_only_bars():
             return ok({'started': False, 'message': '请先扫码登录贴吧'})
-        if not self.setting('BARS'):
+        if not dive.allowed_bars() and not dive.read_only_bars():
             return ok({'started': False, 'message': '请先在设置中添加想逛的贴吧'})
         if self.plugin.round_running(dive):
             return ok({'started': False, 'message': '正在逛贴吧'})
@@ -528,6 +535,7 @@ class WebUI:
 
     def config_data(self, dive):
         config = {key: self.setting(key) for key in SCHEMA if key not in HIDDEN}
+        config['READ_ONLY_BARS'] = list(read_only_bars(self.plugin.config))
         for key in ('OWNER_QQ_UMO', 'OWNER_WECHAT_UMO'):
             config[key] = self.mask_session(config[key])
         config['OWNER_TIEBA_UID'] = '***' if config['OWNER_TIEBA_UID'] else ''
@@ -548,6 +556,9 @@ class WebUI:
         for old, key in LEGACY_KEYS.items():
             if old in body:
                 changes.setdefault(key, body[old])
+        for key, value in changes.items():
+            if SCHEMA[key]["type"] == "list" and isinstance(value, str):
+                changes[key] = [part.strip() for part in re.split(r"[,，、\r\n]", value) if part.strip()]
         if (not all(valid_setting(key, value) for key, value in changes.items())
                 or any(key in body and not isinstance(body[key], str) for key in SECRETS)):
             return error_response('配置值格式不正确')
@@ -603,7 +614,7 @@ class WebUI:
                         pass
                     return error_response('配置保存失败', status_code=500)
                 dive.apply_limits()
-                if changes.keys() & {"BARS", "ROAM_BLOCKED_BARS", "ROAM_MAX_ACTIVE_BARS"}:
+                if changes.keys() & {"BARS", "READ_ONLY_BARS", "ROAM_BLOCKED_BARS", "ROAM_MAX_ACTIVE_BARS"}:
                     excluded = dive.roam_excluded()
                     skip = {r["bar_name"] for r in dive.store.roam_bars() if roam.key(r["bar_name"]) in excluded}
                     await dive.store.run_write(dive.store.reconcile_roam, time.time(),

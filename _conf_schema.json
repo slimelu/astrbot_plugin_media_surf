@@ -17,6 +17,8 @@
     "native_video_max_sec": {"type": "int", "default": 0, "description": "精看时长上限（秒），0 不限，超长回退故事板"},
     "native_video_max_mb": {"type": "int", "default": 512, "description": "精看上传上限（1 至 512 MB），超限先压缩，仍超限回退故事板"},
     "native_video_max_output_tokens": {"type": "int", "default": 0, "description": "精看输出 token 上限，0 使用模型默认限制"},
+    "video_chat_wait_ms": {"type": "int", "default": 12000, "description": "私聊视频同步等待时间（毫秒，1–120000）"},
+    "video_chat_quiet_ms": {"type": "int", "default": 25000, "description": "私聊视频补发前的安静时间（毫秒，1–600000）"},
     "video_ack_delay_ms": {"type": "int", "default": 2500, "description": "视频及慢工具首回延迟（毫秒，100–60000）"},
     "enable_video_rewatch": {"type": "bool", "default": true, "invisible": true},
     "enable_read_image_url": {"type": "bool", "default": true, "invisible": true},
@@ -64,6 +66,62 @@
   "search": {"type": "object", "description": "旧版搜索参数", "invisible": true, "items": {
     "default_count": {"type": "int", "default": 20, "invisible": true}
   }},
+  "continuous_watch": {
+    "type": "object",
+    "description": "连续观看",
+    "items": {
+      "bili_continuous_watch_enabled": {
+        "type": "bool",
+        "default": false,
+        "description": "B 站连续观看"
+      },
+      "continuous_watch_daily_limit": {
+        "type": "int",
+        "default": 200,
+        "description": "每日硬限"
+      },
+      "continuous_watch_failsafe_daily_limit": {
+        "type": "int",
+        "default": 60,
+        "description": "网关已确认支持冲浪泳道但额度不可用时的每日上限"
+      },
+      "continuous_watch_weekly_share_pct": {
+        "type": "float",
+        "default": 10.0,
+        "description": "七天自主额度百分比"
+      },
+      "continuous_watch_batch_max_segments": {
+        "type": "int",
+        "default": 4,
+        "description": "每批段数（最多4）"
+      },
+      "continuous_watch_batch_max_sec": {
+        "type": "int",
+        "default": 90,
+        "description": "每批秒数（最多90）"
+      },
+      "continuous_watch_bookmark_max_count": {
+        "type": "int",
+        "default": 3,
+        "description": "书签数量"
+      },
+      "continuous_watch_bookmark_ttl_hours": {
+        "type": "int",
+        "default": 36,
+        "description": "书签有效小时"
+      },
+      "continuous_watch_media_cache_max_mb": {
+        "type": "int",
+        "default": 400,
+        "description": "媒体缓存 MB"
+      },
+      "continuous_watch_weekly_token_capacity": {
+        "type": "int",
+        "default": 0,
+        "description": "已核实的周 token 总额，0 表示按空闲批次的周用量增幅估算自主占比"
+      }
+    }
+  },
   "bili_surf": {"type": "object", "description": "B 站冲浪 · 登录后按需开启", "items": {
     "enabled": {"type": "bool", "default": false, "description": "定时浏览 B 站", "hint": "先在工作台扫码登录。点赞、收藏、关注、评论、回复、动态和私信均需在工作台单独开启。"},
     "provider_id": {"type": "string", "default": "", "description": "B 站通用模型（可留空）", "hint": "工作台可分别指定观看、评论和搜索模型。专项设置优先，通用设置其次，留空跟随宿主。"},
@@ -78,6 +136,7 @@
     "reasoning_effort": {"type": "string", "default": "medium", "invisible": true},
     "sleep_start": {"type": "string", "default": "23:00", "invisible": true},
     "sleep_end": {"type": "string", "default": "08:30", "invisible": true},
+    "earliest_start": {"type": "string", "default": "09:00", "invisible": true},
     "companion_quiet": {"type": "bool", "default": true, "invisible": true},
     "schedule_mode": {"type": "string", "default": "companion", "invisible": true},
     "manual_times": {"type": "string", "default": "09:30, 14:00, 20:00", "invisible": true},
@@ -134,6 +193,14 @@
     "blocked_uids": {"type": "list", "default": [], "invisible": true},
     "extra_prompt": {"type": "string", "default": "", "invisible": true}
   }},
+  "xhs_surf": {"type": "object", "description": "小红书冲浪", "items": {
+    "xhs_surf_enabled": {"type": "bool", "default": false, "description": "定时读笔记并私聊分享精选", "hint": "需本机登录。只读首页与可选搜索，私聊分享每天最多 1 条，受全局配额和免打扰限制。"},
+    "xhs_surf_daily_rounds": {"type": "int", "default": 3, "description": "每天浏览轮数（1～6）"},
+    "xhs_surf_min_gap_minutes": {"type": "int", "default": 240, "description": "最小间隔（30～720 分钟）"},
+    "xhs_surf_max_notes_per_round": {"type": "int", "default": 2, "description": "每轮最多阅读（1～2 篇）"},
+    "xhs_surf_keywords": {"type": "text", "default": "", "description": "搜索关键词（逗号或换行分隔，留空则每轮由模型自行决定探索词）"},
+    "xhs_surf_share_min_score": {"type": "float", "default": 7.8, "description": "私聊分享最低分（0～10）"}
+  }},
   "douyin_surf": {"type": "object", "description": "抖音冲浪", "items": {
     "enabled": {"type": "bool", "default": false, "description": "定时浏览抖音", "hint": "可选，需要独立浏览器登录。关闭不影响普通分享链接的公开内容解析。"},
     "rounds_per_day": {"type": "int", "default": 2, "description": "每天浏览轮数（1～6）"},
@@ -143,8 +210,9 @@
     "provider_id": {"type": "string", "default": "", "invisible": true}
   }},
   "tieba_dive": {"type": "object", "description": "贴吧浏览与互动", "items": {
-    "enabled": {"type": "bool", "default": false, "description": "启用贴吧定时浏览", "hint": "先扫码登录并填写常逛的贴吧。默认只浏览，不点赞、不回帖、不发帖。"},
+    "enabled": {"type": "bool", "default": false, "description": "启用贴吧定时浏览", "hint": "互动前请扫码登录。只逛不发可匿名浏览。默认只浏览，不点赞、不回帖、不发帖。"},
     "BARS": {"type": "list", "default": [], "description": "常逛的贴吧", "hint": "每项一个吧名。留空时不参与。跨吧漫游使用独立名单。"},
+    "READ_ONLY_BARS": {"type": "list", "default": [], "description": "只逛不发名单", "hint": "优先于常驻与漫游。仅匿名读帖、记见闻，不签到、不点赞、不回帖、不发帖，可按开关私聊推荐。"},
     "ENABLE_ROAM": {"type": "bool", "default": false, "description": "允许跨吧漫游", "hint": "点赞、回复还需开启对应总开关。只看公开内容，不签到、不关注、不开帖、不发图。"},
     "ROAM_MAX_ACTIVE_BARS": {"type": "int", "default": 6, "description": "同时活跃的漫游吧上限"},
     "ROAM_DAILY_REPLY_LIMIT": {"type": "int", "default": 12, "description": "漫游每日文字回复上限（最多 12 条，每吧 3 条）"},
@@ -162,6 +230,7 @@
     "PRIVATE_TERMS": {"type": "list", "default": [], "invisible": true, "description": "隐私词"},
     "MAX_THREAD_IDLE_DAYS": {"type": "int", "default": 10, "invisible": true},
     "ENABLE_NEW_THREAD": {"type": "bool", "default": false, "description": "允许自动发布主题帖"},
+    "ENABLE_NEW_THREAD_REVIEW": {"type": "bool", "default": true, "description": "主动新帖成稿复审", "hint": "使用共享决策模型，关闭决策模型时使用贴吧通用模型。拒绝或异常跳过本次发帖。"},
     "DAILY_NEW_THREAD_LIMIT": {"type": "int", "default": 2, "description": "每天最多发布的主题帖数"},
     "RECOMMEND_OWNER_DAILY_LIMIT": {"type": "int", "default": 1, "invisible": true, "description": "每天最多私聊推荐数"},
     "DAILY_REPLY_LIMIT": {"type": "int", "default": 25, "description": "每天最多回复数"},
@@ -179,6 +248,7 @@
     "FIXED_ROUND_TIMES": {"type": "list", "default": [], "invisible": true, "description": "固定浏览时间"},
     "SLEEP_START": {"type": "string", "default": "23:00", "invisible": true, "description": "休息开始"},
     "SLEEP_END": {"type": "string", "default": "08:30", "invisible": true, "description": "休息结束"},
+    "EARLIEST_START": {"type": "string", "default": "09:00", "invisible": true, "description": "最早自主逛吧时间"},
     "EMBEDDING_PROVIDER_ID": {"type": "string", "default": "", "invisible": true, "description": "向量模型"},
     "IMAGE_GEN_PROVIDER_ID": {"type": "string", "default": "", "invisible": true, "description": "绘图模型"},
     "DAILY_DRAW_LIMIT": {"type": "int", "default": 12, "invisible": true, "description": "每天最多绘图数"},

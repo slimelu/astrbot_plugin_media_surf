@@ -17,7 +17,7 @@ from .media import image_url, jpeg_dimensions
 
 import aiohttp
 
-from .store import safe_text
+from .store import bar_key, safe_text
 from .wire import Message, WireError, app_sign, field
 
 APP = "https://c.tieba.baidu.com"
@@ -88,10 +88,8 @@ class ApiError(Exception):
         self.errmsg = safe_text(errmsg)
 
     def detail(self, secrets=()):
-        code = f" code={self.code}" if self.code is not None else ""
-        message = " ".join(safe_text(self.errmsg, secrets).split())
-        message = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+", "***", message, flags=re.I)[:120]
-        return f"{type(self).__name__}{code}" + (f": {message}" if message else "")
+        code = f" code={self.code}" if re.fullmatch(r"-?[0-9]{1,12}", str(self.code)) else ""
+        return type(self).__name__ + code
 
 
 class AuthError(ApiError):
@@ -420,26 +418,41 @@ def _check_http_rejection(content, status, allow_form_fallback):
     raise ProtocolError("贴吧返回了异常 HTTP 状态")
 
 
+def _challenge_page(content):
+    page = content.decode("utf-8-sig", errors="replace")
+    page = re.sub(r"(?s)<!--.*?-->", "", page)
+    if re.search(r"""(?is)(?:<meta\b[^>]*?\burl\s*=\s*|<script\b[^>]*>(?:(?!</script>).)*?"""
+                 r"""\blocation(?:\.href\s*=|\s*=|\.(?:replace|assign)\s*\()\s*)"""
+                 r"""['"]?[^'"\s<>]*?(?:wappass|captcha|/vcode)\b""", page):
+        return True
+    page = re.sub(r"(?is)<(script|style|footer)\b[^>]*>.*?</\1\s*>", "", page)
+    if re.search(r"""(?i)<title[^>]*>\s*(?:百度)?(?:安全验证|验证码|访问受限)\s*</title>|"""
+                 r"""<div\b[^>]*\bid\s*=\s*['"]?(?:captcha|vcode|security-check)(?:['"\s>])|"""
+                 r"""<(?:form|input|iframe)\b[^>]*\b(?:action|src|id|name)\s*=\s*['"]?[^'"\s>]*(?:captcha|wappass|vcode)""", page):
+        return True
+    text = re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]+>", "", page)))
+    return len(text) <= 512 and bool(re.fullmatch(
+        r"(?:百度|请完成|请输入|请进行)?(?:安全验证|验证码|captcha|访问受限|过于频繁|操作频繁|太频繁|频率限制|toomanyrequests|已被(?:封禁|禁言))[！!。]?", text, re.I))
+
+
 def _response_body(content, status, location, allow_form_fallback):
-    is_html = content.lstrip().startswith((b"<", b"\xef\xbb\xbf<"))
     if status in (401, 403, 429):
+        error_type = AuthError if status == 401 else RiskError
         try:
             if content.lstrip().startswith(b"{"):
                 _json_data(content)
-            elif content and not is_html:
+            elif content and not content.lstrip().startswith(b"<"):
                 _pb_data(content, write=allow_form_fallback)
-        except (AuthError, RiskError):
-            raise
         except ApiError as error:
-            error_type = AuthError if status == 401 else RiskError
-            raise error_type(error.code or status, error.errmsg) from None
-        except ProtocolError:
-            pass
-        if status == 401:
-            raise AuthError(status, "登录状态失效")
-        raise RiskError(status, "请求受到限制")
-    if ("wappass.baidu.com" in location
-            or (is_html and _RISK_TEXT.search(content.decode("utf-8", errors="replace")))):
+            raise error_type(status, error.errmsg) from None
+        except (ProtocolError, WireError):
+            raise error_type(status, "请求受到限制") from None
+        raise error_type(status, "登录状态失效" if status == 401 else "请求受到限制")
+    if (300 <= status < 400 and re.search(
+            r"(?i)(?:^|[./])(?:wappass|passport|captcha|vcode|sec|security|login|verify)(?:[./?#_-]|$)",
+            unquote(location).split("?")[0])):
+        raise RiskError(status, "跳转安全验证或登录")
+    if content.lstrip().startswith((b"<", b"\xef\xbb\xbf<")) and _challenge_page(content):
         raise RiskError(status, "百度安全验证")
     if status != 200:
         _check_http_rejection(content, status, allow_form_fallback)
@@ -447,8 +460,14 @@ def _response_body(content, status, location, allow_form_fallback):
 
 
 async def _raw_request(session, method, url, *, allow_form_fallback=False, **kwargs):
+    status = None
+
     async def run():
+        nonlocal status
         async with session.request(method, url, allow_redirects=False, **kwargs) as response:
+            status = response.status
+            if status in (403, 429):
+                raise RiskError(status)
             raw = bytearray()
             async for chunk in response.content.iter_chunked(65536):
                 raw.extend(chunk)
@@ -460,9 +479,14 @@ async def _raw_request(session, method, url, *, allow_form_fallback=False, **kwa
 
     try:
         return await asyncio.wait_for(run(), 15.0)
-    except aiohttp.ClientError as error:
+    except Exception as error:
+        error.http_status = status or "unknown"
+        logger.warning("Tieba HTTP status=%s reason=%s", error.http_status, type(error).__name__)
+        if not isinstance(error, aiohttp.ClientError):
+            raise
         # Client exceptions may carry an entire request URL or header collection.
         failure = ProtocolError("贴吧请求未完成")
+        failure.http_status = error.http_status
         failure.transport_error = type(error).__name__
         raise failure from None
 
@@ -586,21 +610,40 @@ async def public_directory(kind, category=None):
         if c not in HOBBIES.get(p, ()):
             raise ValueError("invalid public category")
         params = {"pcn": p, "cn": c}
+    raw = None
     try:
         async with asyncio.timeout(6):
             raw = await _raw_request(anonymous_session({"User-Agent": WEB_UA}), "GET",
                                      WEB_REFERER_ORIGIN + paths[kind], params=params)
             return await asyncio.to_thread(_directory, raw, kind)
     except Exception as exc:
-        logger.warning("Tieba public %s unavailable (%s)", kind, type(exc).__name__)
-        return ([], []) if kind == "hot" else []
+        logger.warning("Tieba public %s status=%s reason=%s", kind,
+                       200 if raw is not None else getattr(exc, "http_status", "unknown"), type(exc).__name__)
+    return ([], []) if kind == "hot" else []
+
+
+def read_only_bars(config):
+    names = config.get("READ_ONLY_BARS") or ()
+    if isinstance(names, str):
+        names = [names]
+    return tuple(dict.fromkeys(key for name in names if isinstance(name, str)
+                               for part in re.split(r"[,，、\r\n]", name) if (key := bar_key(part))))
+
+
+def is_read_only_bar(bar, config):
+    return bar_key(bar) in read_only_bars(config)
 
 
 class TiebaClient:
-    def __init__(self, cuid, credentials):
+    def __init__(self, cuid, credentials, config=None):
+        self.config = config
         self.cuid = cuid
         self.credentials = credentials
         self._fids = {}
+        self._canonical = {}
+        self._restricted_fids = set()
+        self.roam_read_only = None
+        self._policy = read_only_bars(config or {})
         self._session = None
         self._tbs = {}
 
@@ -651,7 +694,11 @@ class TiebaClient:
         raw = await _raw_request(session, "POST", APP + endpoint, data=form,
                                  headers={"x_bd_data_type": "protobuf", "User-Agent": UA},
                                  allow_form_fallback=allow_form_fallback, **request)
-        return await asyncio.to_thread(self._decode_pb, raw, allow_form_fallback)
+        try:
+            return await asyncio.to_thread(self._decode_pb, raw, allow_form_fallback)
+        except Exception as exc:
+            logger.warning("Tieba page status=200 reason=%s", type(exc).__name__)
+            raise
 
     @staticmethod
     def _decode_pb(raw, write):
@@ -752,21 +799,21 @@ class TiebaClient:
     async def public_forum(self, bar):
         return await self._threads(bar, rules=None, sort_type=0, anonymous=True)
 
-    async def public_posts(self, tid):
+    async def public_posts(self, tid, *, rules=False):
         posts, page, declared = await self._page(tid, session=anonymous_session(), include_title=True)
         if declared != tid or not posts or posts[0]["floor"] != 1:
             raise ProtocolError("incomplete public thread")
         pages, total = page.number(5), page.number(4)
-        if not 1 <= pages <= 3 or page.number(3) not in (0, 1) or page.number(7):
+        if (pages < 1 or (pages > 3 and not rules)) or page.number(3) not in (0, 1) or page.number(7):
             return posts, False
-        for number in range(2, pages + 1):
+        for number in range(2, min(pages, 3) + 1):
             extra, page, declared = await self._page(tid, session=anonymous_session(), page=number)
             if (not extra or declared != tid or page.number(3) != number
                     or page.number(4) != total or page.number(5) != pages):
                 return posts, False
             posts.extend(extra)
-        complete = (not page.number(6) and total == len(posts)
-                    and len({post["pid"] for post in posts}) == len(posts))
+        complete = pages <= 3 and not page.number(6) and total == len(posts)
+        complete = complete and len({post["pid"] for post in posts}) == len(posts)
         return posts, complete
 
     async def _threads(self, bar, *, rules, sort_type, page=1, stats=None, anonymous=False):
@@ -776,9 +823,21 @@ class TiebaClient:
         data = await self._pb("/c/f/frs/page?cmd=301001", request,
                               **({"session": anonymous_session()} if anonymous else {}))
         forum = data.child(2)
-        canonical = forum.string(2) or bar
-        if not anonymous and (fid := _id(forum.number(1))):
-            self._fids[bar] = self._fids[canonical] = fid
+        canonical, fid = forum.string(2), _id(forum.number(1))
+        self._sync_policy()
+        if self.config is not None:
+            if fid and (bar_key(bar) in self._policy or bar_key(canonical) in self._policy):
+                self._restricted_fids.add(fid)
+            if fid and bar_key(canonical):
+                for name in (bar, canonical):
+                    self._fids[name] = fid
+                    self._canonical[name] = canonical
+            else:
+                self._fids.pop(bar, None)
+                self._canonical.pop(bar, None)
+            if not anonymous and (not fid or not bar_key(canonical) or self.is_restricted(bar)):
+                return []
+        canonical = canonical or bar
         users = _users(data, 17)
         result = []
         # New FRS pages can carry only page_data.feed_list, without thread_list.
@@ -993,7 +1052,38 @@ class TiebaClient:
                 "target_uid": target["uid"] or item["target_uid"],
                 "target_portrait": target["portrait"] or item["target_portrait"]}
 
-    async def agree(self, tid, pid=None, *, is_comment=False, token):
+    def _sync_policy(self):
+        policy = read_only_bars(self.config or {})
+        if policy != self._policy:
+            self._policy = policy
+            self._fids.clear()
+            self._canonical.clear()
+            self._restricted_fids.clear()
+
+    def is_restricted(self, bar):
+        self._sync_policy()
+        return (bar_key(bar) in self._policy or bar_key(self._canonical.get(bar)) in self._policy
+                or self._fids.get(bar) in self._restricted_fids)
+
+    def _guard_write(self, bar, *, fid=None):
+        # Recheck after awaits. A prepared token never establishes forum identity.
+        if (self.config is None or not bar_key(bar) or self.is_restricted(bar)
+                or (self.roam_read_only and (self.roam_read_only(bar, self._fids.get(bar))
+                                             or self.roam_read_only(self._canonical.get(bar))))
+                or (fid is not None and (not fid or fid != self._fids.get(bar) or not self._canonical.get(bar)))):
+            logger.warning("Tieba 写入已拒绝（只逛不发或未绑定目标）")
+            raise ApiError(errmsg="只逛不发或未绑定目标")
+
+    async def _write_fid(self, bar):
+        self._guard_write(bar)
+        if bar not in self._canonical:
+            await self.threads(bar)
+        fid = _id(self._fids.get(bar))
+        self._guard_write(bar, fid=fid)
+        return fid
+
+    async def agree(self, tid, pid=None, *, bar, is_comment=False, token):
+        await self._write_fid(bar)
         tid = str(_id_number(tid))
         pid = str(_id_number(pid)) if pid not in (None, '', 0, '0') else '0'
         obj_type = '3' if pid == '0' else '2' if is_comment else '1'
@@ -1004,17 +1094,16 @@ class TiebaClient:
             raise ProtocolError("贴吧未确认点赞成功")
 
     async def sign(self, bar):
+        fid = await self._write_fid(bar)
         token = await self.tbs()
-        if bar not in self._fids:
-            await self.threads(bar)
-        fid = self._fids.get(bar)
-        if not fid:
-            raise ApiError()
         fields = dict(kw=bar, fid=fid, tbs=token)
         try:
+            self._guard_write(bar, fid=fid)
             payload = await self._form("/c/c/forum/sign", **fields, already_signed=True)
         except NotFollowingError:
+            self._guard_write(bar, fid=fid)
             await self._form("/c/c/forum/like", **fields)
+            self._guard_write(bar, fid=fid)
             payload = await self._form("/c/c/forum/sign", **fields, already_signed=True)
         codes = _json_codes(payload)
         if 160002 in codes:
@@ -1024,23 +1113,23 @@ class TiebaClient:
         return {"ok": True, "already": False}
 
     async def prepare_write(self, bar):
+        self._guard_write(bar)
         if not self.credentials.get("BDUSS"):
             raise AuthError()
+        fid = await self._write_fid(bar)
         token = await self.tbs(web=True)
-        if bar not in self._fids:
-            await self.threads(bar)
-        fid = self._fids.get(bar)
-        if not fid:
-            raise ApiError()
+        self._guard_write(bar, fid=fid)
         return token, fid
 
-    async def upload_image(self, jpeg_bytes: bytes, *, prepared=None):
+    async def upload_image(self, jpeg_bytes: bytes, *, bar, prepared=None):
+        self._guard_write(bar)
         stage = "image_validate"
         try:
             width, height = jpeg_dimensions(jpeg_bytes)
             if prepared is None:
                 raise ProtocolError("上传图片缺少吧信息")
-            _, fid = prepared
+            fid = _id(prepared[1])
+            self._guard_write(bar, fid=fid)
             stage = "imgtbs"
             token_data = await self._json("GET", WEB + "/dc/common/imgtbs", web_only_cookie=True)
             token = _text(_dict(token_data.get("data")).get("tbs") or token_data.get("tbs"))
@@ -1049,6 +1138,7 @@ class TiebaClient:
             form = aiohttp.FormData()
             form.add_field("file", jpeg_bytes, filename="draw.jpg", content_type="image/jpeg")
             stage = "image_upload"
+            self._guard_write(bar, fid=fid)
             result = await self._json(
                 "POST", "https://uploadphotos.baidu.com/upload/pic", data=form, web_only_cookie=True,
                 params={"tbs": token, "fid": fid, "picWaterType": "1039999"},
@@ -1078,7 +1168,10 @@ class TiebaClient:
         return f"{text}\n#(pic,{pic_id},{width},{height})"
 
     async def create_thread(self, bar, title, content, *, prepared=None, image_info=None, require_image=False):
+        self._guard_write(bar)
         token, fid = prepared if prepared is not None else await self.prepare_write(bar)
+        fid = _id(fid)
+        self._guard_write(bar, fid=fid)
         title = clean_outbound_emoticons(title)
         rich = self._image_content(content, image_info)
         if require_image and not rich:
@@ -1094,6 +1187,7 @@ class TiebaClient:
                 logger.warning("Tieba Dive 配图主题表单被明确拒绝，改发纯文字（%s）", type(error).__name__)
                 rich = ""
         if not rich:
+            self._guard_write(bar, fid=fid)
             payload = await self._json(
                 "POST", WEB + "/f/commit/thread/add", web_only_cookie=True,
                 data=dict(ie="utf-8", kw=bar, fid=fid, tbs=token, title=title,
@@ -1113,6 +1207,7 @@ class TiebaClient:
 
     async def reply(self, tid, bar, text, parent_pid=None, quote_id=None, *, reply_uid=None,
                     name_show=None, reply_portrait=None, prepared=None, image_info=None):
+        self._guard_write(bar)
         _id_number(tid)
         for target in (parent_pid, quote_id, reply_uid):
             if target:
@@ -1120,6 +1215,8 @@ class TiebaClient:
         if quote_id and not parent_pid:
             raise ApiError()
         token, fid = prepared if prepared is not None else await self.prepare_write(bar)
+        fid = _id(fid)
+        self._guard_write(bar, fid=fid)
         rich = self._image_content(text, image_info) if parent_pid is None else ''
         if rich:
             try:
@@ -1130,6 +1227,7 @@ class TiebaClient:
                 logger.warning("Tieba Dive 配图回复表单被明确拒绝，改发纯文字（%s）", type(error).__name__)
                 rich = ""
         if not rich:
+            self._guard_write(bar, fid=fid)
             form = dict(ie="utf-8", kw=bar, fid=fid, tid=tid, tbs=token, files="[]",
                         **_web_content(text, rich=bool(parent_pid)))
             if parent_pid:

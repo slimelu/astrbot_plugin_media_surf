@@ -80,7 +80,9 @@ def xhs_source(url):
         return None
     signed = parsed._replace(scheme="https", fragment="").geturl()
     if parsed.hostname.endswith("xiaohongshu.com"):
-        note = re.fullmatch(r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})/?", parsed.path)
+        note = re.fullmatch(r"/(?:explore|discovery/item|user/profile/[a-zA-Z0-9_-]+)/([0-9a-fA-F]{24})/?", parsed.path)
+        if note and parsed.path.startswith("/user/profile/"):
+            signed = parsed._replace(scheme="https", path="/explore/" + note[1], fragment="").geturl()
         return (note[1].lower(), signed) if note else None
     if _SHORT.fullmatch(parsed.path):
         return signed.split("?", 1)[0].rstrip("/"), signed

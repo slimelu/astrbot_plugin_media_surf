@@ -83,8 +83,8 @@ class PublicLinks(unittest.TestCase):
         self.assertFalse(webui._public_url(BLOG, ("guide",)))
 
     def test_browser_links_match_python(self):
-        node = shutil.which("node") or ROOT.parents[1] / "SnowLuma" / "node.exe"
-        if not Path(node).is_file():
+        node = shutil.which("node")
+        if not node or not Path(node).is_file():
             self.skipTest("Node unavailable")
         source = (ROOT / "views/media_surf/app.js").read_text(encoding="utf8")
         helpers = (source[source.index("  function safeUrl("):source.index("  function rasterImage(")]

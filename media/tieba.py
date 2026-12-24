@@ -1,6 +1,7 @@
 """Read public Tieba threads through the mobile post API."""
 
 import asyncio
+import html
 import json
 import re
 from urllib.parse import parse_qs, urlsplit
@@ -97,6 +98,34 @@ def parse_thread(data, url):
                 metadata=[f"吧名：{forum}"] if forum else [])
 
 
+def _hot_comments(posts, owner):
+    """Rank only the other authors on the page already fetched for the post."""
+    if not owner:
+        return []
+    replies = [p for p in posts if type(p.get("floor")) is int and p["floor"] > 1
+               and p.get("uid") and p["uid"] != owner
+               and isinstance(p.get("text"), str) and type(p.get("like_count", 0)) is int
+               and type(p.get("sub_count", 0)) is int]
+    replies.sort(key=lambda p: (p.get("like_count", 0), p.get("sub_count", 0)), reverse=True)
+    comments = []
+    for post in replies:
+        text = html.unescape(post["text"][:2048])
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]", "", text)
+        text = re.sub(r"(?is)<(script|style)\b[^>]*>.*?(?:</\1\s*>|$)", "", text)
+        text = re.sub(r"<[^<>]*>|#\([^()\r\n]{1,40}\)", "", text)
+        text = " ".join(text.replace("<", "＜").replace(">", "＞").split())
+        if not text or text == "［视频］":
+            continue
+        if len(text) > 200:
+            text = text[:199] + "…"
+        likes, subs = post.get("like_count", 0), post.get("sub_count", 0)
+        detail = f"，{subs}条子回复" if subs else ""
+        comments.append(f'{post["floor"]}楼（{likes}赞{detail}）：{text}')
+        if len(comments) == 5:
+            break
+    return comments
+
+
 async def read(url):
     canonical = target(url)
     if not canonical:
@@ -110,9 +139,12 @@ async def read(url):
             text = "\n\n".join(post["text"] for post in selected if post["text"])
             images = [image for post in selected for image in post["images"]]
             if text or any(images):
-                return dict(platform="tieba", basis="post", url=canonical, referer=REFERER,
-                            title=main.get("title") or "贴吧帖子", author=main.get("name", ""),
-                            text=text, images=images, metadata=[])
+                record = dict(platform="tieba", basis="post", url=canonical, referer=REFERER,
+                              title=main.get("title") or "贴吧帖子", author=main.get("name", ""),
+                              text=text, images=images, metadata=[])
+                if comments := _hot_comments(posts, owner):
+                    record["hot_comments"] = comments
+                return record
     except (ApiError, OSError, TimeoutError, ValueError, RecursionError):
         pass
     params = signed_params(tid)

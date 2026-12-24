@@ -279,8 +279,9 @@ async def read_public(url, limit, *, media_types=None, proxy=None, feed_source=N
                         if feed is not None and request_state:
                             request_state.title = feed.title
                             request_state.complete(headers, body)
-                        if active_proxy and logger is not None:
-                            logger.debug("Daily brief proxy succeeded")
+                        if active_proxy:
+                            if logger is not None:
+                                logger.debug("Daily brief proxy succeeded")
                         return body, str(target), charset
                 raise ValueError("too many redirects")
         except (*_WEB_ERRORS, httpx.HTTPError, httpx.InvalidURL, ValueError, ImportError) as error:
@@ -289,8 +290,9 @@ async def read_public(url, limit, *, media_types=None, proxy=None, feed_source=N
             if not trial and attempt == 0 and isinstance(error, (*_WEB_ERRORS, _RetryableStatus)):
                 if active_proxy := fallback_proxy(proxy):
                     continue
-            elif active_proxy and logger is not None:
-                logger.debug("Daily brief proxy failed (%s)", type(error).__name__)
+            elif active_proxy:
+                if logger is not None:
+                    logger.debug("Daily brief proxy failed (%s)", type(error).__name__)
             raise
 
 
@@ -552,6 +554,14 @@ def _brief_item(row, index):
         "snippet": _public_label(row.get("snippet") or row.get("note") or row.get("summary"), 450),
         "published_at": row.get("published_at"),
     }
+
+
+def douyin_error(value):
+    if isinstance(value, str) and re.fullmatch(
+            r"http_[1-5]\d\d|timeout|empty_word_list|parse_error|restricted|inactive|"
+            r"unavailable|connect_error|network_error", value):
+        return value
+    return ""
 
 
 def health_error(value, code=0):

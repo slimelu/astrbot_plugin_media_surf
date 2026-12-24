@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
+from .xhs_comments import CommentReader, comments, count, interactions
 from .video_evidence import MAX_SPARSE_SECONDS
 from .core.logging import get_logger
 from .core.owner import is_owner_private
@@ -28,6 +29,8 @@ _HOSTS = {"www.xiaohongshu.com", "xiaohongshu.com"}
 _SHORT_HOSTS = {"xhslink.com", "www.xhslink.com", "xhslink.cn", "www.xhslink.cn"}
 _NOTE_PATH = re.compile(r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})/?")
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
+_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+              "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1")
 _HEADERS = {"User-Agent": _UA, "Referer": "https://www.xiaohongshu.com/"}
 _IMAGE_LIMIT = 6
 _IMAGE_BYTES = 12 * 1024 * 1024
@@ -94,6 +97,10 @@ def video_allowed(note: dict, umo: str, config=None) -> bool:
     if note.get("used_login"):
         return note["used_login"] is True and is_owner_private(umo, config)
     return note.get("public_video") is True
+
+
+def _note_text(value):
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", value).strip() if isinstance(value, str) else ""
 
 
 def _image_url(value: object) -> str:
@@ -190,6 +197,15 @@ def log_xhs_failure(url, exc, *, authenticated=False, status=None, found=False, 
     exc._xhs_logged = True
 
 
+def _visible_gate(body):
+    visible = re.sub(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>", "", body, flags=re.S | re.I)
+    if re.search(r"安全验证|访问频繁|滑块验证|请完成验证|拖动滑块|(?:id|class|src)=['\"][^'\"]*(?:captcha|verify-container)", visible, re.I):
+        return "captcha_blocked"
+    if re.search(r"请先登录|扫码登录|登录后继续|登录后查看|(?:id|class)=['\"]login-(?:container|modal)", visible, re.I):
+        return "login_required"
+    return ""
+
+
 def _page_reason(status, headers, body):
     location = headers.get("Location") or headers.get("location") or ""
     path = location.split("?")[0].lower()
@@ -254,6 +270,7 @@ class XhsSource:
     def __init__(self, data_dir: str | Path, get_config=lambda: None) -> None:
         """Load a bounded encrypted cookie vault without opening a browser."""
         self.get_config = get_config
+        self.comments = CommentReader()
         self.cookie_path = Path(data_dir) / "xhs_login.dpapi"
         self._cookies: list[dict] = []
         self._qr_saved = False
@@ -344,6 +361,8 @@ class XhsSource:
             temporary = self.cookie_path.with_suffix(".tmp")
             temporary.write_bytes(payload)
             os.replace(temporary, self.cookie_path)
+        if self._cookies != retained:
+            self.comments.cache.clear()
         self._cookies, self._qr_saved = retained, qr
 
     def _cookie_header(self, url: str, *, rows=None) -> str:
@@ -387,10 +406,12 @@ class XhsSource:
                 continue
         return "; ".join(values)
 
-    async def _fetch(self, url: str, *, cookie: str = "") -> tuple[int, dict, str]:
+    async def _fetch(self, url: str, *, cookie: str = "", mobile=False) -> tuple[int, dict, str]:
         """Fetch a bounded page without automatic redirects or proxy credentials."""
         headers = dict(_HEADERS)
-        if cookie:
+        if mobile:
+            headers["User-Agent"] = _MOBILE_UA
+        elif cookie:
             parsed = urlsplit(url)
             if parsed.scheme != "https" or parsed.hostname not in _HOSTS or parsed.port not in {None, 443}:
                 raise XhsSourceError("cookie_destination_rejected")
@@ -399,7 +420,7 @@ class XhsSource:
             async with anonymous_session().get(public_target(url), headers=headers, allow_redirects=False,
                                                timeout=aiohttp.ClientTimeout(total=15)) as response:
                 body = bytearray()
-                if response.status == 200:
+                if response.status in (200, 403):
                     async for chunk in bounded_chunks(response, 2_000_000, error_type=XhsSourceError,
                                                       error_message="note_page_too_large"):
                         body.extend(chunk)
@@ -408,6 +429,49 @@ class XhsSource:
             raise
         except Exception:
             raise XhsSourceError("note_request_failed") from None
+
+    async def mobile_comments(self, url):
+        """Read only the public H5 snapshot of the same note, without cookies or redirects."""
+        parsed = urlsplit(url)
+        match = _NOTE_PATH.fullmatch(parsed.path)
+        if not match or parsed.hostname not in _HOSTS or parsed.scheme != "https":
+            return "no_link", []
+        note_id = match[1].lower()
+        query = "&".join(part for part in parsed.query.split("&")
+                         if part.partition("=")[0] in {"xsec_token", "xsec_source"})
+        target = urlunsplit(("https", "www.xiaohongshu.com", "/discovery/item/" + note_id, query, ""))
+        status, headers, body = await self._fetch(target, mobile=True)
+        gate = _visible_gate(body)
+        reason = _page_reason(status, headers, "")  # Script bundles can mention captcha even on an open page.
+        if gate == "captcha_blocked" or reason == "captcha_or_risk":
+            return "captcha_blocked", []
+        if gate or status == 401 or reason == "redirect_login":
+            return "login_required", []
+        if status != 200:
+            return ("not_found" if status in (404, 410) else "unavailable"), []
+        for name in ("__INITIAL_STATE__", "__SETUP_SERVER_STATE__"):
+            match = re.search(r"window\." + name + r"\s*=\s*(\{.*?)</script\s*>", body, re.S)
+            if not match:
+                continue
+            try:
+                state = as_dict(_decode_initial_state(match[1]))
+            except (ValueError, TypeError, RecursionError):
+                continue
+            data = as_dict(as_dict(state.get("noteData")).get("data") if name == "__INITIAL_STATE__"
+                           else state.get("LAUNCHER_SSR_STORE_PAGE_DATA"))
+            if "commentData" not in data:
+                continue
+            note = as_dict(data.get("noteData"))
+            if note.get("noteId") != note_id:
+                return "not_found", []
+            thread = as_dict(data["commentData"])
+            rows = comments(thread.get("comments"), as_dict(note.get("user")).get("userId"), mobile_note=note_id)
+            if rows:
+                return "preview", rows[:5]
+            if thread.get("comments") == [] and count(thread.get("commentCount")) == "0":
+                return "empty", []
+            break
+        return "unavailable", []
 
     async def read(self, url: str, *, umo: str = "") -> dict:
         """Read one exact note; descriptions never count as a video transcript."""
@@ -448,12 +512,13 @@ class XhsSource:
                 diag["status"] = status
                 location = headers.get("Location") or headers.get("location")
                 reason = _page_reason(status, headers, _body)
+                if reason in {"redirect_login", "captcha_or_risk"}:
+                    self.comments.block("login_required" if reason == "redirect_login" else "captcha_blocked")
+                    raise XhsSourceError(reason)
                 if status not in {301, 302, 303, 307, 308} or not location:
                     if status >= 400 or reason == "captcha_or_risk":
                         diag["reason"] = reason
                     raise XhsSourceError("short_link_unresolved")
-                if reason in {"redirect_login", "captcha_or_risk"}:
-                    diag["reason"] = reason
                 current = urljoin(current, location)
                 diag["url"] = current
                 continue
@@ -476,8 +541,18 @@ class XhsSource:
             diag.update(authenticated=bool(cookie), status=None, found=False, reason="read_failed")
             status, headers, body = await self._fetch(current, cookie=cookie)
             diag["status"] = status
+            gate = _visible_gate(body)
+            if gate:
+                self.comments.block(gate)
+                diag["reason"] = "redirect_login" if gate == "login_required" else "captcha_or_risk"
+                if status != 200:
+                    break
             if status != 200:
-                diag["reason"] = _page_reason(status, headers, body)
+                reason = diag["reason"] = _page_reason(status, headers, body)
+                if reason in {"captcha_or_risk", "redirect_login"} or status in (401, 404, 410):
+                    if status not in (404, 410):
+                        self.comments.block("captcha_blocked" if reason == "captcha_or_risk" else "login_required")
+                    break
                 continue
             state_match = re.search(
                 r"window\.__INITIAL_STATE__\s*=\s*(\{.*?)</script\s*>",
@@ -485,7 +560,12 @@ class XhsSource:
                 re.S,
             )
             if state_match is None:
+                if gate:
+                    break
                 diag["reason"] = _page_reason(status, headers, body)
+                if diag["reason"] == "captcha_or_risk":
+                    self.comments.block("captcha_blocked")
+                    break
                 continue
             try:
                 state = _decode_initial_state(state_match[1])
@@ -493,8 +573,12 @@ class XhsSource:
                 row = state.get("note", {}).get("noteDetailMap", {}).get(note_id, {})
                 candidate = row.get("note") if isinstance(row, dict) else None
             except (ValueError, TypeError, AttributeError, RecursionError):
+                if gate:
+                    break
                 diag["reason"] = "invalid_state"
                 continue
+            if gate and not isinstance(candidate, dict):
+                break
             diag["reason"] = "note_not_found"
             if isinstance(candidate, dict):
                 diag["reason"] = "read_failed"
@@ -509,19 +593,25 @@ class XhsSource:
             note.get(key) for key in ("private", "isPrivate", "is_private", "deleted", "isDeleted")
         ) or str(note.get("privacy") or "").lower() in {"private", "friends", "self"}:
             raise XhsSourceError("note_not_public")
-        title, body = (
-            str(note.get("title") or "").strip(),
-            str(note.get("desc") or "").strip(),
-        )
+        title, body = _note_text(note.get("title")), _note_text(note.get("desc"))
         images = _gallery(note)
         if not title and not body and not any(images):
             raise XhsSourceError("empty_note_content")
         user = note.get("user")
         if not isinstance(user, dict):
             user = {}
-        author = str(user.get("nickname") or user.get("nickName") or user.get("name") or "").strip()[:120]
+        author = _note_text(user.get("nickname") or user.get("nickName") or user.get("name"))[:120]
+        if not gate and authenticated and as_dict(state.get("user")).get("loggedIn") is False:
+            gate = "login_required"
+            self.comments.block(gate)
+        thread = row.get("comments")
+        initial = comments(thread.get("list") if isinstance(thread, dict) else thread, user.get("userId"))
         result = {
             "platform": "xiaohongshu",
+            "interactions": interactions(note),
+            "comments": initial,
+            "_comment_url": current,
+            "_comment_gate": gate,
             "note_id": note_id,
             "url": f"https://www.xiaohongshu.com/explore/{note_id}",
             "title": title[:300],

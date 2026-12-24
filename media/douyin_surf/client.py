@@ -15,7 +15,7 @@ from .signing.abogus import ABogus
 from .signing import websign
 
 BASE = "https://www.douyin.com"
-LIMIT = 30 * 1024 * 1024
+LIMIT = 60 * 1024 * 1024
 RISK = re.compile(r"captcha|bdturing|verify|verification|login|passport|challenge|__ac_nonce|验证|滑块|登录|操作频繁|访问频繁|风控", re.I)
 
 
@@ -148,7 +148,10 @@ def direct():
 def clean_cdn(url):
     if not isinstance(url, str) or not url.startswith("https://") or re.search(r"[\x00-\x20\\]", url):
         return False
-    p = urlsplit(url)
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return False
     if not re.fullmatch(r"[a-zA-Z0-9.-]+\.(douyinvod|douyinpic|bytecdn|byteimg|zjcdn|ixigua|bytevcloud)\.com", p.netloc):
         return False
     query = parse_qs(p.query)
@@ -174,30 +177,56 @@ def candidate(item):
     return result
 
 
-def clips(d):
+def _stream(video, ms):
+    choices = []
+    rates = video.get("bit_rate")
+    for source in [video, *(rates if isinstance(rates, list) else [])]:
+        addr = source.get("play_addr") if isinstance(source, dict) else None
+        if not isinstance(addr, dict) or not isinstance(addr.get("url_list"), list):
+            continue
+        try:
+            size = int(addr.get("data_size") or 0)
+            rate = int(source.get("bit_rate") or 0) if source is not video else 0
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not 0 <= size <= LIMIT or rate < 0:
+            continue
+        for url in addr["url_list"]:
+            if clean_cdn(url):
+                bitrate = rate or size * 8000 / ms or float("inf")
+                choices.append((not size, bitrate, url, size or ms * 200))
+                break
+    return min(choices)[2:] if choices else None
+
+
+def clips(d, drops=None):
     if isinstance(d, list):
         for item in d:
-            yield from clips(item)
+            yield from clips(item, drops)
     if not isinstance(d, dict):
         return
-    video = d.get("video")
-    if isinstance(video, dict) and re.fullmatch(r"[0-9]{5,24}", str(d.get("aweme_id", ""))):
-        ms = video.get("duration") or d.get("duration") or 0
-        if d.get("images") or d.get("is_ads") or not isinstance(ms, (int, float)) or not 0 < ms <= 300000:
-            return
-        for addr in [video.get("play_addr")] + [b.get("play_addr") for b in video.get("bit_rate") or [] if isinstance(b, dict)]:
-            if not isinstance(addr, dict):
-                continue
-            size = int(addr.get("data_size") or 0)
-            if size > LIMIT:
-                continue
-            for url in addr.get("url_list") or []:
-                if clean_cdn(url):
-                    yield d, url, size or ms * 200
-                    break
+    if "aweme_id" not in d and "video" not in d:
+        for sub in d.values():
+            yield from clips(sub, drops)
         return
-    for sub in d.values():
-        yield from clips(sub)
+    video = d.get("video")
+    if d.get("images"):
+        reason = "images"
+    elif d.get("is_ads"):
+        reason = "ad"
+    elif not isinstance(video, dict) or not re.fullmatch(r"[0-9]{5,24}", str(d["aweme_id"])):
+        reason = "invalid"
+    else:
+        ms = video.get("duration") or d.get("duration")
+        if type(ms) not in (int, float) or not 0 < ms <= 300000:
+            reason = "duration"
+        elif stream := _stream(video, ms):
+            yield d, *stream
+            return
+        else:
+            reason = "size_or_url"
+    if drops is not None:
+        drops[reason] += 1
 
 
 def hot_error(exc, status):
@@ -245,8 +274,8 @@ async def fetch(kind, jar, ua, keyword="猫咪", *, request_state=None):
 async def download(url, ua, path):
     if not clean_cdn(url):
         raise ValueError("invalid CDN")
-    async with asyncio.timeout(10), direct() as c:
-        async with c.get(URL(url, encoded=True), allow_redirects=False, headers={"User-Agent": ua, "Referer": BASE + "/",
+    async with asyncio.timeout(20), direct() as c:
+        async with c.get(URL(url, encoded=True), timeout=aiohttp.ClientTimeout(total=20), allow_redirects=False, headers={"User-Agent": ua, "Referer": BASE + "/",
                             "Accept-Encoding": "identity"}) as r:
             check_headers(r)
             if r.status != 200 or int(r.headers.get("content-length") or 0) > LIMIT:

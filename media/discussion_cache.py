@@ -13,7 +13,7 @@ from typing import Any
 from . import kuaishou, tieba, zhihu
 from .core.logging import get_logger
 from .core.tasks import finish_thread
-from .recent_share import IMAGE_FOLLOWUP, IMAGE_NUMBER, ZHIHU_WORDS
+from .recent_share import COMMENT_QUERY, IMAGE_FOLLOWUP, IMAGE_NUMBER, ZHIHU_WORDS
 from .weibo import media_url
 from .timeline import observations, timeline_query
 
@@ -41,7 +41,7 @@ _BOOK_TITLE = re.compile(r"《([^》]+)》")
 _BOOK_REFERENCE = re.compile(r"刚才|刚刚|上面|那个|前面|这条|视频|文章|[这那](?:张|幅)图")
 _CACHE_DEFAULTS = dict.fromkeys((
     "bvid", "author", "image_description", "image_count", "metadata", "hot_comments", "viewing_notes",
-    "platform", "note_id", "note_body", "note_type", "video_error", "ocr", "cid", "page", "source_key",
+    "platform", "note_id", "interactions", "note_body", "note_type", "video_error", "ocr", "cid", "page", "source_key",
     "visual", "visual_umo", "evidence_level", "danmaku", "requires_owner_private", "title", "url", "basis",
     "text", "read_at", "truncated", "duration", "validation_version", "timeline_version", "segments",
     "raw_segments", "frame_index", "peaks", "guide", "video_ref", "sender_only", "used_login",
@@ -398,6 +398,9 @@ class DiscussionCache:
             available = [row for row in available if video_record(row) or row in own]
             if not available:
                 return [], ""
+        if (available[-1].get("platform") == "xiaohongshu" and COMMENT_QUERY.search(text)
+                and not _focus_expired(available[-1]) and not re.search(r"昨天|之前|上一|上次", text)):
+            return available[-1:], ""
         if not (_FOLLOWUP.search(text) or numbered or image_followup):
             return [], ""
         if re.search(r"昨天|昨晚|前天", text):

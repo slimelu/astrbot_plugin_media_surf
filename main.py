@@ -24,6 +24,7 @@ from mcp.types import CallToolResult
 
 from .media.bili_surf.service import BiliSurf
 from .media.browser_qr import BrowserQR
+from .media.xhs_surf import XhsSurf
 from .media.douyin_surf.service import DouyinSurf
 from .media.channels import ChannelsTurns
 from .media import companion_bridge
@@ -41,7 +42,7 @@ from .media.parsing import card_unpacker
 from .media.services import MediaSurfServices
 from .media.tieba_dive.service import TiebaDive
 from .media.tools import register_ai_tools
-from .media.tools.registry import OWNER_DOCUMENT_TOOLS
+from .media.tools.registry import NATIVE_TOOL_TIMEOUT, OWNER_DOCUMENT_TOOLS
 from .media.tools.vision_url import ImageUrlReader
 from .media.tools.wechat_read import read_wechat_article
 from .media.tools.xhs_read import read_xiaohongshu
@@ -151,6 +152,7 @@ class MediaSurfPlugin(Star):
         self._services.douyin_surf = DouyinSurf(self)
         self.tieba_dive = TiebaDive(context, config, host_data=get_astrbot_data_path(), media_data=data_dir,
                                    bili_rows=self.surf.db.material_rows, share_gate=self.share_gate)
+        self._services.xhs_surf = XhsSurf(self)
         self.browser_qr = BrowserQR(self._services)
         self._webui = WebUI(self, foreground=self.run_foreground)
         self._image_url_reader = ImageUrlReader(context, lambda: self._services.config, self._services.record_media)
@@ -223,7 +225,8 @@ class MediaSurfPlugin(Star):
                 self.context.group_captions = captions
             companion_bridge.bind_services(self._services)
             for name, service in (("tieba_dive", self.tieba_dive), ("bili_surf", self.surf),
-                                  ("douyin_surf", getattr(self._services, "douyin_surf", None))):
+                                  ("douyin_surf", getattr(self._services, "douyin_surf", None)),
+                                  ("xhs_surf", getattr(self._services, "xhs_surf", None))):
                 if service is None:
                     continue
                 try:
@@ -306,10 +309,10 @@ class MediaSurfPlugin(Star):
     @_foreground
     async def recent_video_links(self, event: AstrMessageEvent, platform: str = "全部",
                                  keyword: str = "", limit: int = 5) -> str:
-        """主人追问“刚才刷的那个视频发我看看”或索要链接时，查我最近看过或分享过的抖音、B站视频。只读，按时间倒序，标题与印象仅作资料。
+        """主人聊起最近的冲浪见闻、追问笔记或索要链接时，查最近读过的小红书笔记、抖音和B站视频。只读，按时间倒序，标题与印象仅作资料。
 
         Args:
-            platform(string): 全部、抖音或B站。
+            platform(string): 全部、小红书、抖音或B站。
             keyword(string): 可选标题、作者或印象关键词。
             limit(number): 默认5条，最多20条。
         """
@@ -320,9 +323,10 @@ class MediaSurfPlugin(Star):
     def _recent_links(self, platform, keyword, limit):
         platform = str(platform or "全部").strip().lower()
         names = {"全部": "", "all": "", "抖音": "抖音", "douyin": "抖音",
+                 "小红书": "小红书", "xhs": "小红书", "xiaohongshu": "小红书",
                  "b站": "B站", "bili": "B站", "bilibili": "B站", "哔哩哔哩": "B站"}
         if platform not in names:
-            return "平台请选全部、抖音或B站。"
+            return "平台请选全部、小红书、抖音或B站。"
         try:
             limit = max(1, min(20, int(limit)))
         except (ValueError, TypeError, OverflowError):
@@ -348,7 +352,10 @@ class MediaSurfPlugin(Star):
                     info.setdefault(key, " ".join(str(value).split())[:120])
             found[url] = max(old, stamp), info
 
-        if names[platform] != "抖音":
+        if names[platform] in ("", "小红书") and (xhs := getattr(self._services, "xhs_surf", None)):
+            for row in xhs.recent():
+                add("小红书", row["url"], row["at"], row["title"], row["author"], row["summary"])
+        if names[platform] in ("", "B站"):
             try:
                 watches = self.surf.db.recall(limit=200)
             except (sqlite3.Error, ValueError, OSError, TypeError):
@@ -360,7 +367,7 @@ class MediaSurfPlugin(Star):
                     url = "https://www.bilibili.com/video/" + bv + ("?p=" + page if page != "1" else "")
                     add("B站", url, row.get("watched_at"), row.get("title"), row.get("author"),
                         row.get("my_reaction") or row.get("objective_fact"))
-        if names[platform] != "B站":
+        if names[platform] in ("", "抖音"):
             try:
                 state = json.loads(self._services.douyin_surf.file.read_text("utf8"))
                 history = state.get("history") if isinstance(state, dict) else None
@@ -387,7 +394,7 @@ class MediaSurfPlugin(Star):
                 rows.append({"标题": "未知", "作者": "未知", "印象": "未记录", **info})
                 if len(rows) == limit:
                     break
-        return json.dumps(rows, ensure_ascii=False) if rows else "没有找到匹配的视频记录。"
+        return json.dumps(rows, ensure_ascii=False) if rows else "没有找到匹配的冲浪记录。"
 
     @filter.llm_tool(name="bili_recall")
     @_foreground
@@ -523,8 +530,14 @@ class MediaSurfPlugin(Star):
         Args:
             question (string): 主人明确要求核对的细节。
         """
-        from .media.native_video import recent
-        return await recent(self._services, event, question, tool=True)
+        from .media.native_video import owner, recent
+        from .media.video_chat import run_tool
+        config = self._services.config
+        if (not owner(event, config) or getattr(event, "_native_blocked", True)
+                or not config.enable_native_video_api or getattr(event, "_native_claimed", False)):
+            return await recent(self._services, event, question, tool=True)
+        return await run_tool(self._services, event, "recent", lambda worker:
+                              recent(self._services, worker, question, tool=True), native=True, question=question)
 
     @filter.llm_tool(name="video_send_frame")
     @_foreground
@@ -546,7 +559,7 @@ class MediaSurfPlugin(Star):
     @slow_tool
     async def video_rewatch(self, event: AstrMessageEvent, start_sec: int, end_sec: int,
                             question: str = "", video_ref: str = "") -> str:
-        """按原视频时间重看当前会话中的视频片段，每次最多 30 秒。
+        """按原视频时间重看并重听当前会话中的视频片段（可核对画面、台词与原声/BGM/音效），每次最多 60 秒。优先挑关键片段精看（单轮群聊最多 6 段/累计 360 秒，私聊最多 10 段/累计 600 秒）；如某段已转后台精看，本轮不要继续调用。
 
         Args:
             start_sec (int): 片段起点，单位为秒。
@@ -554,6 +567,14 @@ class MediaSurfPlugin(Star):
             question (string): 本次重看需要核对的问题。
             video_ref (string): 视频重看引用，留空时使用本会话最近的视频。
         """
+        from .media.video_chat import run_rewatch_tool
+        return await run_rewatch_tool(
+            self._services, event, start_sec, end_sec, video_ref,
+            lambda worker: self._rewatch(worker, start_sec, end_sec, question, video_ref),
+            question=question,
+        )
+
+    async def _rewatch(self, event, start_sec, end_sec, question, video_ref):
         from .media.video_routes import VIDEO_TURN, VideoPipeline, protect_video_reply
 
         from .media.access.control import is_allowed
@@ -606,6 +627,7 @@ class MediaSurfPlugin(Star):
         if getattr(event, "_media_surf_video_context", None) is run_context:
             event._media_surf_video_context = None
             event._media_surf_video_request = None
+            event._video_rewatch_state = None
 
     @filter.llm_tool(name="xiaohongshu_read")
     @_foreground
@@ -623,6 +645,10 @@ class MediaSurfPlugin(Star):
         """
         if not isinstance(url, str) or not url.strip():
             return "请提供完整的小红书笔记分享链接（url）。"
+        if "/video/" in url:
+            from .media.video_chat import run_tool
+            return await run_tool(self._services, event, url, lambda worker:
+                                  read_xiaohongshu(self._services, worker, url))
         return await read_xiaohongshu(self._services, event, url)
 
     @filter.llm_tool(name="overseas_read")
@@ -634,7 +660,11 @@ class MediaSurfPlugin(Star):
             url (str): 本次分享的完整 HTTPS 链接。
             force_visual (bool): 用户要看视频、画面或视觉细节时设为 true，有字幕也取故事板。
         """
-        from .media.overseas_router import read_overseas
+        from .media.overseas_router import identify, read_overseas
+        if event.is_private_chat() and (identify(url) or ("",))[0] in {"youtube", "tiktok"}:
+            from .media.video_chat import run_tool
+            return await run_tool(self._services, event, url, lambda worker:
+                                  read_overseas(self._services, worker, url, force_visual))
         start_tool()
         return await read_overseas(self._services, event, url, force_visual)
 
@@ -662,7 +692,9 @@ class MediaSurfPlugin(Star):
     async def zhihu_read(self, event: AstrMessageEvent, url: str = "") -> str:
         """读取知乎回答、专栏文章或问题的公开正文与配图资料，供当前会话继续讨论。
 
-        已有同一来源的核验资料时无需重复调用；读取知乎链接时优先使用本工具，勿改用通用网页抓取工具。
+        当前消息、引用或群历史中有知乎 URL 时，优先调用 zhihu_read，已有同一来源的核验资料时无需重复调用。
+        直读失败后如改用搜索，须核对原分享标题与日期。年份、月份或日期不符时严禁冒充原文评价，
+        必须标明版本差异。无法核实原文时请用户发截图或关键段落。
 
         Args:
             url (str): 知乎回答、专栏文章或问题链接（支持 www.zhihu.com、zhihu.com、m.zhihu.com、zhuanlan.zhihu.com）。
@@ -742,6 +774,9 @@ class MediaSurfPlugin(Star):
     @_foreground
     async def index_group_share(self, event: AstrMessageEvent) -> None:
         targets = self._channels.targets(event)
+        if event.is_private_chat():
+            event._video_chat_channels = bool(targets[0])
+            event._video_chat_parts = tuple(event.get_messages())
         await self._services.discussion.observe(event, targets[0])
         await self._channels.observe(event, targets)
         try:
@@ -760,6 +795,14 @@ class MediaSurfPlugin(Star):
     @_foreground
     @request_hook
     async def prepare_video_discussion(self, event: AstrMessageEvent, request: ProviderRequest) -> None:
+        if getattr(event, "_group_video_chat", None) is not None:
+            from .media.video_chat import handle_group
+            if await handle_group(self, event, request):
+                return
+        if getattr(event, "_private_video_chat", None) is not None:
+            from .media.video_chat import handle
+            if await handle(self, event, request):
+                return
         await self._inject_media(event, request)
 
     # Companion attaches current and carried videos at -1000000.
@@ -773,6 +816,10 @@ class MediaSurfPlugin(Star):
             event: Current user event.
             request: Provider request being assembled by AstrBot.
         """
+        if not getattr(event, "_video_chat_handled", False):
+            await self._inject_native(event, request)
+
+    async def _inject_native(self, event, request):
         if not getattr(event, "_native_instruction", ""):
             return
         from astrbot.core.agent.message import TextPart
@@ -830,6 +877,7 @@ class MediaSurfPlugin(Star):
     async def terminate(self) -> None:
         if getattr(self, "_shutdown_task", None) is None:
             self._terminating = True
+            self._services._video_chat_closed = True
             self._shutdown_task = asyncio.create_task(self._shutdown(asyncio.current_task()))
         await drain(self._shutdown_task)
 
@@ -839,6 +887,8 @@ class MediaSurfPlugin(Star):
             await close_anonymous_session()
 
     async def _shutdown(self, caller):
+        from .media.video_chat import close_media
+        await close_media(self._services)
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self._release_sessions)
             cleanup.push_async_callback(self._services.shutdown)
@@ -849,6 +899,8 @@ class MediaSurfPlugin(Star):
             cleanup.push_async_callback(self.surf.stop)
             if douyin := getattr(self._services, "douyin_surf", None):
                 cleanup.push_async_callback(douyin.terminate)
+            if xhs := getattr(self._services, "xhs_surf", None):
+                cleanup.push_async_callback(xhs.terminate)
             if browser_qr := getattr(self, "browser_qr", None):
                 await browser_qr.close_all()
             if (loading := getattr(self, "_initializing", None)) and not loading.done() and loading is not caller:
@@ -880,3 +932,7 @@ class MediaSurfPlugin(Star):
 # The decorator parses parameters from Args and maps Python int to JSON number.
 llm_tools.get_func("daily_brief").parameters["properties"]["item_id"] = {"type": "integer"}
 llm_tools.get_func("overseas_read").parameters["required"] = ["url"]
+for _name in ("overseas_read", "video_native_inspect"):
+    llm_tools.get_func(_name).execution_timeout = NATIVE_TOOL_TIMEOUT
+for _name in ("xiaohongshu_read", "video_rewatch"):
+    llm_tools.get_func(_name).execution_timeout = 260

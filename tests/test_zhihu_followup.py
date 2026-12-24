@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from astrbot.core.agent.message import ImageURLPart
-from astrbot_plugin_media_surf.media import discussion, zhihu
+from astrbot_plugin_media_surf.media import discussion, recent_share, zhihu
 
 UMO = "fixture:GroupMessage:1"
 SCOPE = UMO + "\nconversation"
@@ -221,6 +221,394 @@ async def test_unreadable_zhihu_question_routes_to_search(handler, monkeypatch, 
         "若搜索未收录再自然请对方点进具体回答发带 /answer/ 的链接或截图）。"
     )
     assert expected in result
+    assert "原知乎链接未能直接读取" in result and "严禁用不同年份/月份" in result
     assert "浏览器工具" not in result.replace(expected, "")
     assert "run_browser_agent" not in result
     fetch.assert_awaited_once()
+
+
+def group_event(parts, text="", sender="1"):
+    event = event_for(text, sender)
+    event.message_obj = SimpleNamespace(message=parts, message_id="fixture")
+    event.get_messages = lambda: parts
+    event.get_self_id = lambda: "bot"
+    event.is_stopped = lambda: False
+    extras = {}
+    event.get_extra = extras.get
+    event.set_extra = extras.__setitem__
+    return event
+
+
+@pytest.mark.parametrize("case", [
+    "hit", "question", "expired", "late", "sender", "session", "cid", "gap", "link", "silent", "skip", "command",
+    "other_at", "withdrawn", "wake_only",
+])
+async def test_json_adjacent_followup(handler, monkeypatch, case):
+    from astrbot.core.message.components import At, Json, Plain
+    from astrbot_plugin_media_surf.media.parsing import card_unpacker
+
+    url = "https://www.zhihu.com/question/123" if case == "question" else "https://zhuanlan.zhihu.com/p/123"
+    card = group_event([Json(data={"title": "十二月示例", "url": url + "?share_id=fixture"})])
+    card_unpacker.materialize(card, handler.services.config)
+    await handler.observe(card)
+    handler.services.astrbot_context = SimpleNamespace()
+    vote = AsyncMock(return_value={"refer": True})
+    monkeypatch.setattr(recent_share, "decide", vote)
+    original = handler.recent._items[UMO]
+    original.stamp -= {"expired": 1200, "late": 21}.get(case, 8)
+    if case == "gap":
+        handler.recent.advance(event_for("other"))
+    if case == "withdrawn":
+        handler.recent.withdraw(card, {"group_id": "1", "message_id": "fixture"})
+    text = "作者给出的理由经得起推敲吗"
+    if case == "link":
+        text = "这篇文章 https://example.org/new"
+    if case == "command":
+        text = "/help"
+    parts = [] if case in {"silent", "wake_only"} else [At(qq="other" if case == "other_at" else "bot")]
+    follow = group_event([*parts, Plain(text)], text, "2" if case == "sender" else "1")
+    if case == "wake_only":
+        follow.is_at_or_wake_command = True
+    if case == "session":
+        follow.unified_msg_origin += "-other"
+    if case == "skip":
+        follow.set_extra("_companion_v2_core_reply_context", {"group_participation": {"mode": "skip"}})
+    if case not in {"hit", "question"}:
+        handler.recent.advance(follow)
+        assert await handler.recent.resolve(
+            follow, handler.services.astrbot_context, cid="other" if case == "cid" else "conversation",
+        ) is None
+        vote.assert_not_awaited()
+        return
+    await handler.observe(follow)
+    log = MagicMock()
+    monkeypatch.setattr(discussion, "logger", log)
+    read = AsyncMock(return_value=dict(answer([]), url=url, has_date=True, http_status=200))
+    monkeypatch.setattr(zhihu, "read", read)
+    request = SimpleNamespace()
+    await handler.inject(follow, request)
+    vote.assert_awaited_once()
+    read.assert_awaited_once_with(url)
+    assert url in request.extra_user_content_parts[0].text
+    line = log.info.call_args.args[0] % log.info.call_args.args[1:]
+    assert "reason=recent_card status=ok http=200" in line and "has_date=True" in line
+    assert url not in line and "示例正文" not in line
+    assert UMO not in handler.recent._items
+
+
+@pytest.mark.parametrize("kind", ["article", "answer", "question"])
+async def test_zhihu_dates(handler, monkeypatch, kind):
+    urls = {"article": "https://zhuanlan.zhihu.com/p/456", "answer": ANSWER,
+            "question": "https://www.zhihu.com/question/123"}
+    post = dict(id=456, content="fixture", created_time=1704038400, updated_time="1704124800000")
+    async def api(session, path, *args, **kwargs):
+        if path == "questions/123":
+            return dict(id=123, detail="detail", created=1703952000, updated=0)
+        return {"data": [post]} if path.endswith("/answers") else post
+    monkeypatch.setattr(zhihu, "_api", api)
+    monkeypatch.setattr(zhihu, "_signed", AsyncMock(return_value=post))
+    record = await zhihu.fetch(None, urls[kind])
+    text = handler.render_records([record], umo=UMO)
+    assert "发布：2024-01-01" in text and "更新：2024-01-02" in text
+    if kind == "question":
+        assert "问题发布：2023-12-31" in text and "回答发布：" in text and "问题更新" not in text
+    assert "1970" not in text
+
+
+async def test_zhihu_partial_question(handler, monkeypatch):
+    async def api(session, path, *args, **kwargs):
+        if path.endswith("/answers"):
+            raise zhihu.aiohttp.ClientResponseError(None, (), status=403)
+        return dict(id=123, detail="detail", created="bad", updated_time=0)
+
+    monkeypatch.setattr(zhihu, "_api", api)
+    record = await zhihu.fetch(None, "https://www.zhihu.com/question/123")
+    assert not record["has_date"] and record["http_status"] == 403
+    assert "严禁用不同年份/月份" in handler.render_records([record], umo=UMO)
+
+
+async def test_zhihu_failure_diagnostic_and_registered_description(handler, monkeypatch):
+    import re
+    from astrbot.core.provider.register import llm_tools
+    from astrbot_plugin_media_surf import main
+    from astrbot_plugin_media_surf.media.tools.zhihu_read import read_zhihu
+
+    tool = llm_tools.get_func("zhihu_read")
+    assert tool.handler is main.MediaSurfPlugin.zhihu_read
+    assert all(word in tool.description for word in ("当前消息", "引用", "群历史", "优先调用 zhihu_read", "月份", "严禁", "截图"))
+    log = MagicMock()
+    monkeypatch.setattr(discussion, "logger", log)
+    error = zhihu.aiohttp.ClientResponseError(None, (), status=403, message="private-detail")
+    monkeypatch.setattr(zhihu, "fetch", AsyncMock(side_effect=error))
+    monkeypatch.setattr(zhihu, "direct_session", MagicMock())
+    result = await read_zhihu(handler.services, event_for(), ANSWER + "?track_code=private-detail")
+    assert "private-detail" not in result
+    assert "原知乎链接未能直接读取" in result and "截图或关键段落" in result
+    args = log.info.call_args.args
+    assert re.fullmatch(r"platform=zhihu reason=tool status=unavailable http=403 elapsed_ms=\d+ has_date=False",
+                        args[0] % args[1:])
+
+
+@pytest.mark.parametrize("platform", ["zhihu", "bilibili", "douyin", "xiaohongshu", "wechat"])
+@pytest.mark.parametrize("text", ["今天天气怎么样", "今晚吃什么"])
+async def test_unrelated_directed_turn_does_not_consume(handler, monkeypatch, platform, text):
+    from astrbot.core.message.components import At, Json, Plain
+
+    vote = AsyncMock(return_value={"refer": False})
+    monkeypatch.setattr(recent_share, "decide", vote)
+    card = group_event([Json(data={})])
+    saved = handler.recent.observe(card, (platform, "fixture"), cid="conversation", now=0)
+    follow = group_event([At(qq="bot"), Plain(text)], text)
+    handler.recent.advance(follow)
+    assert handler.recent.take(follow, cid="conversation", now=20, peek=True) is None
+    assert await handler.recent.resolve(follow, SimpleNamespace(), cid="conversation", now=20) is None
+    vote.assert_awaited_once()
+    assert handler.recent._items[UMO] is saved
+
+
+@pytest.mark.parametrize("sender,age,text", [
+    ("1", 21, "这篇文章可信吗"), ("2", 60, "这个视频讲了什么"),
+    ("2", 50, "讲啥"), ("1", 45, "第2张"), ("2", 59, "这张图是真的吗"),
+    ("1", 60, ""), ("1", 61, "这个视频讲了什么"),
+])
+async def test_delayed_json_reference_after_interruption(handler, monkeypatch, sender, age, text):
+    from astrbot.core.message.components import At, Json, Plain
+
+    target = ("zhihu", ANSWER)
+    vote = AsyncMock(return_value={"refer": False})
+    monkeypatch.setattr(recent_share, "decide", vote)
+    handler.recent.observe(group_event([Json(data={})]), target, cid="conversation", now=0)
+    handler.recent.advance(group_event([], "other", "3"))
+    follow = group_event([At(qq="bot"), Plain(text)], text, sender)
+    handler.recent.advance(follow)
+    result = await handler.recent.resolve(follow, SimpleNamespace(), cid="conversation", now=age)
+    assert result == (target if age <= 60 else None)
+    vote.assert_not_awaited()
+
+
+@pytest.mark.parametrize("origin", ["fixture:FriendMessage:peer", "fixture:PrivateMessage:peer"])
+@pytest.mark.parametrize("vote", [True, False, "true", 1])
+async def test_private_json_followup_requires_boolean_true(handler, monkeypatch, origin, vote):
+    from astrbot.core.message.components import Json, Plain
+    from astrbot_plugin_media_surf.media.parsing import card_unpacker
+
+    decide = AsyncMock(return_value={"refer": vote})
+    monkeypatch.setattr(recent_share, "decide", decide)
+    card = group_event([Json(data={"title": "测试文章", "url": ANSWER})])
+    card.unified_msg_origin = origin
+    card_unpacker.materialize(card, handler.services.config)
+    await handler.observe(card)
+    follow = group_event([Plain("论据充分吗")], "论据充分吗")
+    follow.unified_msg_origin = origin
+    await handler.observe(follow)
+    target = await handler.recent.resolve(follow, SimpleNamespace(), cid="conversation")
+    assert target == (("zhihu", ANSWER) if vote is True else None)
+    decide.assert_awaited_once()
+
+
+@pytest.mark.parametrize("auto", [True, False])
+def test_question_card_does_not_suggest_browser(handler, auto):
+    from astrbot.core.message.components import Json
+    from astrbot_plugin_media_surf.media.parsing import card_unpacker
+
+    handler.services.config.auto_read_video_links = auto
+    url = "https://www.zhihu.com/question/123"
+    card = group_event([Json(data={"title": "示例问题", "url": url})])
+    card_unpacker.materialize(card, handler.services.config)
+    assert url in card.message_str and "zhihu_read" in card.message_str
+    assert "run_browser_agent" not in card.message_str
+
+
+async def test_private_inject_only_follows_json(handler, monkeypatch):
+    from astrbot.core.message.components import Json, Plain
+    from astrbot_plugin_media_surf.media.parsing import card_unpacker
+
+    origin = "fixture:FriendMessage:peer"
+    handler.services.astrbot_context = SimpleNamespace()
+    handler.scope_for_event.return_value = origin + "\nconversation"
+    monkeypatch.setattr(recent_share, "decide", AsyncMock(return_value={"refer": True}))
+    read = AsyncMock(return_value=answer([]))
+    monkeypatch.setattr(zhihu, "read", read)
+    link = group_event([Plain(ANSWER)], ANSWER)
+    link.unified_msg_origin = origin
+    await handler.observe(link)
+    assert origin not in handler.recent._items
+    card = group_event([Json(data={"title": "示例文章", "url": ANSWER})])
+    card.unified_msg_origin = origin
+    card_unpacker.materialize(card, handler.services.config)
+    await handler.observe(card)
+    follow = group_event([Plain("观点成立吗")], "观点成立吗")
+    follow.unified_msg_origin = origin
+    await handler.observe(follow)
+    request = SimpleNamespace()
+    await handler.inject(follow, request)
+    read.assert_awaited_once_with(ANSWER)
+    assert ANSWER in request.extra_user_content_parts[0].text
+    assert origin not in handler.recent._items
+
+
+@pytest.mark.parametrize(("raw", "suffix"), [
+    ("mp.weixin.qq.com/s?__biz=abc&mid=1&idx=2&sn=xyz&uin=1", "?__biz=abc&mid=1&idx=2&sn=xyz"),
+    ("mp.weixin.qq.com/s/story?mid=1", ""),
+    ("b23.tv/abc?p=2&vd_source=x", "?p=2"),
+    ("space.bilibili.com/video/BV1234567890?p=3", "?p=3"),
+    ("bilibili.com/video/test?p=0", ""),
+    ("b23.tv/test?p=2&p=3", ""),
+    ("youtu.be/Abc_12-?si=x&t=30", "?t=30"),
+    ("youtu.be/Abc_12-?t=1foo", ""),
+    ("music.163.com/#/song?id=12345&userid=999&uct2=priv", "#/song?id=12345"),
+    ("music.163.com/#/song?id=wrong", None),
+    ("music.163.com/#/unknown?id=1", None),
+    ("music.163.com/song?id=1&id=2", None),
+    ("item.taobao.com/item.htm?id=abc", None),
+    ("item.taobao.com/search?id=123", ""),
+    ("tieba.baidu.com/f?kz=123&kw=abc", "?kz=123"),
+    ("tieba.baidu.com/f?kz=-2", None),
+    ("tieba.baidu.com/p/123?kz=2", ""),
+    ("weibo.com/detail/123?fid=1034:123", ""),
+    ("m.weibo.cn/status/123?fid=1034:123", ""),
+    ("video.weibo.com/show?fid=ab%2Fcd", None),
+    ("www.xiaohongshu.com/explore/abc?xsec_token=priv&share_id=9", ""),
+    ("youtube.com/watch?si=x&v=Abc_12&t=1m30s&pp=y&feature=z", "?v=Abc_12&t=1m30s"),
+    ("item.taobao.com/item.htm?id=123&spm=x&ut_sk=y&suid=z", "?id=123"),
+    ("weibo.com/show?fid=1034%3A123&luicode=x", "?fid=1034:123"),
+    ('mp.weixin.qq.com/s?mid=1', None),
+    ('youtube.com/watch?v=bad', None),
+    ('youtube.com/watch?t=1', None),
+    ('youtube.com/watch?v=Abc_12&v=Abc_13', None),
+    ('[fec0::1]/', None),
+    ('127.0.0.1/a', None),
+    ('192.168.1.1/a', None),
+    ('example.org/a%00b', None),
+    ('example.org/a%E2%80%AEb', None),
+    ('example.org/a\u202eb', None),
+])
+def test_group_card_display(raw, suffix):
+    from astrbot.core.message.components import Json
+    from astrbot_plugin_media_surf.media.core.config import PluginConfig
+    from astrbot_plugin_media_surf.media.parsing import card_unpacker as cards
+
+    url = "https://" + raw
+    from astrbot_plugin_media_surf.media.parsing import share_url
+    assert share_url.public_share_url(url) == ("" if suffix is None else url.split("?")[0].split("#")[0] + suffix)
+    card = group_event([Json(data={"url": url, "title": "分享"})])
+    config = PluginConfig()
+    cards.materialize(card, config)
+    request = SimpleNamespace(prompt=url)
+    cards.inject(card, request, config)
+    for text in (card.message_str, request.prompt):
+        assert text.count(discussion._READ_LIMIT) == 1
+        if suffix is None:
+            assert "https://" not in text
+            assert cards._AUTO not in text and cards._WEB not in text
+        else:
+            expected = url.split("?")[0].split("#")[0] + suffix
+            assert expected in text.splitlines() or "链接: " + expected in text.splitlines()
+            assert "xsec_token" not in text and "userid=" not in text
+
+
+async def test_signed_xhs_stays_internal(handler):
+    from astrbot.core.message.components import Json
+    from astrbot_plugin_media_surf.media.parsing import card_unpacker as cards
+    from astrbot_plugin_media_surf.media.parsing.message_router import event_sources
+
+    url = "https://www.xiaohongshu.com/explore/" + "a"*24 + "?xsec_token=priv&share_id=9"
+    card = group_event([Json(data={"url": url, "title": "笔记"})], url)
+    handler.services.config.enable_xiaohongshu_read = True
+    cards.materialize(card, handler.services.config)
+    assert event_sources(card) == [url]
+    await handler.observe(card)
+    assert handler.recent._items[UMO].target == ("xiaohongshu", url)
+    evidence = handler.render_records([dict(platform="xiaohongshu", url=url, basis="post")], umo=UMO)
+    for text in (card.message_str, evidence):
+        assert "xsec_token" not in text and "share_id" not in text
+        assert "不同帖子" in text and "仅标题相似" in text and "来源和时间" in text
+
+
+async def test_plain_link_read_limit(handler):
+    handler.services.config.discussion_allow_audio_asr = False
+    url = "https://example.org/story"
+    request = SimpleNamespace(prompt=url, extra_user_content_parts=[])
+    await handler.inject(group_event([], url), request)
+    assert request.prompt.count(discussion._READ_LIMIT) == 1
+    record = dict(platform="wechat", basis="unavailable", verified_blocked=True)
+    evidence = handler.render_records([record], umo=UMO)
+    assert "截图" in evidence and discussion._READ_LIMIT in evidence
+
+
+async def test_signed_card_variants_and_reader(handler):
+    from astrbot.core.message.components import Json
+    from astrbot_plugin_media_surf.media.parsing import card_unpacker as cards
+    from astrbot_plugin_media_surf.media.parsing.message_router import event_sources
+    from astrbot_plugin_media_surf.media.tools.xhs_read import read_xiaohongshu
+
+    base = "https://www.xiaohongshu.com/explore/" + "a" * 24
+    raw = base + "?xsec_token=hidden&share_id=private"
+    variants = "[链接](" + raw.replace("&", "&amp;") + "#frag) " + base + "?other=hidden"
+    title = "20261221 大模型 Token 价格"
+    event = group_event([Json(data={"url": raw, "title": title})], variants)
+    services = handler.services
+    services.config.enable_xiaohongshu_read = True
+    cards.materialize(event, services.config)
+    req = SimpleNamespace(prompt=discussion._READ_LIMIT + "\n" + variants)
+    cards.inject(event, req, services.config)
+    for text in (event.message_str, req.prompt):
+        assert title in text and base in text and text.count(discussion._READ_LIMIT) == 1
+        assert all(word not in text for word in ("hidden", "private", "xsec_token", "share_id", "#frag"))
+        assert "[外部资料结束]\n\n" not in text
+    assert event_sources(event) == [raw]
+    handler.still_current = AsyncMock(return_value=False)
+    services.xhs = SimpleNamespace(read=AsyncMock(return_value={"basis": "post"}))
+    await read_xiaohongshu(services, event, base)
+    services.xhs.read.assert_awaited_once_with(raw, umo=UMO, event=event)
+
+
+@pytest.mark.parametrize("platform", ["xiaohongshu", "zhihu", "bilibili"])
+@pytest.mark.parametrize("json_card", [True, False])
+@pytest.mark.parametrize("case,age,text,hit", [
+    ("at", 11, "", True), ("space", 60, " \n\u200b\ufeff ", True),
+    ("name", 11, "@小鲸鱼\u200b\n", True), ("late", 60.01, "", False),
+    ("gap", 11, "", False), ("reply", 11, "", False),
+    ("chat", 11, "今晚吃什么", False), ("joined", 11, "@小鲸鱼今晚吃什么", False),
+    ("hidden", 11, "", False), ("other", 11, "", False),
+    ("withdraw", 11, "", False), ("replace", 11, "", True),
+    ("private", 11, "", False), ("same", 11, "", True),
+])
+async def test_cross_bare_at(handler, case, platform, json_card, age, text, hit):
+    from astrbot.core.message.components import At, Json, Plain, Reply
+
+    recent = handler.recent
+    card = group_event([Json(data={})] if json_card else [Plain("link")])
+    parts = [At(qq="other" if case == "other" else "bot", name="小鲸鱼")]
+    if text or case == "hidden":
+        parts.append(Plain(text or "今晚吃什么"))
+    if case == "reply":
+        parts.insert(0, Reply(id="other"))
+    follow = group_event(parts, text, "1" if case == "same" else "2")
+    if case == "private":
+        card.unified_msg_origin = follow.unified_msg_origin = "fixture:FriendMessage:peer"
+    target = (platform, "current")
+    if case == "replace":
+        recent.observe(group_event([Json(data={})]), (platform, "old"), now=0)
+    recent.observe(card, target, now=1)
+    if case == "gap":
+        recent.advance(group_event([], "插话", "3"))
+    if case == "withdraw":
+        recent.withdraw(card, {"group_id": "1", "message_id": "fixture"})
+    recent.advance(follow)
+    expected = target if hit else None
+    assert recent.take(follow, now=1 + age, peek=True) == expected
+    assert await recent.resolve(follow, None, now=1 + age) == expected
+    if hit:
+        assert recent.take(follow, now=1 + age) is None
+
+
+@pytest.mark.parametrize("age,hit", [(20, True), (20.01, False)])
+def test_same_implicit_deadline(handler, age, hit):
+    from astrbot.core.message.components import At, Json, Plain
+
+    recent = handler.recent
+    recent.observe(group_event([Json(data={})]), ("zhihu", ANSWER), now=0)
+    follow = group_event([At(qq="bot"), Plain("靠谱吗")], "靠谱吗")
+    recent.advance(follow)
+    assert bool(recent.take(follow, now=age)) is hit

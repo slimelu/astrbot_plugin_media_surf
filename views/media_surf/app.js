@@ -11,6 +11,8 @@
   const EXTRA_SETTINGS = {
     public_persona: { mode: "name", persona_id: "", custom_prompt: "" },
     douyin_surf: { enabled: false, share_enabled: false, rounds_per_day: 2, per_round_limit: 3, min_gap_minutes: 150 },
+    xhs_surf: { xhs_surf_enabled: false, xhs_surf_daily_rounds: 3, xhs_surf_min_gap_minutes: 240,
+      xhs_surf_max_notes_per_round: 2, xhs_surf_keywords: "", xhs_surf_share_min_score: 7.8 },
     hot_topics: { enabled: false, share_enabled: false },
     share_gate: { daily_limit: 4, qq_video_card: true, route_mode: "active_recent" },
   };
@@ -126,7 +128,7 @@
     video_visual_provider_id: "",
     vision_provider_id: "",
     video_stt_provider_id: "",
-    enable_bcut: false,
+    enable_bcut: true,
     short_video_threshold_sec: 60,
     storyboard_timeout_sec: 60,
     processing_timeout: 90,
@@ -221,6 +223,7 @@
     ENABLE_REPLY: false,
     schedule_mode: "companion",
     BARS: [],
+    READ_ONLY_BARS: [],
     PROVIDER_ID: "",
     PUBLIC_PROVIDER_ID: "",
     EMBEDDING_PROVIDER_ID: "",
@@ -331,6 +334,7 @@
     digestDayFilter: "",
     digestSearch: "",
     tiebaGallery: [],
+    tiebaGalleryStatus: "idle",
     tiebaGalleryQuota: {},
     tiebaGalleryKind: "",
     tiebaImageCache: new Map(), // drawn_id -> data_url
@@ -477,6 +481,10 @@
     return /^[1-9]\d*$/.test(s) ? s : "";
   }
 
+  function canVisitTieba(tb) {
+    return Boolean(tb.schedule?.read_only_bars?.length || (tb.auth_status === "ok" && tb.schedule?.bars?.length));
+  }
+
   function normalizeBarName(name) {
     const text = String(name || "").trim();
     if (!text) return "";
@@ -485,6 +493,27 @@
 
   function stripBarSuffix(name) {
     return String(name || "").trim().replace(/吧+$/, "");
+  }
+
+  function tiebaBarKey(name) {
+    return stripBarSuffix(String(name || "").normalize("NFKC").replace(/\s+/g, "")).toLowerCase();
+  }
+
+  function isReadOnlyBar(name, bars = getTiebaData().schedule?.read_only_bars ?? state.configBaseline.tieba.READ_ONLY_BARS) {
+    return (bars || []).some((bar) => tiebaBarKey(bar) === tiebaBarKey(name));
+  }
+
+  function mergeQuickBars(config, baseline, draft) {
+    const removed = baseline.filter((b) => !draft.includes(b));
+    const added = draft.filter((b) => !baseline.includes(b));
+    if (added.some((b) => isReadOnlyBar(b, config.READ_ONLY_BARS))) {
+      throw new Error("该吧已在「只逛不发」名单中，请先移出后再添加为常驻");
+    }
+    const bars = config.BARS.filter((b) => !removed.includes(b.trim()) || isReadOnlyBar(b, config.READ_ONLY_BARS));
+    for (const b of added) {
+      if (!bars.some((name) => tiebaBarKey(name) === tiebaBarKey(b))) bars.push(b);
+    }
+    return bars;
   }
 
   function toEpochMs(ts) {
@@ -673,8 +702,9 @@
       const headers = {};
       const token = getDirectToken();
       if (token) headers.Authorization = `Bearer ${token}`;
-      const resp = await fetch(url, { headers, cache: "no-store", redirect: "error" });
+      const resp = await fetch(url, { headers, signal: AbortSignal.timeout(60000), cache: "no-store", redirect: "error" });
       const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.message || `HTTP ${resp.status}`);
       return unwrap(data);
     }
     throw new Error("请从 AstrBot 插件管理页打开冲浪工作台");
@@ -692,11 +722,12 @@
       const token = getDirectToken();
       if (token) headers.Authorization = `Bearer ${token}`;
       const resp = await fetch(`/api/v1/plugins/extensions/astrbot_plugin_media_surf/${path}`, {
-        method: "POST", redirect: "error", keepalive: path.endsWith("/qr/cancel"),
+        method: "POST", signal: AbortSignal.timeout(60000), redirect: "error", keepalive: path.endsWith("/qr/cancel"),
         headers,
         body: JSON.stringify(body || {}),
       });
       const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.message || `HTTP ${resp.status}`);
       return unwrap(data);
     }
     throw new Error("请先连接 AstrBot 工作台");
@@ -736,7 +767,7 @@
     const tb = getTiebaData();
     const media = ov.media || {};
     const canBrowse = Boolean(acct.logged_in && surf.enabled);
-    const canVisit = tb.auth_status === "ok" && Boolean(tb.schedule?.bars?.length);
+    const canVisit = canVisitTieba(tb);
     const intro = $("firstSteps");
     const empty = !acct.logged_in && tb.auth_status !== "ok" && !num(surf.today_watched) &&
       !num(tb.today?.reads) && !num(ov.douyin?.total_watched) && !state.watches.length && !state.tiebaThreads.length;
@@ -746,7 +777,7 @@
     $("introHeading").textContent = isTieba ? "先选好想逛的贴吧" :
       state.stage === "bili" ? "开始浏览 B 站" : "发一个链接，就能开始";
     $("introHint").textContent = isTieba
-      ? "扫码登录贴吧，在设置里添加吧名后，即可立即逛一轮。回复和发帖需单独开启。"
+      ? "添加「只逛不发」吧名即可匿名逛一轮；如需常驻签到或互动，请先扫码登录并配置常驻贴吧。"
       : "公开链接可以直接发给机器人。要使用「立即刷一轮」，请先扫码登录 B 站，再到设置中开启 B 站冲浪。";
     $("introBili").hidden = isTieba || Boolean(acct.logged_in);
     $("introTieba").hidden = state.stage === "bili" || tb.auth_status === "ok" || !state.tiebaAvailable;
@@ -819,7 +850,7 @@
         <span class="status-pill ctx-secondary tnum" title="今日贴吧回帖上限">回帖 ${num(t.replies)}/${num(t.reply_limit, 25)}</span>
         ${tb.breaker?.active ? `<button class="btn btn-warn btn-sm" type="button" data-top-act="tieba-reset-breaker">${boltIcon}<span>恢复互动</span></button>` : ""}
         <button class="btn btn-sm" type="button" data-top-act="tieba-new-post" ${!state.tiebaAvailable || tb.auth_status !== "ok" || !tb.can_post ? "disabled" : ""}>发新帖</button>
-        <button class="btn btn-tieba btn-sm" type="button" data-top-act="tieba-run" ${running || state.tiebaSubmitting || !state.tiebaAvailable || tb.auth_status !== "ok" || !tb.schedule?.bars?.length ? "disabled" : ""}>
+        <button class="btn btn-tieba btn-sm" type="button" data-top-act="tieba-run" ${running || state.tiebaSubmitting || !state.tiebaAvailable || !canVisitTieba(tb) ? "disabled" : ""}>
           ${running ? "逛吧中…" : "立即逛一轮"}
         </button>
       `;
@@ -1235,10 +1266,16 @@
   }
 
   async function copyLink(button) {
-    const url = publicLink(button.dataset.copyUrl);
-    if (!url) return;
+    const anchor = button.tagName === "A";
+    const url = publicLink(anchor ? button.href : button.dataset.copyUrl);
+    if (!url) return libraryNotice("链接无效或含敏感参数，未复制");
+    let timer;
     try {
-      await navigator.clipboard.writeText(url);
+      if (document.featurePolicy?.allowsFeature("clipboard-write") === false) throw new Error("clipboard_locked");
+      await Promise.race([
+        navigator.clipboard.writeText(url),
+        new Promise((_, reject) => { timer = setTimeout(reject, 1500); }),
+      ]);
     } catch {
       const field = document.createElement("textarea");
       field.readOnly = true;
@@ -1251,16 +1288,20 @@
       let copied = false;
       try { copied = document.execCommand("copy"); } catch { /* Manual copy below. */ }
       if (!copied) {
-        button.textContent = "请手动复制";
+        if (anchor) libraryNotice("链接已选中，请手动复制后在新标签页打开");
+        else button.textContent = "请手动复制";
         field.addEventListener("blur", () => {
           field.remove();
-          button.textContent = "复制链接";
+          if (!anchor) button.textContent = "复制链接";
         }, { once: true });
         return;
       }
       field.remove();
       button.focus({ preventScroll: true });
+    } finally {
+      clearTimeout(timer);
     }
+    if (anchor) return libraryNotice("已复制链接，请在新标签页粘贴打开");
     button.textContent = "已复制";
     setTimeout(() => {
       if (button.textContent === "已复制") button.textContent = "复制链接";
@@ -1875,6 +1916,7 @@
         <span class="pill pill-xs ${tbAuth.pill}">${esc(tb.account?.name || tbAuth.label)}</span>
       </div>
       <span class="pill pill-xs pill-muted tnum">常驻 ${num(tb.schedule?.bars?.length)} 吧</span>
+      <span class="pill pill-xs pill-muted tnum">只读 ${num(tb.schedule?.read_only_bars?.length)} 吧</span>
     </div>
     <div class="ov-kpi-hero">
       <div class="ov-kpi-primary">
@@ -1896,7 +1938,7 @@
     <div class="pulse-foot">
       <span class="ov-kpi-foot-note tnum" title="公开 ${tbPub} · 疑似暗吞 ${tbShad} · 模型 ${num(tbToday.model_calls)}/${num(tbToday.model_limit, 240)}">公开 ${tbPub} · 暗吞 ${tbShad} · 调用 ${num(tbToday.model_calls)}/${num(tbToday.model_limit, 240)}</span>
       <div class="pulse-actions">
-        <button class="btn btn-sm" type="button" data-top-act="tieba-run" ${tb.round_running || !state.tiebaAvailable || tb.auth_status !== "ok" || !tb.schedule?.bars?.length ? "disabled" : ""}>${tb.round_running ? "逛吧中…" : "立即逛一轮"}</button>
+        <button class="btn btn-sm" type="button" data-top-act="tieba-run" ${tb.round_running || !state.tiebaAvailable || !canVisitTieba(tb) ? "disabled" : ""}>${tb.round_running ? "逛吧中…" : "立即逛一轮"}</button>
         <button class="btn btn-ghost btn-sm" type="button" data-jump-stage="tieba">进入 →</button>
       </div>
     </div>
@@ -2553,7 +2595,11 @@
       state.tiebaViewMode === "threads" ? state.tiebaThreads.length : state.tiebaActions.length
     );
     $("cntTiebaDigests").textContent = String(state.tiebaDigests.length);
-    $("cntTiebaGallery").textContent = String(state.tiebaGallery.length + state.tiebaPeers.length);
+    const badge = $("cntTiebaGallery");
+    badge.hidden = state.tiebaGalleryStatus === "idle";
+    badge.textContent = state.tiebaGalleryStatus === "ready"
+      ? String(state.tiebaGallery.length + state.tiebaPeers.length)
+      : state.tiebaGalleryStatus === "error" ? "加载失败" : "";
     $("cntTiebaBars").textContent = String(getMergedTiebaBarRules().length);
     markZeroCounts($("stageTieba"), ".count-tag");
   }
@@ -2925,6 +2971,12 @@
   }
 
   function renderTiebaGalleryAndPeers() {
+    if (state.tiebaGalleryStatus === "error") {
+      $("galleryQuotaMeta").textContent = "画册与常见吧友加载失败，请刷新重试";
+      $("gridGallery").textContent = "";
+      $("gridPeers").textContent = "";
+      return;
+    }
     const quota = state.tiebaGalleryQuota || {};
     $("galleryQuotaMeta").textContent =
       quota.draw_limit !== undefined
@@ -3033,7 +3085,7 @@
   }
 
   function renderTiebaBarsAndRules() {
-    const baselineBars = getTiebaData().schedule?.bars || state.configBaseline.tieba.BARS || [];
+    const baselineBars = state.tiebaBarRules.map((row) => row.bar);
     const dirtyBars = JSON.stringify(state.tiebaQuickBarsDraft) !== JSON.stringify(baselineBars);
     const saveBarsBtn = $("btnSaveBarsQuick");
     saveBarsBtn.hidden = !dirtyBars;
@@ -3061,7 +3113,7 @@
     const rules = getMergedTiebaBarRules();
     const grid = $("gridBarRules");
     if (!rules.length) {
-      grid.innerHTML = `<div class="surface-card empty-state is-compact st-span-full">请先在上方添加至少一个常驻贴吧。</div>`;
+      grid.innerHTML = `<div class="surface-card empty-state is-compact st-span-full">添加「只逛不发」吧名即可匿名逛一轮；如需常驻签到或互动，请先扫码登录并配置常驻贴吧。</div>`;
       return;
     }
     grid.innerHTML = rules
@@ -3500,13 +3552,15 @@
     }).join("") || `<span class="section-meta">${data?.enabled ? "等待下一轮采集" : "可在采集设置中开启定时整理"}</span>`;
   }
 
-  function renderDyHot(rows) {
+  function renderDyHot(rows, dy) {
     const hot = (Array.isArray(rows) ? rows : []).map(row => ({
       ...row, url: publicLink("https://www.douyin.com/search/" + encodeURIComponent(row.title || "").replace(/'/g, "%27")),
     }));
+    const noLogin = ["missing", "incomplete"].includes(dy?.profile_status) && !dy.login_saved && dy.login !== "已登录";
+    const hint = noLogin ? "完成抖音登录后，这里会同步展示热门榜单。" : "暂无热榜缓存，等待下一轮热榜采集自动同步。";
     const emptyHtml = typeof emptyState === "function"
-      ? emptyState("暂未采集到热榜", "完成抖音登录后，这里会同步展示热门榜单。", true)
-      : '<div class="empty-state is-compact">暂未采集到热榜，完成抖音登录后再来看看。</div>';
+      ? emptyState("暂未采集到热榜", hint, true)
+      : `<div class="empty-state is-compact">${hint}</div>`;
     $("dyHot").innerHTML = `<div class="card-head">
         <div>
           <div class="bf-dy-title-row">
@@ -3616,7 +3670,7 @@
     ]);
     if (ticket !== state.briefRequest) return;
     renderHealth(data);
-    renderDyHot(dy?.hot);
+    renderDyHot(dy?.hot, dy);
     state.brief = data;
     if (!state.rssDirty && !state.rssSaving) state.rssDraft = clone(data?.sources || []);
     renderRssEditor();
@@ -3810,7 +3864,7 @@
   function hydrateTiebaConfig(raw) {
     const src = raw?.values || raw || {};
     const merged = { ...clone(DEFAULT_TIEBA), ...src };
-    merged.BARS = Array.isArray(merged.BARS) ? merged.BARS.map((b) => stripBarSuffix(b)).filter(Boolean) : [];
+    merged.BARS = Array.isArray(merged.BARS) ? merged.BARS.filter(Boolean) : [];
     merged.FIXED_ROUND_TIMES = Array.isArray(merged.FIXED_ROUND_TIMES)
       ? merged.FIXED_ROUND_TIMES.map((t) => String(t || "").trim()).filter((t) => /^\d{2}:\d{2}$/.test(t)).sort()
       : [];
@@ -4442,6 +4496,10 @@
               ${renderChipEditor("tieba", "BARS", t.BARS, "输入吧名，回车添加", false)}
             </div>
             <div class="s-row is-stack">
+              <div class="s-meta"><div class="s-label">只逛不发名单</div><div class="s-hint">优先于常驻与漫游。仅匿名读帖、记见闻，不签到、不点赞、不回帖、不发帖，可按开关私聊推荐。</div></div>
+              ${renderChipEditor("tieba", "READ_ONLY_BARS", t.READ_ONLY_BARS, "输入只读吧名，回车添加", false)}
+            </div>
+            <div class="s-row is-stack">
               <div class="s-meta"><div class="s-label">跨吧漫游上限</div><div class="s-hint">点赞和回复还需开启对应总开关。每吧每天最多回帖三次。</div></div>
               <div class="inline-params">
                 <label class="param-pair">活跃吧<input class="field-input" type="number" min="0" data-bind-int="tieba.ROAM_MAX_ACTIVE_BARS" value="${esc(t.ROAM_MAX_ACTIVE_BARS)}" /></label>
@@ -4535,7 +4593,7 @@
         </section>
       `;
     } else if (state.settingsGroup === "sharing") {
-      const { douyin_surf: d, hot_topics: h, share_gate: g } = state.configDraft;
+      const { douyin_surf: d, xhs_surf: x, hot_topics: h, share_gate: g } = state.configDraft;
       const toggle = (group, key, label, value) => `
         <div class="s-row">
           <div class="s-meta"><div class="s-label">${esc(label)}</div></div>
@@ -4544,8 +4602,8 @@
       `;
       pane.innerHTML = `
         <div class="sg-head">
-          <h3 class="sg-title">06 · 抖音、热榜与私聊分享</h3>
-          <p class="sg-desc">定时浏览与主动分享分开控制。投递前请在 AstrBot 插件设置中填写主人私聊会话。</p>
+          <h3 class="sg-title">06 · 抖音、小红书、热榜与私聊分享</h3>
+          <p class="sg-desc">投递前请在 AstrBot 插件设置中填写主人私聊会话。</p>
         </div>
 
         <section class="set-group">
@@ -4567,6 +4625,29 @@
               </div>
             </div>
             ${toggle("douyin_surf", "share_enabled", "私聊推荐短片", d.share_enabled)}
+          </div>
+        </section>
+
+        <section class="set-group">
+          <div class="set-group-head">
+            <h4 class="set-group-title">小红书冲浪</h4>
+            <p class="set-group-desc">默认关闭。登录后只读首页和可选搜索。每天最多私聊分享 1 篇，同样受全局配额、55 分钟间隔和免打扰限制。</p>
+          </div>
+          <div class="set-group-body">
+            ${toggle("xhs_surf", "xhs_surf_enabled", "定时读笔记并私聊分享精选", x.xhs_surf_enabled)}
+            <div class="s-row">
+              <div class="s-meta"><div class="s-label">频率与分享门槛</div></div>
+              <div class="s-ctrl inline-params">
+                <label class="param-pair">每天（轮）<input class="field-input" type="number" min="1" max="6" data-bind-int="xhs_surf.xhs_surf_daily_rounds" value="${num(x.xhs_surf_daily_rounds, 3)}" /></label>
+                <label class="param-pair">间隔（分）<input class="field-input" type="number" min="30" max="720" data-bind-int="xhs_surf.xhs_surf_min_gap_minutes" value="${num(x.xhs_surf_min_gap_minutes, 240)}" /></label>
+                <label class="param-pair">每轮（篇）<input class="field-input" type="number" min="1" max="2" data-bind-int="xhs_surf.xhs_surf_max_notes_per_round" value="${num(x.xhs_surf_max_notes_per_round, 2)}" /></label>
+                <label class="param-pair">分享最低分<input class="field-input" type="number" min="0" max="10" step="0.1" data-bind-float="xhs_surf.xhs_surf_share_min_score" value="${num(x.xhs_surf_share_min_score, 7.8)}" /></label>
+              </div>
+            </div>
+            <div class="s-row">
+              <div class="s-meta"><div class="s-label">可选关键词</div><div class="s-hint">用逗号或换行分隔，每轮顺序取一个。留空只看首页推荐。</div></div>
+              <textarea class="field-input w-lg" aria-label="小红书可选关键词" rows="2" maxlength="1000" data-bind="xhs_surf.xhs_surf_keywords">${esc(x.xhs_surf_keywords)}</textarea>
+            </div>
           </div>
         </section>
 
@@ -4732,7 +4813,9 @@
 
   /* ───────────────────── Data Loading & 4s Running-State Polling ───────────────────── */
 
+  let polling = false;
   function refreshRunningPoll() {
+    if (polling) return;
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
     const biliBusy = Boolean(state.overview?.surf?.running || state.overview?.surf?.queued);
@@ -4741,6 +4824,7 @@
 
     state.pollTimer = setTimeout(async () => {
       if (document.hidden) return refreshRunningPoll();
+      polling = true;
       try {
         await loadOverview();
         if (state.stage === "bili" && !state.overview?.surf?.running && !state.overview?.surf?.queued) {
@@ -4750,7 +4834,10 @@
           await loadTiebaOverview();
           if (!getTiebaData().round_running) await loadTiebaTab();
         }
-      } catch (_) {
+      } catch (err) {
+        showLoadError(err);
+      } finally {
+        polling = false;
         refreshRunningPoll();
       }
     }, 4000);
@@ -4857,9 +4944,6 @@
       state.tiebaOverview = data;
       state.tiebaAvailable = true;
       state.tiebaUnavailableReason = "";
-      if (Array.isArray(data?.schedule?.bars) && !state.tiebaQuickBarsDraft.length) {
-        state.tiebaQuickBarsDraft = data.schedule.bars.map(stripBarSuffix).filter(Boolean);
-      }
     } catch (err) {
       state.tiebaAvailable = false;
       state.tiebaUnavailableReason = err?.message || "贴吧冲浪接口暂不可用";
@@ -4991,25 +5075,34 @@
   }
 
   async function loadTiebaGalleryAndPeers() {
-    const [gRes, pRes] = await Promise.all([
-      apiGet("tieba/gallery", { limit: 60 }).catch(() => ({ items: [], quota: {} })),
-      apiGet("tieba/peers", { limit: 200 }).catch(() => ({ items: [] })),
-    ]);
-    state.tiebaGallery = gRes?.items || [];
-    state.tiebaGalleryQuota = gRes?.quota || {};
-    state.tiebaPeers = pRes?.items || [];
+    try {
+      const [gRes, pRes] = await Promise.all([
+        apiGet("tieba/gallery", { limit: 60 }),
+        apiGet("tieba/peers", { limit: 200 }),
+      ]);
+      if (!Array.isArray(gRes?.items) || !Array.isArray(pRes?.items)) throw new Error("加载失败");
+      state.tiebaGallery = gRes.items;
+      state.tiebaGalleryQuota = gRes.quota || {};
+      state.tiebaPeers = pRes.items;
+      state.tiebaGalleryStatus = "ready";
+    } catch {
+      state.tiebaGalleryStatus = "error";
+    }
     renderTiebaSubnav();
     if (state.stage === "tieba" && state.tiebaTab === "gallery") renderTiebaGalleryAndPeers();
   }
 
   function roamRow(row) {
     const status = { candidate: "候选", lurk: "潜水", mingle: "可回帖", cooldown: "冷却", blocked: "已拉黑" };
-    const sources = { park: "分类", mention: "读帖", hot: "热议" };
+    const sources = { park: "分类", mention: "读帖", hot: "热议", seed: "兴趣保底" };
     const blocked = row.state === "blocked";
     const fname = String(row.bar_name || "").trim();
     const barUrl = fname ? "https://tieba.baidu.com/f?kw=" + encodeURIComponent(fname).replace(/'/g, "%27") : "";
     const label = esc(normalizeBarName(fname));
-    const barLink = barUrl ? `<a href="${esc(barUrl)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>${copyLinkButton(barUrl)}` : label;
+    // Dashboard frames do not allow popups. Keep the standalone link usable.
+    const barLink = !barUrl ? label : typeof window !== "undefined" && window.parent !== window
+      ? `${label}${copyLinkButton(barUrl)}<span class="s-hint">复制后在浏览器打开</span>`
+      : `<a href="${esc(barUrl)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>${copyLinkButton(barUrl)}`;
     const until = num(row.next_allowed_at) > 0 ? " · 至 " + new Date(row.next_allowed_at * 1000).toLocaleString() : "";
     const button = (action, label) => `<button type="button" class="btn btn-ghost btn-sm" data-roam="${action}" data-bar="${esc(row.bar_name)}">${label}</button>`;
     return `<div class="s-row">
@@ -5035,7 +5128,7 @@
 
   async function loadTiebaBarRules() {
     void loadRoamBars();
-    const res = await apiGet("tieba/bar_rules").catch(() => ({ bars: [] }));
+    const res = await apiGet("tieba/bar_rules");
     const list = Array.isArray(res?.bars) ? res.bars : [];
     state.tiebaBarRules = list;
     list.forEach((r) => {
@@ -5043,8 +5136,7 @@
         state.tiebaBarRuleDrafts[r.bar] = String(r.custom_rules ?? "");
       }
     });
-    const baseBars = getTiebaData().schedule?.bars || state.configBaseline.tieba.BARS || [];
-    state.tiebaQuickBarsDraft = baseBars.map(stripBarSuffix).filter(Boolean);
+    state.tiebaQuickBarsDraft = list.map((row) => row.bar);
     renderTiebaSubnav();
     if (state.stage === "tieba" && state.tiebaTab === "bars") renderTiebaBarsAndRules();
   }
@@ -5251,9 +5343,35 @@
 
   function renderXhsLogin(status) {
     $("btnXhsWindow").hidden = !status?.desktop_available;
-    $("xhsLoginDot").classList.toggle("is-ok", Boolean(status?.logged_in));
+    const surf = status?.surf;
+    const expired = Boolean(status?.logged_in && surf?.paused);
+    const verified = Boolean(status?.logged_in && !expired && surf?.verified === true);
+    $("xhsLoginDot").classList.toggle("is-ok", verified);
+    $("xhsLoginDot").classList.toggle("is-warn", expired);
     $("xhsLoginState").textContent = !status ? "状态未知" : !status.logged_in ? "未登录" :
-      (status.storage_mode || status.mode) === "memory" ? "已登录 · 仅本次运行" : "已登录 · 本机加密保存";
+      expired ? "登录失效 · 请重新扫码" : verified ? "已核验 · 登录有效" : "本机有凭据 · 未联网核验";
+    const list = $("xhsSurfNotes");
+    list.replaceChildren();
+    const mode = !surf?.enabled ? "已关闭" : !surf.active ? "平台已禁用" : surf.paused ? "暂停 · 人工处理后重新扫码" :
+      surf.cooldown_until > Date.now() / 1000 ? "冷却至 " + formatTs(surf.cooldown_until) :
+      !status.logged_in ? "待扫码" : !status.playwright_ready ? "浏览器不可用" : "已开启";
+    $("xhsSurfStatus").textContent = !surf ? "状态未知" : [
+      mode, surf.keywords ? "首页 + 关键词" : "首页推荐", `今日 ${surf.today}/${surf.daily_rounds} 轮`,
+      surf.last_at && formatTs(surf.last_at), surf.reason
+    ].filter(Boolean).join(" · ");
+    for (const note of surf?.recent || []) {
+      const row = document.createElement("div");
+      const title = document.createElement("strong");
+      const summary = document.createElement("p");
+      row.className = "s-row";
+      title.className = "s-label";
+      title.textContent = [formatTs(note.at), note.title, note.author].filter(Boolean).join(" · ");
+      summary.className = "card-sub";
+      summary.textContent = note.summary || "仅有标题";
+      row.append(title, summary);
+      list.append(row);
+    }
+    if (!list.childElementCount) list.textContent = surf ? "还没有读过的笔记" : "暂时无法读取见闻";
   }
 
   async function loadMediaStage() {
@@ -5379,6 +5497,7 @@
       if (state.stage === "douyin") await loadDouyin();
       if (state.stage === "brief") await loadBrief();
       if (state.stage === "overview") await loadToday();
+      if (state.stage === "tieba" && state.tiebaAvailable) await loadTiebaTab();
       showToast("设置已保存");
     } catch (err) {
       showToast("保存失败：" + (err?.message || "请检查参数格式"));
@@ -5463,6 +5582,12 @@
         $("btnCloseQr").textContent = "关闭";
         return;
       }
+      if (mode === "xhs") {
+        $("btnQrWindow").hidden = $("btnXhsWindow").hidden;
+        $("qrMsg").textContent = "无法获取小红书二维码";
+        $("qrSub").textContent = "请重试或在本机点击「打开独立登录窗口」";
+        return;
+      }
       $("qrMsg").textContent = "无法获取二维码";
       $("qrSub").textContent = "请点击「重新生成」重试";
     }
@@ -5498,7 +5623,7 @@
         $("qrSub").textContent = "";
         return;
       }
-      const offerWindow = phase === "captcha_required" && qr.attempt && res?.desktop_available &&
+      const offerWindow = (phase === "captcha_required" || phase === "qr_missing") && qr.attempt && res?.desktop_available &&
         !$(qr.mode === "douyin" ? "btnDyWindow" : "btnXhsWindow").hidden;
       $("btnQrWindow").hidden = !offerWindow;
       $("btnRefreshQr").hidden = Boolean(offerWindow);
@@ -5512,6 +5637,10 @@
         "已在本机打开独立登录窗口，请在弹出的浏览器中扫码并完成验证。登录成功后将自动保存并关闭窗口。";
     } else if (phase === "waiting" && qr.phase === "loading") {
       const src = rasterImage(res?.qr_data_url);
+      if (!src && qr.mode === "xhs") {
+        cancelBrowserQr(qr);
+        return updateQr(qr, { ...res, phase: "qr_missing", message: "二维码图片无效，请在本机打开独立登录窗口。" });
+      }
       if (!src) throw new Error("未拿到有效的二维码图片");
       $("qrFrame").innerHTML = '<img src="' + esc(src) + '" alt="扫码登录二维码" />';
       qr.expiresLeft = Math.max(1, num(res?.expires_in, 150));
@@ -5545,7 +5674,8 @@
   /* ───────────────────── Tieba Manual Post Modal ───────────────────── */
 
   async function openTiebaPostModal() {
-    const bars = (getTiebaData().schedule?.bars || state.configBaseline.tieba.BARS || []).map(stripBarSuffix).filter(Boolean);
+    const bars = (getTiebaData().schedule?.bars || state.configBaseline.tieba.BARS || [])
+      .filter((bar) => bar && !isReadOnlyBar(bar));
     $("postBarSelect").innerHTML = bars.map((b) => `<option value="${esc(b)}">${esc(normalizeBarName(b))}</option>`).join("");
     $("postTitleInput").value = "";
     $("postContentInput").value = "";
@@ -5744,7 +5874,7 @@
     const raw = input.value.trim();
     if (!raw) return;
     const [scope, field] = path.split(".");
-    const isBars = scope === "tieba" && ["BARS", "ROAM_BLOCKED_BARS"].includes(field);
+    const isBars = scope === "tieba" && ["BARS", "READ_ONLY_BARS", "ROAM_BLOCKED_BARS"].includes(field);
     const parts = raw.split(/[,，、\n]+/).map((s) => (isBars ? stripBarSuffix(s) : s.trim())).filter(Boolean);
     const list = Array.isArray(state.configDraft[scope]?.[field]) ? [...state.configDraft[scope][field]] : [];
     for (const part of parts) {
@@ -5752,7 +5882,7 @@
         showToast("此处仅允许纯数字 UID");
         return;
       }
-      if (!list.includes(part)) list.push(part);
+      if (field === "READ_ONLY_BARS" ? !isReadOnlyBar(part, list) : !list.includes(part)) list.push(part);
     }
     state.configDraft[scope][field] = list;
     input.value = "";
@@ -5773,6 +5903,21 @@
       }
     });
     $("btnCloseCopy").addEventListener("click", () => $("copyDialog").close());
+    function handleExternalLink(event) {
+      if (event.type === "auxclick" && event.button !== 1) return;
+      const link = event.target.closest("a[href]");
+      if (!link || !/^https?:$/.test(link.protocol) || link.origin === location.origin) return;
+      if (window.parent === window) {
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      void copyLink(link);
+    }
+    document.addEventListener("click", handleExternalLink, true);
+    document.addEventListener("auxclick", handleExternalLink, true);
     document.addEventListener("click", event => {
       const button = event.target.closest("[data-copy-url]");
       if (!button) return;
@@ -5934,13 +6079,7 @@
         else if (act === "tieba-reset-breaker") resetTiebaBreaker();
         else if (act === "tieba-new-post") openTiebaPostModal();
         else if (act === "media-clear-cache") clearAllMediaCache();
-        else if (act === "media-refresh") {
-          await Promise.all([loadOverview(), loadMediaStage()]);
-          showToast("已刷新媒体解析诊断");
-        } else if (act === "refresh-overview") {
-          await loadActiveStage();
-          showToast("已刷新冲浪总览");
-        }
+        else if (act === "media-refresh" || act === "refresh-overview") return refreshStage(topBtn);
         return;
       }
 
@@ -6209,10 +6348,22 @@
       document.querySelectorAll("[data-ev]").forEach((b) => b.classList.toggle("is-active", b === btn));
       loadWatches(false).catch(showLoadError);
     });
-    $("btnRefreshBili").addEventListener("click", async () => {
-      await Promise.all([loadOverview(), loadBiliTab()]);
-      showToast("已刷新 B 站冲浪实况");
-    });
+    async function refreshStage(button) {
+      button.disabled = true;
+      try {
+        await loadActiveStage();
+        if (button.id === "btnRefreshTieba" && !state.tiebaAvailable) return showToast(state.tiebaUnavailableReason, "warn");
+        if ((button.id === "btnRefreshMedia" || button.dataset.topAct === "media-refresh") && state.feedError) {
+          return showToast("解析记录加载失败，请稍后重试", "warn");
+        }
+        showToast("已刷新");
+      } catch (err) {
+        showLoadError(err);
+      } finally {
+        button.disabled = false;
+      }
+    }
+    $("btnRefreshBili").addEventListener("click", event => refreshStage(event.currentTarget));
     $("btnMoreWatches").addEventListener("click", () => loadWatches(true).catch(showLoadError));
 
     $("paneWatches").addEventListener("click", (e) => {
@@ -6279,10 +6430,7 @@
       });
     });
 
-    $("btnRefreshTieba").addEventListener("click", async () => {
-      await Promise.all([loadTiebaOverview(), loadTiebaTab()]);
-      showToast("已刷新贴吧冲浪实况");
-    });
+    $("btnRefreshTieba").addEventListener("click", event => refreshStage(event.currentTarget));
 
     $("tiebaFilterPills").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-tb-filter]");
@@ -6419,7 +6567,9 @@
       state.tiebaQuickBarsSaving = true;
       renderTiebaBarsAndRules();
       try {
-        await apiPost("tieba/config", { BARS: state.tiebaQuickBarsDraft });
+        const config = await apiGet("tieba/config");
+        const BARS = mergeQuickBars(config, state.tiebaBarRules.map((row) => row.bar), state.tiebaQuickBarsDraft);
+        await apiPost("tieba/config", { BARS });
         await Promise.all([loadTiebaOverview(), loadTiebaBarRules()]);
         if (state.configLoaded) await loadAllConfigs();
         showToast("常驻贴吧名单已保存");
@@ -6441,7 +6591,13 @@
       if (e.target.id === "btnQuickBarAdd") {
         const inp = $("inpQuickBarAdd");
         const parts = String(inp?.value || "").split(/[,，、\n]+/).map(stripBarSuffix).filter(Boolean);
-        parts.forEach((b) => { if (!state.tiebaQuickBarsDraft.includes(b)) state.tiebaQuickBarsDraft.push(b); });
+        if (parts.some((b) => isReadOnlyBar(b))) {
+          showToast("该吧已在「只逛不发」名单中，请先移出后再添加为常驻");
+          return;
+        }
+        parts.forEach((b) => {
+          if (!state.tiebaQuickBarsDraft.some((name) => tiebaBarKey(name) === tiebaBarKey(b))) state.tiebaQuickBarsDraft.push(b);
+        });
         renderTiebaBarsAndRules();
       }
     });
@@ -6515,10 +6671,7 @@
       renderFeeds();
     });
     $("btnClearAllCache").addEventListener("click", clearAllMediaCache);
-    $("btnRefreshMedia").addEventListener("click", async () => {
-      await Promise.all([loadOverview(), loadMediaStage()]);
-      showToast("已刷新媒体解析诊断");
-    });
+    $("btnRefreshMedia").addEventListener("click", event => refreshStage(event.currentTarget));
     $("listRewatchCache").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-del-cache]");
       if (!btn) return;

@@ -27,6 +27,7 @@ from ..core.types import (
     SearchVideoItem,
     VideoInfo,
 )
+from ..public_http import as_dict, as_list
 from .client import BilibiliHTTPClient
 from .wbi import sign_params
 
@@ -40,6 +41,13 @@ def _strip_highlight(text: str) -> str:
     """Remove `<em class="keyword">` tags wrapping the search query."""
 
     return _HIGHLIGHT_RE.sub("", text or "")
+
+
+def _count(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _normalize_pic(pic: str) -> str:
@@ -74,9 +82,11 @@ async def get_video_info(client: BilibiliHTTPClient, bvid: str) -> VideoInfo:
 
     async def fetch() -> VideoInfo:
         payload = await client.request_json("GET", ENDPOINT_VIEW, params=params)
-        data = payload.get("data") or {}
-        owner = data.get("owner") or {}
-        stat = data.get("stat") or {}
+        data = as_dict(payload.get("data"))
+        if not data:
+            raise MediaSurfError("B 站视频信息为空，请稍后重试")
+        owner = as_dict(data.get("owner"))
+        stat = as_dict(data.get("stat"))
         return VideoInfo(
             bvid=str(data.get("bvid") or ("" if av else bvid)),
             title=str(data.get("title", "")),
@@ -86,9 +96,9 @@ async def get_video_info(client: BilibiliHTTPClient, bvid: str) -> VideoInfo:
             duration=int(data.get("duration", 0) or 0),
             owner_name=str(owner.get("name", "未知")),
             owner_mid=str(owner.get("mid", "")),
-            view=int(stat.get("view", 0) or 0),
-            danmaku=int(stat.get("danmaku", 0) or 0),
-            like=int(stat.get("like", 0) or 0),
+            view=_count(stat.get("view")),
+            danmaku=_count(stat.get("danmaku")),
+            like=_count(stat.get("like")),
             raw=data,
         )
 
@@ -108,12 +118,12 @@ def _rank_comment_rows(rows: list, limit: int, *, message_limit: int = 180) -> l
     for row in rows:
         if not isinstance(row, dict):
             continue
-        message = " ".join(str((row.get("content") or {}).get("message") or "").split())
+        message = " ".join(str(as_dict(row.get("content")).get("message") or "").split())
         if not message:
             continue
-        name = " ".join(str((row.get("member") or {}).get("uname") or "未知").split())
-        likes = int(row.get("like") or 0)
-        children = row.get("replies") or []
+        name = " ".join(str(as_dict(row.get("member")).get("uname") or "未知").split())
+        likes = _count(row.get("like"))
+        children = as_list(row.get("replies"))
         identity = str(row.get("rpid_str") or row.get("rpid") or (name, message))
         if identity in ranked and not children:
             children = ranked[identity][2]
@@ -194,10 +204,10 @@ async def search_videos(
     raw_results = data.get("result") or []
     items: list[SearchVideoItem] = []
     for r in raw_results:
-        if r.get("type") != "video":
+        if not isinstance(r, dict) or r.get("type") != "video":
             continue
-        items.append(
-            SearchVideoItem(
+        try:
+            item = SearchVideoItem(
                 bvid=str(r.get("bvid", "")),
                 aid=int(r.get("aid", 0) or 0),
                 title=_strip_highlight(str(r.get("title", ""))),
@@ -213,7 +223,10 @@ async def search_videos(
                 pubdate=int(r.get("pubdate", 0) or 0),
                 tag=str(r.get("tag", "")),
             )
-        )
+        except (TypeError, ValueError, OverflowError) as error:
+            logger.debug("Skipping malformed video search row (%s)", type(error).__name__)
+            continue
+        items.append(item)
     return SearchResult(
         results=tuple(items),
         num_results=int(data.get("numResults", len(items))),
