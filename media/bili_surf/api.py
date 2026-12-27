@@ -27,7 +27,12 @@ _RESPONSE_LIMIT = 4 * 1024**2
 _BVID = re.compile(r"BV[0-9A-Za-z]{10}\Z")
 _PUBLIC_SOURCES = {"/x/web-interface/wbi/index/top/feed/rcmd", "/x/web-interface/popular",
                    "/x/space/wbi/arc/search"}
-RISK_CODES = frozenset((-412, -352, -799, 412, 429))
+RISK_HTTP_CODES = frozenset((412, 429, 503))
+RISK_BUSINESS_CODES = frozenset((-412, -352, -509, -799))
+RISK_CODES = RISK_HTTP_CODES | RISK_BUSINESS_CODES
+_RCMD_PAGES = 3
+_RCMD_PAGE_SIZE = 25
+_RCMD_PAGE_DELAY = 0.8
 logger = get_logger("MediaSurf/BiliSurf")
 
 
@@ -70,6 +75,12 @@ class APIError(Exception):
         self.http_status = http_status
         self.business_code = business_code
         super().__init__(code)
+
+
+def is_risk_error(error):
+    return isinstance(error, APIError) and any(
+        value in RISK_CODES for value in (error.code, error.http_status, error.business_code)
+    )
 
 
 class CredentialsChanged(Exception):
@@ -195,7 +206,14 @@ class BiliAPI:
             if code == -101 and identity:
                 self._reject_login(active)
             if status != 200 or (as_text and isinstance(envelope, dict)) or (not as_text and code != 0):
-                reason = code if code == -101 or status == 200 and code not in (None, 0) else status
+                if code in RISK_BUSINESS_CODES:
+                    reason = code
+                elif status in RISK_HTTP_CODES:
+                    reason = status
+                elif code == -101 or (status == 200 and code not in (None, 0)):
+                    reason = code
+                else:
+                    reason = status
                 raise APIError(reason if reason != 200 else -1, http_status=status, business_code=code)
             return body, {key: item.value for key, item in response.cookies.items()}
 
@@ -250,7 +268,7 @@ class BiliAPI:
 
     async def search(self, query):
         client = self.guest if self.login_expired() else self.services.http_client
-        result = await search_videos(client, query, page_size=10)
+        result = await search_videos(client, query, page_size=15)
         return [{
             "bvid": item.bvid, "title": item.title, "author": item.author if item.author != "None" else "",
             "mid": item.mid, "duration": item.duration,
@@ -261,11 +279,37 @@ class BiliAPI:
 
     async def source(self, name, value=None):
         if name == "rcmd":
-            data = await self.read("/x/web-interface/wbi/index/top/feed/rcmd",
-                                   {"fresh_type": 3, "ps": 16, "fresh_idx": 1, "feed_version": "V8"}, wbi=True)
-            return data.get("item") or []
+            items, seen = [], set()
+            for page in range(1, _RCMD_PAGES + 1):
+                if page > 1 and _RCMD_PAGE_DELAY > 0:
+                    await asyncio.sleep(_RCMD_PAGE_DELAY)
+                try:
+                    data = await self.read(
+                        "/x/web-interface/wbi/index/top/feed/rcmd",
+                        {"fresh_type": 3, "ps": _RCMD_PAGE_SIZE, "fresh_idx": page, "fresh_idx_1h": page, "feed_version": "V8"},
+                        wbi=True,
+                    )
+                except APIError as error:
+                    if page == 1 or is_risk_error(error):
+                        raise
+                    break
+                except Exception:
+                    if page == 1:
+                        raise
+                    break
+                rows = data.get("item") or []
+                if not rows:
+                    break
+                for row in rows:
+                    key = (row.get("bvid") or row.get("bv_id") or row.get("id")) if isinstance(row, dict) else None
+                    if key and key in seen:
+                        continue
+                    if key:
+                        seen.add(key)
+                    items.append(row)
+            return items
         if name == "popular":
-            data = await self.read("/x/web-interface/popular", {"ps": 12, "pn": 1})
+            data = await self.read("/x/web-interface/popular", {"ps": 20, "pn": 1})
             return data.get("list") or []
         if name == "following":
             data = await self.read("/x/polymer/web-dynamic/v1/feed/all", {"type": "video"})
@@ -284,10 +328,10 @@ class BiliAPI:
                                   "pubdate": archive.get("pubdate") or author.get("pub_ts")})
             return items
         if name == "favorite":
-            data = await self.read("/x/v3/fav/resource/list", {"media_id": value, "pn": 1, "ps": 12})
+            data = await self.read("/x/v3/fav/resource/list", {"media_id": value, "pn": 1, "ps": 20})
             return data.get("medias") or []
         if name == "special":
-            data = await self.read("/x/space/wbi/arc/search", {"mid": value, "ps": 4, "pn": 1, "order": "pubdate"}, wbi=True)
+            data = await self.read("/x/space/wbi/arc/search", {"mid": value, "ps": 6, "pn": 1, "order": "pubdate"}, wbi=True)
             return (data.get("list") or {}).get("vlist") or []
         return []
 
@@ -376,7 +420,7 @@ class BiliAPI:
                     return True
                 return False if (data.get("cursor") or {}).get("is_end") is True else None
             except APIError as error:
-                if error.code in RISK_CODES:
+                if is_risk_error(error):
                     raise
                 return None
             except (aiohttp.ClientError, TimeoutError, TypeError, ValueError):

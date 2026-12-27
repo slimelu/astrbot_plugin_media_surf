@@ -11,7 +11,7 @@ DEFAULTS = {
     "enabled": False,
     "provider_id": "",
     "enable_decision_model": True,
-    "decision_model": "gemini-decision-2",
+    "decision_model": "",
     "decision_provider_id": "",
     "popular_max_candidates": 5,
     "watch_provider_id": "",
@@ -108,7 +108,6 @@ def normalize_settings(values: Mapping | None) -> dict:
         elif key == "favorite_folder_id" and not (value.isascii() and value.isdecimal()):
             value = ""
         settings[key] = value
-    settings["decision_model"] = settings["decision_model"] or DEFAULTS["decision_model"]
     return settings
 
 

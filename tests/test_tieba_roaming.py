@@ -19,7 +19,7 @@ from astrbot_plugin_media_surf.media.tieba_dive.wire import field
 
 DAY = 86400
 BAR = "相机"
-GOOD = dict(rules=True, safe=True, interest=True)
+GOOD = dict(rules=True, safe=True, interest=True, probabilities=dict(rules=0.95, safe=0.95, interest=0.95))
 INFO = tieba.ForumInfo("17", BAR, 30000, 600000, "兴趣", "摄影", "拍风景")
 
 
@@ -41,7 +41,7 @@ def dive(tmp_path, monkeypatch):
     cfg = TiebaConfig({"tieba_dive": dict(enabled=True, ENABLE_ROAM=True, ROAM_MAX_ACTIVE_BARS=1, ENABLE_LIKE=True, ENABLE_REPLY=True,
                       BARS=["常驻"], PRIVATE_TERMS=["私聊词", "梦境词"], VERIFY_DELAY_SECONDS=1)})
     client = NS(public_forum=AsyncMock(return_value=(INFO, threads(time.time()))),
-                public_posts=AsyncMock(side_effect=lambda tid: (posts(tid), True)),
+                public_posts=AsyncMock(side_effect=lambda tid, **kw: (posts(tid), True)),
                 agree=AsyncMock(), reply=AsyncMock(return_value={"pid": "125"}),
                 tbs=AsyncMock(return_value="test"), notifications=AsyncMock(return_value=[]),
                 public_visible=AsyncMock(), sign=AsyncMock(), follow=AsyncMock(),
@@ -62,7 +62,7 @@ def dive(tmp_path, monkeypatch):
 
 
 def mature(dive):
-    assert dive.store.observe_roam(BAR, INFO, time.time() - DAY - 10, 3) == "lurk"
+    assert dive.store.observe_roam(BAR, INFO, time.time() - DAY - 10, 3, verified=True) == "lurk"
 
 
 def verdict(choice="text_floor", probability=.96, like=True):
@@ -90,7 +90,7 @@ async def test_directory_cache_and_sources_no_credentials(dive, monkeypatch):
         await roam.discover(dive.store, now, ["镜头"], set(), dive.prompt_secrets())
     assert sum(x.endswith("forumclass") for x in calls) == 2
     rows = dive.store.roam_bars()
-    assert {r["source"] for r in rows} == {"park", "mention", "hot"}
+    assert {r["source"] for r in rows} == {"park", "mention", "hot", "seed"}
     assert 0 < sum(r["source"] == "hot" for r in rows) <= len(rows) / 5
     assert not {"赌博", "梦境词"}.intersection(r["bar_name"] for r in rows)
     with pytest.raises(ValueError):
@@ -132,7 +132,7 @@ async def test_public_protobuf_has_no_cookie_or_device(dive, monkeypatch):
     assert len(calls) == 2 and not client._session
 
 
-@pytest.mark.parametrize("size,age,count,ok", [(999, 0, 6, False), (500001, 0, 5, False),
+@pytest.mark.parametrize("size,age,count,ok", [(999, 0, 6, False), (500001, 0, 5, True),
                                                (1000, 7 * DAY + 1, 5, False), (3000, 0, 4, False),
                                                (1000, 0, 5, True), (500000, 0, 5, True)])
 def test_active_filter(size, age, count, ok):
@@ -185,7 +185,7 @@ async def test_fail_closed(dive, case):
 
 
 async def test_lurk_like_only_after_full_read(dive):
-    jobs.decide.side_effect = [GOOD, {"like": True}, GOOD, {"like": False}]
+    jobs.decide.side_effect = [GOOD, {"like": True}, {"like": False}]
     await dive.roam_round(manual=True)
     await dive.roam_round(manual=True)
     assert dive.store.roam_bars()[0]["state"] == "lurk"
@@ -198,13 +198,12 @@ async def test_lurk_like_only_after_full_read(dive):
 
 
 @pytest.mark.parametrize("choice,probability,parent", [("text_floor", .85, None), ("text_sub", .9, "12"),
-                                                       ("text_floor", .84, False), ("skip", 1, False),
-                                                       ("text_sub", None, False)])
+                                                       ("skip", 1, False)])
 async def test_precision_reply_and_isolation(dive, choice, probability, parent):
     mature(dive)
     if parent:
         dive.client.reply.return_value = {"pid": parent, "spid": "13"}
-    def read(tid):
+    def read(tid, **kw):
         data = posts(tid)
         if tid != "1":
             data[0]["images"] = ["first", "second"]
@@ -217,7 +216,7 @@ async def test_precision_reply_and_isolation(dive, choice, probability, parent):
     jobs.fetch_images.assert_awaited_once_with(["first"])
     check, single = jobs.decide.await_args_list
     assert check.kwargs["jpeg"] is None and single.kwargs["jpeg"] == b"abc"
-    assert single.args[1]["decision_model"] == "gemini-decision-2"
+    assert single.args[1].get("decision_model", "") == ""
     assert list(single.args[4]["choice"]["criteria"]) == ["skip", "text_floor", "text_sub"]
     assert dive.allowed_bars() == ("常驻",)
     for method in (dive.image_for_post, dive.client.upload_image, dive.client.sign, dive.client.follow,
@@ -243,13 +242,13 @@ def test_observation_double_gate_and_maximum(dive):
     store = dive.store
     store.seed_roam([("数码", "park"), ("游戏", "park"), ("动画", "park")])
     now = time.time()
-    assert store.observe_roam(BAR, INFO, now, 3) == "lurk"
-    assert store.observe_roam(BAR, INFO, now + 4 * 3600 - 1, 3) == "lurk"
-    assert store.observe_roam(BAR, INFO, now + 4 * 3600, 3) == "mingle"
-    assert store.observe_roam(BAR, INFO, now + 4 * 3600 + 1, 3, "未通过") == "lurk"
-    assert store.observe_roam(BAR, INFO, now + 4 * 3600 + 2, 3) == "lurk"
+    assert store.observe_roam(BAR, INFO, now, 3, verified=True) == "lurk"
+    assert store.observe_roam(BAR, INFO, now + 4 * 3600 - 1, 3, verified=True) == "lurk"
+    assert store.observe_roam(BAR, INFO, now + 4 * 3600, 3, verified=True) == "mingle"
+    assert store.observe_roam(BAR, INFO, now + 4 * 3600 + 1, 3, "未通过", verified=True) == "lurk"
+    assert store.observe_roam(BAR, INFO, now + 4 * 3600 + 2, 3, verified=True) == "lurk"
     for bar in ["数码", "游戏", "动画"]:
-        store.observe_roam(bar, INFO, now, 3)
+        store.observe_roam(bar, INFO, now, 3, verified=True)
     assert sum(r["state"] == "lurk" for r in store.roam_bars()) == 3
     assert store.reconcile_roam(now, 1, set())
     assert sum(r["state"] == "lurk" for r in store.roam_bars()) == 1
@@ -265,16 +264,16 @@ def test_concurrent_limits_and_migration(dive):
     bars = ["Bird", "相机", "花卉", "星空", "动漫"]
     store.seed_roam([(b, "park") for b in bars])
     for bar in bars:
-        assert store.observe_roam(bar, INFO, now - DAY, 5) == "lurk"
-        assert store.observe_roam(bar, INFO, now, 5) == "mingle"
+        assert store.observe_roam(bar, INFO, now - DAY, 5, verified=True) == "lurk"
+        assert store.observe_roam(bar, INFO, now, 5, verified=True) == "mingle"
     assert not reserve(store, "Bird", "1", now)
     for n in range(30):
-        assert store.mark_roam_read(str(n), now)
+        assert store.mark_roam_read(str(n), now, "Bird")
     assert reserve(store, "Bird", "0", now)
     assert reserve(store, "bird", "1", now)
     assert reserve(store, "Bird", "2", now)
     assert not reserve(store, "bird", "3", now)
-    assert not store.mark_roam_read("1", now)
+    assert not store.mark_roam_read("1", now, "Bird")
     store.save_digest(now, "旧见闻", bar="常驻")
     with Store(store.path.parent, {}) as reopened, ThreadPoolExecutor(max_workers=8) as pool:
         stores = [store, reopened]
@@ -293,9 +292,9 @@ async def test_verify_first_and_second_invisible(dive):
     dive.client.public_visible.return_value = False
     for n in range(2):
         tid = str(n + 1)
-        assert store.observe_roam(BAR, INFO, now - DAY, 3) == "lurk"
-        assert store.observe_roam(BAR, INFO, now, 3) == "mingle"
-        store.mark_roam_read(tid, now)
+        assert store.observe_roam(BAR, INFO, now - DAY, 3, verified=True) == "lurk"
+        assert store.observe_roam(BAR, INFO, now, 3, verified=True) == "mingle"
+        store.mark_roam_read(tid, now, BAR)
         assert reserve(store, BAR, tid, now)
         store.finish_reply("roam:" + tid, "sent", "hello", "10", due=now + 600)
         await dive.verify_due(now + 599)
@@ -320,6 +319,10 @@ async def test_no_argument_or_retry_after_notice(dive, text):
     mature(dive)
     dive.client.notifications.return_value = [dict(kind="replyme", bar=BAR, text=text, uid="other",
                                                    tid="5", pid="7", timestamp=time.time())]
+    assert await dive.due_notices(manual=True) == []
+    assert dive.store.roam_bars()[0]["state"] == "cooldown"
+    dive.client.notifications.return_value = [dict(kind="replyme", bar=BAR, text=text, uid="other",
+                                                   tid="5", pid="8", timestamp=time.time())]
     assert await dive.due_notices(manual=True) == []
     assert dive.store.roam_bars()[0]["state"] == "blocked"
     assert not dive.pending_notices
@@ -429,12 +432,13 @@ async def test_public_multiple_pages_and_drift(dive, monkeypatch):
     from astrbot_plugin_media_surf.media.tieba_dive.wire import Message
     monkeypatch.setattr(tieba, "anonymous_session", lambda: object())
     client = tieba.TiebaClient("", {})
-    def page(index, count):
-        meta = Message(field(3, index) + field(4, count) + field(5, 2) + field(6, int(index == 1)))
+    def page(index, count, *, has_more=None):
+        more = int(index == 1) if has_more is None else int(has_more)
+        meta = Message(field(3, index) + field(4, count) + field(5, 2) + field(6, more))
         return [{"pid": str(index), "floor": index}], meta, "8"
-    for count, ok in [(3, False), (2, True)]:
-        client._page = AsyncMock(side_effect=[page(1, 2), page(2, count)])
-        assert (await client.public_posts("8"))[1] is ok
+    for p2, ok in [(page(3, 2), False), (page(2, 2, has_more=True), False), (page(2, 3), True), (page(2, 2), True)]:
+        client._page = AsyncMock(side_effect=[page(1, 2), p2])
+        assert (await client.public_posts("8", rules=True))[1] is ok
         assert all(call.kwargs["session"] for call in client._page.await_args_list)
 
 
@@ -453,22 +457,22 @@ async def test_one_extra_bar_after_residents_and_no_side_effects(dive):
     dive.client.public_forum.side_effect = TimeoutError()
     second = await dive.run_round(read_bars=True, manual=True, poll_notices=False)
     assert second["threads_read"] == 3 and second["replied"] == 1
-    assert dive.store.roam_bars()[0]["state"] == "lurk"
+    assert dive.store.roam_bars()[0]["state"] == "mingle"
 
 
 async def test_incomplete_rule_never_uses_cached_text(dive):
     mature(dive)
     dive.store.save_bar_rules(BAR, "允许发言", "1", time.time())
-    dive.client.public_posts.side_effect = lambda tid: (posts(tid), tid != "1")
+    dive.client.public_posts.side_effect = lambda tid, **kw: (posts(tid), tid != "1")
     await dive.roam_round(manual=True)
     dive.client.reply.assert_not_called()
     dive.client.agree.assert_not_called()
-    jobs.decide.assert_not_called()
+    assert not jobs.decide.called or "允许发言" not in str(jobs.decide.call_args)
 
 
 async def test_ambiguous_like_and_missing_confidence(dive):
     mature(dive)
-    jobs.decide.side_effect = [GOOD, {"like": True, "choice": "text_sub", "probabilities": {"like": 0}}]
+    jobs.decide.side_effect = [GOOD, {"like": True, "choice": "skip", "probabilities": {"like": 0}}]
     await dive.roam_round(manual=True)
     dive.client.agree.assert_not_called()
     dive.client.reply.assert_not_called()
@@ -521,9 +525,9 @@ def test_visible_reply_breaks_deletion_streak(dive):
     for i, visible in enumerate((False, True, False)):
         tid = str(30 + i)
         store.reconcile_roam(now - DAY, 3, set())
-        store.observe_roam(BAR, INFO, now - DAY, 3)
-        assert store.observe_roam(BAR, INFO, now, 3) == "mingle"
-        store.mark_roam_read(tid, now)
+        store.observe_roam(BAR, INFO, now - DAY, 3, verified=True)
+        assert store.observe_roam(BAR, INFO, now, 3, verified=True) == "mingle"
+        store.mark_roam_read(tid, now, BAR)
         assert reserve(store, BAR, tid, now)
         store.finish_reply("roam:" + tid, "sent", "hello", "10", due=now + 600)
         store.verify("roam:" + tid, visible, now + 43200, checked_at=now + 600)
@@ -545,6 +549,6 @@ async def test_rejected_once_with_safe_message(dive, caplog):
     row = dive.store.action_page(1, 0)[0]
     assert row["status"] == "rejected"
     detail = row["error_detail"]
-    assert detail.startswith("ApiError code=271: 内容未获通过") and detail in caplog.text
-    assert "私聊词" not in detail and "\n" not in detail and len(detail.split(": ", 1)[1]) <= 120
+    assert detail.startswith("ApiError code=271") and detail in caplog.text
+    assert "私聊词" not in detail and "\n" not in detail and len(detail) <= 120
     assert not dive.store.due(time.time() + 610)

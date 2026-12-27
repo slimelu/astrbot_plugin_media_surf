@@ -7,7 +7,7 @@ from inspect import isawaitable
 from dataclasses import dataclass, fields
 from typing import Any
 
-from .constants import ACCESS_MODES, QUALITY_TO_KBPS
+from .constants import ACCESS_MODES
 
 
 # Settings editable in the dashboard use the same validation bounds on reload.
@@ -24,7 +24,7 @@ _INT_BOUNDS = {"video_ack_delay_ms": (100, 60000),
                "video_chat_wait_ms": (1, 120000), "video_chat_quiet_ms": (1, 600000),
                "native_video_max_sec": (0, float("inf")), "native_video_max_mb": (1, 512),
                "native_video_max_output_tokens": (0, float("inf")), **MEDIA_BOUNDS, "vision_max_images": (1, 12), "default_count": (1, 50)}
-_CHOICES = {"download_quality": QUALITY_TO_KBPS, "access_mode": ACCESS_MODES}
+_CHOICES = {"access_mode": ACCESS_MODES}
 
 
 def _coerce_bool(raw: Any, default: bool) -> bool:
@@ -122,12 +122,10 @@ class PluginConfig:
     recent_share_provider_id: str = ""
     debug_mode: bool = False
     processing_timeout: int = 90
-    download_quality: str = "fast"
     auto_read_video_links: bool = True
     enable_xiaohongshu_read: bool = True
     discussion_allow_audio_asr: bool = True
     enable_video_visual_understanding: bool = True
-    subtitle_langs: tuple[str, ...] = ("zh-Hans", "zh", "zh-CN", "ai-zh", "en", "en-US")
     access_mode: str = "blacklist"
     group_list: tuple[str, ...] = ()
     allowed_groups: tuple[str, ...] = ()
@@ -150,7 +148,7 @@ class PluginConfig:
     enable_generic_web_video: bool = True
     enable_native_video_api: bool = False
     native_video_source_id: str = "openai-responses"
-    native_video_model: str = "gpt-6.3-astra"
+    native_video_model: str = ""
     native_video_daily_limit: int = 20
     native_video_max_sec: int = 0
     native_video_max_mb: int = 512

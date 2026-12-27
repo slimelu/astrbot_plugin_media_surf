@@ -206,6 +206,33 @@ def _visible_gate(body):
     return ""
 
 
+_STATE_SCRIPT = re.compile(
+    r"window\.(?:__INITIAL_STATE__|__SETUP_SERVER_STATE__)\s*=\s*(\{.*?)</script\s*>",
+    re.S,
+)
+
+
+def _has_note_content(note):
+    return bool(_note_text(note.get("title")) or _note_text(note.get("desc")) or any(_gallery(note)))
+
+
+def _extract_note_row(state, note_id):
+    if not isinstance(state, dict):
+        return None, None, False
+    row = as_dict(as_dict(state.get("note")).get("noteDetailMap")).get(note_id)
+    if isinstance(row, dict) and isinstance(row.get("note"), dict):
+        return row["note"], row.get("comments"), False
+    for container in (
+        as_dict(as_dict(state.get("noteData")).get("data")),
+        as_dict(state.get("LAUNCHER_SSR_STORE_PAGE_DATA")),
+    ):
+        cand = container.get("noteData")
+        if isinstance(cand, dict) and cand:
+            thread = as_dict(container.get("commentData")).get("comments")
+            return cand, thread, True
+    return None, None, False
+
+
 def _page_reason(status, headers, body):
     location = headers.get("Location") or headers.get("location") or ""
     path = location.split("?")[0].lower()
@@ -340,6 +367,15 @@ class XhsSource:
             )
         return retained
 
+    def _auth_credentials(self, rows=None):
+        header = self._cookie_header("https://www.xiaohongshu.com/explore", rows=rows)
+        pairs = []
+        for part in header.split("; "):
+            name, sep, value = part.partition("=")
+            if sep and value and name in ("web_session", "a1"):
+                pairs.append((name, value))
+        return tuple(pairs)
+
     def logged_in(self, rows=None):
         header = self._cookie_header("https://www.xiaohongshu.com/explore", rows=rows)
         names = {part.partition("=")[0] for part in header.split("; ") if part.partition("=")[2]}
@@ -361,9 +397,17 @@ class XhsSource:
             temporary = self.cookie_path.with_suffix(".tmp")
             temporary.write_bytes(payload)
             os.replace(temporary, self.cookie_path)
-        if self._cookies != retained:
-            self.comments.cache.clear()
+        old_cookies = self._cookies
+        auth_changed = self._auth_credentials(retained) != self._auth_credentials(old_cookies)
         self._cookies, self._qr_saved = retained, qr
+        if old_cookies != retained or qr:
+            self.comments.cache.clear()
+        captcha_active = (
+            self.comments.cooldown[1] == "captcha_blocked"
+            and self.comments.cooldown[0] > time.monotonic()
+        )
+        if qr or (self.logged_in(retained) and auth_changed and not captcha_active):
+            self.comments.clear_cooldown()
 
     def _cookie_header(self, url: str, *, rows=None) -> str:
         """Build credentials only for the exact HTTPS Xiaohongshu destination."""
@@ -473,16 +517,18 @@ class XhsSource:
             break
         return "unavailable", []
 
-    async def read(self, url: str, *, umo: str = "") -> dict:
+    async def read(self, url: str, *, umo: str = "", allow_auth: bool | None = None) -> dict:
         """Read one exact note; descriptions never count as a video transcript."""
         diag = {}
+        owner_private = is_owner_private(umo, self.get_config())
+        can_auth = owner_private if allow_auth is None else (bool(allow_auth) and owner_private)
         try:
-            return await self._read(html.unescape(str(url).strip()), umo, diag)
+            return await self._read(html.unescape(str(url).strip()), umo, diag, allow_auth=can_auth)
         except Exception as exc:
             log_xhs_failure(diag.pop("url", url), exc, **diag)
             raise
 
-    async def _read(self, current, umo, diag):
+    async def _read(self, current, umo, diag, *, allow_auth: bool = False):
         diag["url"] = current
         for _ in range(4):
             try:
@@ -508,12 +554,14 @@ class XhsSource:
                 raise XhsSourceError("unsupported_note_url") from None
             if parsed.hostname in _SHORT_HOSTS:
                 diag.update(status=None, reason="read_failed")
+                req_epoch = self.comments.epoch
                 status, headers, _body = await self._fetch(current)
                 diag["status"] = status
                 location = headers.get("Location") or headers.get("location")
                 reason = _page_reason(status, headers, _body)
                 if reason in {"redirect_login", "captcha_or_risk"}:
-                    self.comments.block("login_required" if reason == "redirect_login" else "captcha_blocked")
+                    if reason == "captcha_or_risk":
+                        self.comments.block("captcha_blocked", epoch=req_epoch)
                     raise XhsSourceError(reason)
                 if status not in {301, 302, 303, 307, 308} or not location:
                     if status >= 400 or reason == "captcha_or_risk":
@@ -530,8 +578,15 @@ class XhsSource:
         else:
             raise XhsSourceError("too_many_note_redirects")
         note = None
+        thread = None
+        is_mobile = False
+        chosen_state = None
+        gate = ""
+        req_epoch = self.comments.epoch
         used_login = False
-        for authenticated in (False, True):
+        saw_empty_note = False
+        saw_identity_mismatch = False
+        for authenticated in ((False, True) if allow_auth else (False,)):
             cookie = ""
             if authenticated:
                 await self.refresh_cookies()
@@ -539,55 +594,97 @@ class XhsSource:
                 if not cookie:
                     break
             diag.update(authenticated=bool(cookie), status=None, found=False, reason="read_failed")
+            req_epoch = self.comments.epoch
             status, headers, body = await self._fetch(current, cookie=cookie)
             diag["status"] = status
             gate = _visible_gate(body)
             if gate:
-                self.comments.block(gate)
+                if gate == "captcha_blocked" or authenticated:
+                    self.comments.block(gate, epoch=req_epoch)
                 diag["reason"] = "redirect_login" if gate == "login_required" else "captcha_or_risk"
                 if status != 200:
-                    break
+                    if gate == "captcha_blocked" or authenticated:
+                        break
+                    continue
             if status != 200:
                 reason = diag["reason"] = _page_reason(status, headers, body)
-                if reason in {"captcha_or_risk", "redirect_login"} or status in (401, 404, 410):
-                    if status not in (404, 410):
-                        self.comments.block("captcha_blocked" if reason == "captcha_or_risk" else "login_required")
+                if reason == "captcha_or_risk":
+                    self.comments.block("captcha_blocked", epoch=req_epoch)
                     break
+                if status in (404, 410):
+                    break
+                if reason == "redirect_login" or status == 401:
+                    if authenticated:
+                        self.comments.block("login_required", epoch=req_epoch)
+                        break
+                    continue
                 continue
-            state_match = re.search(
-                r"window\.__INITIAL_STATE__\s*=\s*(\{.*?)</script\s*>",
-                body,
-                re.S,
-            )
-            if state_match is None:
+            state_matches = list(_STATE_SCRIPT.finditer(body))
+            if not state_matches:
                 if gate:
-                    break
+                    if gate == "captcha_blocked" or authenticated:
+                        break
+                    continue
                 diag["reason"] = _page_reason(status, headers, body)
                 if diag["reason"] == "captcha_or_risk":
-                    self.comments.block("captcha_blocked")
+                    self.comments.block("captcha_blocked", epoch=req_epoch)
                     break
                 continue
-            try:
-                state = _decode_initial_state(state_match[1])
+            found_valid = False
+            saw_invalid = False
+            round_empty = False
+            round_mismatch = False
+            for state_match in state_matches:
+                try:
+                    state = _decode_initial_state(state_match[1])
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    saw_invalid = True
+                    continue
                 diag["found"] = True
-                row = state.get("note", {}).get("noteDetailMap", {}).get(note_id, {})
-                candidate = row.get("note") if isinstance(row, dict) else None
-            except (ValueError, TypeError, AttributeError, RecursionError):
-                if gate:
-                    break
-                diag["reason"] = "invalid_state"
-                continue
-            if gate and not isinstance(candidate, dict):
-                break
-            diag["reason"] = "note_not_found"
-            if isinstance(candidate, dict):
-                diag["reason"] = "read_failed"
-                if str(candidate.get("noteId") or "").lower() != note_id:
-                    raise XhsSourceError("note_identity_mismatch")
+                candidate, candidate_thread, candidate_mobile = _extract_note_row(state, note_id)
+                if not isinstance(candidate, dict):
+                    continue
+                cand_id = str(candidate.get("noteId") or "").lower()
+                if cand_id and cand_id != note_id:
+                    round_mismatch = True
+                    continue
+                if not _has_note_content(candidate):
+                    round_empty = True
+                    continue
+                if cand_id != note_id:
+                    round_mismatch = True
+                    continue
                 note = candidate
+                thread = candidate_thread
+                is_mobile = candidate_mobile
+                chosen_state = state
                 used_login = authenticated
+                found_valid = True
                 break
+            if found_valid:
+                diag["reason"] = "read_failed"
+                break
+            if round_empty:
+                saw_empty_note = True
+            if round_mismatch:
+                saw_identity_mismatch = True
+            if gate:
+                if gate == "captcha_blocked" or authenticated:
+                    break
+                continue
+            if not diag["found"] and saw_invalid:
+                diag["reason"] = "invalid_state"
+            elif round_mismatch:
+                diag["reason"] = "note_identity_mismatch"
+            elif round_empty:
+                diag["reason"] = "empty_note_content"
+            else:
+                diag["reason"] = "note_not_found"
         if note is None:
+            if saw_identity_mismatch and not gate:
+                raise XhsSourceError("note_identity_mismatch")
+            if saw_empty_note and not gate:
+                raise XhsSourceError("empty_note_content")
             raise XhsSourceError("note_login_or_access_required")
         if any(
             note.get(key) for key in ("private", "isPrivate", "is_private", "deleted", "isDeleted")
@@ -601,11 +698,14 @@ class XhsSource:
         if not isinstance(user, dict):
             user = {}
         author = _note_text(user.get("nickname") or user.get("nickName") or user.get("name"))[:120]
-        if not gate and authenticated and as_dict(state.get("user")).get("loggedIn") is False:
+        if not gate and used_login and as_dict((chosen_state or {}).get("user")).get("loggedIn") is False:
             gate = "login_required"
-            self.comments.block(gate)
-        thread = row.get("comments")
-        initial = comments(thread.get("list") if isinstance(thread, dict) else thread, user.get("userId"))
+            self.comments.block(gate, epoch=req_epoch)
+        initial = comments(
+            thread.get("list") if isinstance(thread, dict) else thread,
+            user.get("userId"),
+            mobile_note=note_id if is_mobile else "",
+        )
         result = {
             "platform": "xiaohongshu",
             "interactions": interactions(note),
@@ -624,6 +724,7 @@ class XhsSource:
             "images": images[:_IMAGE_LIMIT],
             "gallery_urls": images,
             "used_login": used_login,
+            "authenticated": used_login,
             "public_video": not used_login,
         }
         media = {}

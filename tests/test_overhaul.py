@@ -22,7 +22,7 @@ from astrbot_plugin_media_surf.media.core.config import PluginConfig
 from astrbot_plugin_media_surf.media.discussion_cache import DiscussionCache
 from astrbot_plugin_media_surf.media.tools import registry
 
-CFG = PluginConfig(enable_native_video_api=True, owner_qq_umo="demo:FriendMessage:owner")
+CFG = PluginConfig(enable_native_video_api=True, owner_qq_umo="demo:FriendMessage:owner", native_video_model="test-vision-model")
 ROOM = "demo:GroupMessage:room"
 SCOPE = ROOM + "\nturn"
 
@@ -619,7 +619,10 @@ async def test_json_native_followup(service, monkeypatch, case):
         assert d.recent.take(ev, cid="turn") is None
     else:
         read.assert_not_awaited()
-        assert not native.requested(ev, CFG)
+        if case != "expired":
+            assert not native.requested(ev, CFG)
+        else:
+            assert getattr(ev, "_native_card_target", None) is None
 
 
 @pytest.mark.parametrize("mode", ["success", "subtitle", "audio", "untimed", "preview", "both_failed"])

@@ -91,6 +91,15 @@ def parse_html(body, url):
     return record
 
 
+def _is_risk_block(exc) -> bool:
+    if isinstance(exc, http.Blocked):
+        return True
+    if isinstance(exc, ValueError):
+        msg = str(exc).lower()
+        return any(token in msg for token in ("verification", "captcha", "verify", "risk", "blocked", "验证", "滑块", "风控"))
+    return False
+
+
 async def read(value, *, reader=None):
     start = target(value)
     work = None
@@ -106,21 +115,28 @@ async def read(value, *, reader=None):
 
     unavailable = dict(platform="douyin", basis="unavailable", url=start or "",
                        text="暂时无法读取抖音作品", douyin_video=False)
-    if not start or (reader and not reader.active):
+    if not start:
         return unavailable
+    if reader and not reader.active:
+        reader = None
     record = None
+    risk_blocked = False
     try:
         _, body = await http.page(start, validate)
-        if not work:
-            raise ValueError("unresolved short link")
-        record = parse_html(body, work)
+        if http._WALL.search(body):
+            risk_blocked = True
+        else:
+            if not work:
+                raise ValueError("unresolved short link")
+            record = parse_html(body, work)
     except http.ERRORS as exc:
-        if reader and (isinstance(exc, http.Blocked) or str(exc) == "verification required"):
-            await reader.stop_once()
-            return unavailable
+        if _is_risk_block(exc):
+            risk_blocked = True
     work = work or start
     match = base._PATH.fullmatch(urlsplit(work).path)
     unavailable.update(url=work, douyin_video=bool(match and match[1] == "video"))
+    if risk_blocked:
+        return unavailable
     if reader and match and match[1] == "video":
         from .douyin_surf.client import clean_cdn
         if record:

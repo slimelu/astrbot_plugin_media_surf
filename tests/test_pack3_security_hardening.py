@@ -119,9 +119,11 @@ class Brief(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(archive["items"][0]["url"], public)
             self.assertEqual(archive["sections"][0]["items"][0]["url"], public)
             service._window = lambda: "morning"
+            first_key = next(iter(added))
+            added[first_key]["score"] = 9
             with patch.object(hot_topics, "article_text", AsyncMock(return_value="正文")) as fetch, \
-                    patch.object(hot_topics, "chat_with_fallback", AsyncMock(return_value="分享内容")):
-                await service._share("morning", [], added, {"candidate_id": next(iter(added))}, [])
+                    patch.object(hot_topics, "_hot_chat", AsyncMock(return_value="分享内容")):
+                await service._share("morning", [], added, {"candidate_id": first_key}, [])
                 detail = json.loads(await service.tool(1))
             self.assertEqual([call.args[0] for call in fetch.await_args_list], [raw, raw])
             self.assertEqual(gate.preview.await_args.kwargs["url"], public)
@@ -171,10 +173,11 @@ class PrivateMessages(unittest.IsolatedAsyncioTestCase):
                   inbox_baseline=lambda _: 0, day_start=lambda: 0, safe_read=safe_read,
                   settings=dict(enabled=True, pm_enabled=True, pm_block_links=True, blocked_uids=[],
                                 pm_peer_daily_limit=2, pm_daily_limit=2),
-                  db=NS(action_count=lambda *_: 0, action_exists=lambda _: False, set=stored.__setitem__),
+                  db=NS(action_count=lambda *_: 0, action_exists=lambda _: False, add_action=Mock(), set=stored.__setitem__),
                   api=NS(read=AsyncMock(side_effect=[{"session_list": [{"talker_id": 2}]}, {"messages": rows}])),
                   recall=Mock(return_value=[]), ask=AsyncMock(return_value="这篇笔记很有意思"), write_action=record)
-        await inbox.poll_private(surf)
+        with patch.object(inbox, "_worth_reply", AsyncMock(return_value=True)):
+            await inbox.poll_private(surf)
         prompt = surf.ask.await_args.args[0]
         self.assertIn("昨日笔记", prompt)
         self.assertIn("前天笔记", prompt)
@@ -242,7 +245,7 @@ class Dashboard(unittest.IsolatedAsyncioTestCase):
         foreground = AsyncMock(return_value=NS(status_code=200))
         ui = webui.WebUI(plugin, foreground=foreground)
         ui.register()
-        self.assertEqual(len(registered), 59)
+        self.assertEqual(len(registered), 69)
         self.assertEqual({method for path, method, _ in ui.routes if path == "tieba/roam"}, {"GET", "POST"})
         with patch.object(webui, "error_response", lambda message, status_code: NS(status_code=status_code)), \
                 patch.object(webui, "request", NS()) as request:

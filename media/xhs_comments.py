@@ -212,70 +212,108 @@ class CommentReader:
         self.cache = {}
         self.lock = asyncio.Semaphore(1)
         self.cooldown = (0, "")
+        self.epoch = 0
 
-    def block(self, reason):
+    def clear_cooldown(self):
+        self.epoch += 1
+        self.cooldown = (0, "")
+        self.cache.clear()
+
+    def block(self, reason, *, epoch=None):
+        if epoch is not None and epoch != self.epoch:
+            return
         if self.cooldown[1] == "captcha_blocked" and self.cooldown[0] > time.monotonic():
             return
         self.cache.clear()
         self.cooldown = time.monotonic() + 600, reason
 
-    def _cached(self, note_id, source):
+    def _cached(self, note_id, source, *, allow_auth=False):
         now = time.monotonic()
-        expiry, result, needs_login = self.cache.get(note_id, (0, None, False))
+        if allow_auth:
+            auth_key = (note_id, True)
+            expiry, result, _ = self.cache.get(auth_key, (0, None, True))
+            if expiry > now:
+                if not source.logged_in():
+                    self.cache.pop(auth_key, None)
+                else:
+                    return result, True
+            elif auth_key in self.cache:
+                self.cache.pop(auth_key, None)
+        anon_key = (note_id, False)
+        expiry, result, _ = self.cache.get(anon_key, (0, None, False))
         if expiry > now:
-            if needs_login and not source.logged_in():
-                self.cache.pop(note_id, None)
-            else:
-                return result
+            if not (allow_auth and source.logged_in() and self.cooldown[0] <= now) or result[0] in ("ok", "empty"):
+                return result, False
+        elif anon_key in self.cache:
+            self.cache.pop(anon_key, None)
         if self.cooldown[0] > now and self.cooldown[1] == "captcha_blocked":
-            return self.cooldown[1], []
+            return (self.cooldown[1], []), False
 
-    def _save(self, note_id, result, *, needs_login=True):
+    def _save(self, note_id, result, *, needs_login=True, epoch=None):
+        if epoch is not None and epoch != self.epoch:
+            return result
         ttl = 900 if result[0] in ("ok", "preview", "empty") else 60
-        self.cache.pop(note_id, None)
-        self.cache[note_id] = time.monotonic() + ttl, result, needs_login
+        cache_key = (note_id, bool(needs_login))
+        self.cache.pop(cache_key, None)
+        self.cache[cache_key] = time.monotonic() + ttl, result, bool(needs_login)
         if len(self.cache) > 64:
             self.cache.pop(next(iter(self.cache)))
         return result
 
-    async def read(self, note_id, url, source, *, initial=None, budget=10, authenticated=False):
+    async def read(self, note_id, url, source, *, initial=None, budget=10, authenticated=False, allow_auth=False):
+        can_auth = bool(allow_auth)
         if not url:
-            return "no_link", []
+            return "no_link", [], False
         if initial:
-            return self._save(note_id, ("ok", initial), needs_login=authenticated)
-        if cached := self._cached(note_id, source):
-            return cached
+            if authenticated and not can_auth:
+                initial = None
+            else:
+                saved = self._save(note_id, ("ok", initial), needs_login=bool(authenticated))
+                return saved[0], saved[1], bool(authenticated)
+        if cached := self._cached(note_id, source, allow_auth=can_auth):
+            (status, rows), used_auth = cached
+            return status, rows, used_auth
         if budget < 1:
-            return "timeout", []
+            return "timeout", [], False
         acquired = False
+        epoch = self.epoch
         try:
             async with asyncio.timeout(min(10, budget)):
                 async with self.lock:
                     acquired = True
-                    if cached := self._cached(note_id, source):
-                        return cached
-                    if source.logged_in() and self.cooldown[0] <= time.monotonic():
+                    epoch = self.epoch
+                    if cached := self._cached(note_id, source, allow_auth=can_auth):
+                        (status, rows), used_auth = cached
+                        return status, rows, used_auth
+                    if can_auth and source.logged_in() and self.cooldown[0] <= time.monotonic():
                         current = source._cookies
                         cookies = [dict(c, secure=True) for c in source._validated(current)]
                         result = await _worker(url, cookies)
-                        if result[0] == "captcha_blocked":
-                            self.block(result[0])
-                            return result
-                        if result[0] == "login_required":
-                            self.block(result[0])
-                        elif current == source._cookies and source.logged_in() and result[0] != "unavailable":
-                            return self._save(note_id, result)
+                        if epoch == self.epoch:
+                            if result[0] == "captcha_blocked":
+                                self.block(result[0], epoch=epoch)
+                                return result[0], result[1], False
+                            if result[0] == "login_required":
+                                self.block(result[0], epoch=epoch)
+                            elif current == source._cookies and source.logged_in() and result[0] != "unavailable":
+                                saved = self._save(note_id, result, needs_login=True, epoch=epoch)
+                                return saved[0], saved[1], True
+                        elif result[0] != "login_required":
+                            return result[0], result[1], result[0] in ("ok", "preview", "empty")
                     if self.cooldown[0] > time.monotonic() and self.cooldown[1] == "captcha_blocked":
-                        return "captcha_blocked", []
+                        return "captcha_blocked", [], False
                     result = await source.mobile_comments(url)
                     if result[0] == "captcha_blocked":
-                        self.block(result[0])
-                        return result
-                    return self._save(note_id, result, needs_login=False)
+                        self.block(result[0], epoch=epoch)
+                        return result[0], result[1], False
+                    saved = self._save(note_id, result, needs_login=False, epoch=epoch)
+                    return saved[0], saved[1], False
         except TimeoutError:
-            return self._save(note_id, ("timeout", []), needs_login=False) if acquired else ("busy", [])
+            res = self._save(note_id, ("timeout", []), needs_login=False, epoch=epoch) if acquired else ("busy", [])
+            return res[0], res[1], False
         except Exception:
-            return self._save(note_id, ("unavailable", []), needs_login=False)
+            res = self._save(note_id, ("unavailable", []), needs_login=False, epoch=epoch)
+            return res[0], res[1], False
 
 
 if __name__ == "__main__":

@@ -113,9 +113,16 @@ async def fetch_images(urls):
         return [result for result in await asyncio.gather(*(fetch(session, url) for url in allowed)) if result]
 
 
-def _companion_runtime():
-    directory = os.getenv("MEDIA_SURF_COMPANION_RUNTIME")
-    return Path(directory) if directory and Path(directory).is_absolute() else None
+def _companion_runtime(data_dir):
+    if env_dir := os.getenv("MEDIA_SURF_COMPANION_RUNTIME_DIR", "").strip():
+        return Path(env_dir)
+    base = Path(data_dir) / 'plugin_data' / 'astrbot_plugin_private_companion'
+    if base.is_dir():
+        for pattern in ('*/installations/main/runtime', '*/installations/*/runtime'):
+            found = next((p for p in sorted(base.glob(pattern)) if p.is_dir()), None)
+            if found is not None:
+                return found
+    return None
 
 
 def _reference_image(raw):
@@ -133,7 +140,7 @@ def _reference_image(raw):
 def avatar_reference(data_dir, role=""):
     if not role:
         return ""
-    runtime = _companion_runtime()
+    runtime = _companion_runtime(data_dir)
     if runtime is None:
         return ""
     try:
@@ -185,7 +192,7 @@ def avatar_reference(data_dir, role=""):
 
 
 async def _draw_companion(data_dir, prompt, images, *, meme, include_self):
-    runtime = _companion_runtime()
+    runtime = _companion_runtime(data_dir)
     if runtime is None:
         return None
     path = runtime / 'extensions/image/config.json'

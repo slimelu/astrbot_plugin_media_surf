@@ -252,7 +252,7 @@ def note(event):
     except Exception:
         return ""
     if isinstance(text, str) and text:
-        return f'[你刚才先随口回了一句："{text}"，现在看完/查完自然接着聊，不要重复这句话，如果之前对标题的猜想和实际内容有出入大方改口]'
+        return f'[接着你前面那句“{text}”聊，看完或查完就直接说具体内容或回答对方的问题，不要重复这句话，也别用套话开场。如果之前根据标题猜错了，就大方改口。]'
     return ""
 
 

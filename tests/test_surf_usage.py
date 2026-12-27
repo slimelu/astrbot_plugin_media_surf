@@ -62,9 +62,12 @@ def gateway(tmp_path, monkeypatch):
     return SimpleNamespace(get_provider_by_id=select, get_using_provider=lambda: provider), create
 
 
-def assert_surf_request(request, effort):
+def assert_surf_request(request, effort, *, service_tier="default", codex_lane="surf"):
     assert request["model"] == "fixture-model"
-    assert request["extra_body"] == {"service_tier": "ultrafast", "reasoning_effort": effort}
+    expected = {"service_tier": service_tier, "reasoning_effort": effort}
+    if codex_lane is not None:
+        expected["codex_lane"] = codex_lane
+    assert request["extra_body"] == expected
 
 
 @pytest.mark.parametrize("purpose", ["BILI_SEARCH", "BILI_PREFILTER", "BILI_WATCH"])
@@ -113,7 +116,7 @@ def test_tieba_vision_uses_configured_slot_and_keeps_existing_ledger(gateway, tm
     dive = SimpleNamespace(context=context, store=store,
                            config={"PROVIDER_ID": "local-slot", "REASONING_EFFORT": "low"})
     assert asyncio.run(jobs.Dive.model(dive, "prompt", "system", "RECALL_VISION", image_urls=["source"])) == "ok"
-    assert_surf_request(create.call_args.kwargs, "high")
+    assert_surf_request(create.call_args.kwargs, "low", service_tier="priority", codex_lane=None)
     assert create.call_args.kwargs["messages"][1]["content"][1]["image_url"]["url"] == IMAGE
     old, new = read_ledger(tmp_path)
     assert old == previous
@@ -131,13 +134,14 @@ def test_bili_storyboard_uses_surf_route(gateway, tmp_path, monkeypatch):
                                            allow_audio=False, allow_visual=True, probe=None, peaks=(),
                                            frame_limit=4, surf=True))
     assert result["text"] == "ok"
-    assert_surf_request(create.call_args.kwargs, "medium")
-    assert read_ledger(tmp_path)[0]["purpose"] == "BILI_STORYBOARD"
+    assert_surf_request(create.call_args.kwargs, "low", service_tier="priority", codex_lane=None)
+    assert read_ledger(tmp_path)[0]["purpose"] == "MEDIA_STORYBOARD"
 
 
 def test_host_provider_preserves_cached_and_reasoning_once(gateway, tmp_path):
     context, create = gateway
     provider = context.get_provider_by_id("local-slot")
+    provider.client = None
     provider.text_chat.side_effect = None
     provider.text_chat.return_value = SimpleNamespace(
         completion_text="description",

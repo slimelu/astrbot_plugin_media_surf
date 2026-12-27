@@ -220,7 +220,7 @@ class RuntimeReliability(unittest.IsolatedAsyncioTestCase):
                 db.rollback()
             self.assertTrue(await first)
             self.assertFalse(await store.run_write(claim))
-            self.assertTrue(store.has_claimed("thread", "queued"))
+            self.assertTrue(store.has_claimed("thread", "queued", now=1))
 
     def test_douyin_descriptions_are_not_api_challenges(self):
         client.check_json({"status_code": 0, "data": [{"aweme_info": {
@@ -249,7 +249,7 @@ class RuntimeReliability(unittest.IsolatedAsyncioTestCase):
         surf.watch = AsyncMock(side_effect=[favorite, TimeoutError(), dict(favorite, score=9)])
         surf.share = AsyncMock()
         now = datetime(2026, 1, 1, 12)
-        with patch.object(service, "schedule_times", return_value=[now]), self.assertLogs(service.logger.name):
+        with patch.object(service, "schedule_times", return_value=[now]), self.assertLogs(service.log.name):
             await surf.tick(now)
         history = json.loads(surf.file.read_text("utf8"))["history"]
         self.assertEqual([item["id"] for item in history], ["10001", "10003"])
@@ -260,7 +260,7 @@ class RuntimeReliability(unittest.IsolatedAsyncioTestCase):
         scope = SimpleNamespace(platform="wechat", native_scope_id="demo")
         route = SimpleNamespace(scope=scope, key="room")
         session = SimpleNamespace(runtime=SimpleNamespace(database_path=self.root / "history.db"))
-        gate = share_gate.ShareGate(SimpleNamespace(), self.root, lambda: ("", wechat))
+        gate = share_gate.ShareGate(SimpleNamespace(), self.root, lambda: ("", wechat), {"route_mode": "wechat_only"})
         self.addAsyncCleanup(gate.close)
         with (
             patch.object(share_gate, "mobile_target_context", AsyncMock(return_value=(session, None, route))),

@@ -128,7 +128,7 @@
     video_visual_provider_id: "",
     vision_provider_id: "",
     video_stt_provider_id: "",
-    enable_bcut: true,
+    enable_bcut: false,
     short_video_threshold_sec: 60,
     storyboard_timeout_sec: 60,
     processing_timeout: 90,
@@ -141,7 +141,7 @@
     enabled: false,
     provider_id: "",
     enable_decision_model: true,
-    decision_model: "gemini-decision-2",
+    decision_model: "",
     decision_provider_id: "",
     popular_max_candidates: 5,
     watch_provider_id: "",
@@ -263,6 +263,8 @@
 
     // Overview & Clock
     overview: null,
+    runtimePulse: null,
+    runtimePulseRequest: 0,
     douyin: null,
     selectedClockNodeId: "",
     clockTickTimer: null,
@@ -356,6 +358,13 @@
     mediaFeeds: [],
     mediaFilter: "all",
     cacheDeletingRef: "",
+
+    // Novel stage
+    novelStageRequest: 0,
+    novelDeleteArm: "",
+    novelDeleteTimer: null,
+    novelBusyKeys: new Set(),
+    novelEnabled: true,
 
     // Settings Drawer
     settingsOpen: false,
@@ -759,6 +768,7 @@
     $("stageDouyin").hidden = state.stage !== "douyin";
     $("stageMedia").hidden = state.stage !== "media";
     $("stageBrief").hidden = state.stage !== "brief";
+    if ($("stageNovel")) $("stageNovel").hidden = state.stage !== "novel";
 
     const ctx = $("topbarContext");
     const ov = state.overview || {};
@@ -828,9 +838,13 @@
         <button class="btn btn-ghost btn-sm ctx-secondary" type="button" data-open-settings="sharing">采集设置</button>
         <button class="btn btn-ghost btn-sm" type="button" data-top-act="brief-refresh">刷新简报</button>
       `;
+    } else if (state.stage === "novel") {
+      ctx.innerHTML = `
+        <button class="btn btn-ghost btn-sm" type="button" data-top-act="novel-refresh">刷新书架</button>
+      `;
     } else if (state.stage === "douyin") {
       const dy = state.douyin || ov.douyin;
-      const dyDot = dy?.available === false ? "is-danger" : dy?.breaker?.active ? "is-warn" : "is-douyin";
+      const dyDot = dy?.available === false ? "is-danger" : dy?.paused ? "is-warn" : "is-douyin";
       ctx.innerHTML = `
         <span class="status-pill">
           <span class="dot ${dyDot}"></span>
@@ -884,8 +898,18 @@
   }
 
   function switchStage(stage) {
-    if (!["overview", "bili", "tieba", "douyin", "media", "brief"].includes(stage)) return;
-    if (stage !== "overview") clearInterval(state.cooldownTimer);
+    if (!["overview", "bili", "tieba", "douyin", "media", "brief", "novel"].includes(stage)) return;
+    if (stage !== "overview") {
+      clearInterval(state.cooldownTimer);
+      state.cooldownTimer = null;
+    }
+    if (stage !== "tieba") {
+      clearInterval(state.tiebaBreakerTimer);
+      state.tiebaBreakerTimer = null;
+    }
+    if (stage !== "novel" && state.novelDeleteArm) {
+      disarmNovelDelete();
+    }
     state.stage = stage;
     document.documentElement.dataset.stage = stage;
     renderTopbar();
@@ -1573,6 +1597,253 @@
       state.cooldownTimer = setInterval(update, 1000);
     }
     update();
+  }
+
+  const CODEX_LANE_META = [
+    { key: "astra63_chat", label: "主聊快道" },
+    { key: "astra63_fast", label: "实时视觉" },
+    { key: "astra63", label: "慢池反思" },
+    { key: "astra63_surf", label: "冲浪慢车" },
+  ];
+  let lastCodexConfigured = false;
+
+  function renderRuntimePulse(data) {
+    const routeEl = $("ovRouteDCard");
+    const lanesEl = $("ovCodexLanesCard");
+    const quotaEl = $("ovCodexQuotaCard");
+    if (!routeEl || !lanesEl || !quotaEl) return;
+    [routeEl, lanesEl, quotaEl].forEach((el) => el.removeAttribute("aria-busy"));
+
+    // 1. 沉浸追片 & 冲浪配额卡片
+    const rd = data?.route_d || null;
+    const xhs = data?.xhs || null;
+    const novel = data?.novel || null;
+    if (!rd) {
+      routeEl.innerHTML = `
+        <div class="card-head">
+          <div class="ov-head-copy">
+            <h2 class="card-title ov-title-with-dot"><span class="ov-dot ov-dot-bili" aria-hidden="true"></span><span>沉浸追片 &amp; 冲浪配额</span></h2>
+            <p class="card-sub">B 站沉浸追片时段配额、小红书与小说书架</p>
+          </div>
+          <span class="pill pill-xs pill-muted">未采集</span>
+        </div>
+        <div class="empty-state is-compact">暂未读取到沉浸追片与冲浪配额数据</div>
+      `;
+    } else {
+      const used = Math.max(0, num(rd.today_used));
+      const released = Math.max(1, num(rd.released_limit, 66));
+      const daily = Math.max(1, num(rd.daily_limit, 200));
+      const remRel = Math.max(0, num(rd.remaining_released, Math.max(0, released - used)));
+      const pct = clamp(Math.round((used / released) * 100), 0, 100);
+      const fillTone = pct >= 95 ? "is-danger" : pct >= 80 ? "is-warn" : "is-bili";
+      const phases = Array.isArray(rd.phases) && rd.phases.length ? rd.phases : [
+        { phase: 1, label: "早段", limit: Math.max(1, Math.floor(daily / 3)) },
+        { phase: 2, label: "午段", limit: Math.max(1, Math.floor((daily * 2) / 3)) },
+        { phase: 3, label: "晚段", limit: daily },
+      ];
+      const xhsVal = !xhs || xhs.available === false
+        ? "未挂载"
+        : xhs.paused
+          ? "已暂停"
+          : !xhs.enabled
+            ? "已关闭"
+            : `${num(xhs.today)}/${num(xhs.daily_rounds, 3)}轮`;
+      const novelVal = !novel || novel.available === false
+        ? "未挂载"
+        : novel.enabled === false
+          ? "已关闭"
+          : `${num(novel.daily_chapters_used)}/${num(novel.daily_chapter_limit, 6)}章`;
+      const novelSub = !novel || novel.available === false || novel.enabled === false
+        ? "小说书架"
+        : `小说 · ${num(novel.reading_books)} 在读`;
+      const bmUsed = num(rd.bookmarks_count);
+      const bmMax = Math.max(1, num(rd.bookmark_max_count, 3));
+      routeEl.innerHTML = `
+        <div class="card-head">
+          <div class="ov-head-copy">
+            <h2 class="card-title ov-title-with-dot"><span class="ov-dot ov-dot-bili" aria-hidden="true"></span><span>沉浸追片 &amp; 冲浪配额</span></h2>
+            <p class="card-sub">B 站沉浸追片三段释放、小红书巡览与小说书架</p>
+          </div>
+          <span class="pill pill-xs ${rd.enabled ? "pill-ok" : "pill-muted"}">${rd.enabled ? "追片已开" : "追片未开"}</span>
+        </div>
+        <div class="ov-kpi-hero">
+          <div class="ov-kpi-primary">
+            <div class="ov-kpi-num tnum">${used}<span class="ov-kpi-denom">/ ${released}</span></div>
+            <div class="ov-kpi-label">${esc(rd.phase_label || "当前段")}释放上限 · 全日 ${daily}（兜底 ${num(rd.failsafe_daily_limit, 60)}）</div>
+          </div>
+          <span class="ov-meta-text tnum">剩 ${remRel} 次</span>
+        </div>
+        <div class="ov-kpi-meter">
+          <div class="meter-track" role="progressbar" aria-label="沉浸追片当段配额进度" aria-valuenow="${used}" aria-valuemin="0" aria-valuemax="${released}">
+            <div class="meter-fill ${fillTone}" style="width:${pct}%"></div>
+          </div>
+        </div>
+        <div class="ov-phase-row tnum" aria-label="早午晚三段释放上限">
+          ${phases.map((p) => {
+            const active = num(p.phase) === num(rd.phase);
+            return `<span class="ov-phase-chip${active ? " is-current" : ""}" title="${esc(p.range || "")}">${esc(p.label)} ≤${num(p.limit)}</span>`;
+          }).join("")}
+        </div>
+        <div class="ov-kpi-substats tnum">
+          <div class="ov-substat"><span class="ov-substat-val">${bmUsed}/${bmMax}</span><span class="ov-substat-lbl">当前书签</span></div>
+          <div class="ov-substat"><span class="ov-substat-val">${esc(xhsVal)}</span><span class="ov-substat-lbl">小红书巡览</span></div>
+          <div class="ov-substat"><span class="ov-substat-val">${esc(novelVal)}</span><span class="ov-substat-lbl">${esc(novelSub)}</span></div>
+        </div>
+        <div class="pulse-foot">
+          <span class="ov-kpi-foot-note tnum">${xhs?.available && xhs.reason ? esc(xhs.reason) : novel?.available && novel.enabled !== false ? `本周短篇 ${num(novel.weekly_shorts_used)}/${num(novel.weekly_short_limit, 2)} · 书架 ${num(novel.total_books)} 本` : "只读统计，不消耗额度"}</span>
+          <div class="pulse-actions">
+            <button class="btn btn-ghost btn-sm" type="button" data-jump-stage="novel">书架 →</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // 2. Codex 泳道状态与 7 天额度卡片（未启用且未配置 Codex 网关时自动隐藏；临时拉取失败保留上次已配置状态）
+    const codex = data?.codex || null;
+    const codexAvailable = data?.codex_available === true || codex?.available === true || Boolean(codex?.online);
+    let codexConfigured;
+    if (data && typeof data === "object") {
+      codexConfigured = codex?.configured === true || codexAvailable;
+      lastCodexConfigured = codexConfigured;
+    } else {
+      codexConfigured = lastCodexConfigured;
+    }
+    const showCodex = codexAvailable || codexConfigured;
+    const runtimeGrid = $("ovRuntimeGrid") || lanesEl.parentElement;
+    lanesEl.hidden = !showCodex;
+    quotaEl.hidden = !showCodex;
+    if (runtimeGrid) runtimeGrid.classList.toggle("is-single", !showCodex);
+    if (!showCodex) {
+      lanesEl.innerHTML = "";
+      quotaEl.innerHTML = "";
+      return;
+    }
+
+    const online = Boolean(codex?.online);
+    const portNum = codex?.port != null && Number.isFinite(Number(codex.port)) ? num(codex.port) : 0;
+    const portTag = portNum > 0 ? `:${portNum}` : "本机";
+    const portSub = portNum > 0 ? `本机 :${portNum}` : "本机";
+    const healthPillCls = online ? "pill-ok" : codex?.state === "timeout" ? "pill-warn" : "pill-muted";
+    const healthLabel = online
+      ? `${portTag} 在线`
+      : codex?.state === "timeout"
+        ? "探测超时"
+        : codex?.state === "unconfigured"
+          ? "未配置"
+          : "离线 / 未采集";
+    const lanesMap = codex?.lanes || {};
+    const laneMetaText = {
+      idle: { text: "空闲", dot: "is-ok", pill: "pill-ok" },
+      busy: { text: "忙碌", dot: "is-warn", pill: "pill-warn" },
+      unreported: { text: "按需就绪", dot: "is-pulse", pill: "pill-muted" },
+      offline: { text: "离线", dot: "", pill: "pill-muted" },
+    };
+    const busyCount = CODEX_LANE_META.filter((m) => lanesMap[m.key]?.status === "busy").length;
+    lanesEl.innerHTML = `
+      <div class="card-head">
+        <div class="ov-head-copy">
+          <h2 class="card-title ov-title-with-dot"><span class="ov-dot ov-dot-ocean" aria-hidden="true"></span><span>Codex 泳道状态</span></h2>
+          <p class="card-sub">${esc(portSub)} 推理通道实时健康与占用</p>
+        </div>
+        <span class="pill pill-xs ${healthPillCls} tnum">${esc(healthLabel)}${online && codex.latency_ms != null ? ` · ${num(codex.latency_ms)}ms` : ""}</span>
+      </div>
+      <div class="ov-lane-grid">
+        ${CODEX_LANE_META.map((item) => {
+          const st = online ? (lanesMap[item.key]?.status || "unreported") : "offline";
+          const meta = laneMetaText[st] || laneMetaText.offline;
+          return `
+            <div class="ov-lane-tile${st === "busy" ? " is-busy" : ""}">
+              <div class="ov-lane-top">
+                <span class="ov-lane-name">${esc(item.label)}</span>
+                <span class="pill pill-xs ${meta.pill}"><span class="dot ${meta.dot}" aria-hidden="true"></span><span>${esc(meta.text)}</span></span>
+              </div>
+              <div class="ov-lane-id mono">${esc(item.key)}</div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+      <div class="pulse-foot">
+        <span class="ov-kpi-foot-note">${
+          online
+            ? (busyCount ? `当前 ${busyCount} 条泳道推理中，后台自动礼让前台` : "四条泳道畅通，无排队阻塞")
+            : "本机 Codex 网关离线或探测超时，已降级展示"
+        }</span>
+        <button class="btn btn-ghost btn-sm" type="button" data-jump-stage="media">网关诊断 →</button>
+      </div>
+    `;
+
+    // 3. Codex 7 天额度卡片
+    const quota = codex?.quota || null;
+    const wins = quota?.windows || {};
+    const w5h = wins["5h"] || null;
+    const w7d = wins["7d"] || null;
+    const hasQuota = Boolean(quota?.available && (w5h || w7d));
+    const isStale = Boolean(!hasQuota || quota?.stale);
+    const quotaPillCls = !hasQuota ? "pill-muted" : isStale ? "pill-warn" : "pill-ok";
+    const quotaPillText = !hasQuota ? "未采集" : isStale ? "缓存陈旧 · stale" : "实时有效";
+
+    function renderWindowGauge(label, win, warnAt, dangerAt) {
+      if (!win || win.used_percent == null) {
+        return `
+          <div class="ov-quota-cell">
+            <div class="ov-quota-top">
+              <span class="ov-quota-label">${esc(label)}</span>
+              <span class="ov-quota-val tnum">${metric(null)}</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill is-ocean" style="width:0%"></div></div>
+            <div class="ov-quota-foot"><span>未采集</span><span>—</span></div>
+          </div>
+        `;
+      }
+      const pct = clamp(num(win.used_percent), 0, 100);
+      const fillCls = pct >= dangerAt ? "is-danger" : pct >= warnAt ? "is-warn" : "is-ok";
+      return `
+        <div class="ov-quota-cell">
+          <div class="ov-quota-top">
+            <span class="ov-quota-label">${esc(label)}</span>
+            <span class="ov-quota-val tnum">${pct.toFixed(1)}<span class="ov-quota-denom">%</span></span>
+          </div>
+          <div class="meter-track" role="progressbar" aria-label="${esc(label)}" aria-valuenow="${Math.round(pct)}" aria-valuemin="0" aria-valuemax="100">
+            <div class="meter-fill ${fillCls}" style="width:${pct}%"></div>
+          </div>
+          <div class="ov-quota-foot tnum">
+            <span>重置 ${esc(win.resets_str || "未知")}</span>
+            <span>余 ${Math.max(0, 100 - pct).toFixed(1)}%</span>
+          </div>
+        </div>
+      `;
+    }
+
+    quotaEl.innerHTML = `
+      <div class="card-head">
+        <div class="ov-head-copy">
+          <h2 class="card-title ov-title-with-dot"><span class="ov-dot ${hasQuota && !isStale ? "ov-dot-media" : "ov-dot-brief"}" aria-hidden="true"></span><span>Codex 7 天额度</span></h2>
+          <p class="card-sub">官方 5h / 7d 限流窗口与重置倒计时</p>
+        </div>
+        <span class="pill pill-xs ${quotaPillCls}">${esc(quotaPillText)}</span>
+      </div>
+      <div class="ov-quota-stack">
+        ${renderWindowGauge("5 小时窗口（5h）", w5h, 70, 85)}
+        ${renderWindowGauge("7 天窗口（7d）", w7d, 75, 90)}
+      </div>
+      <div class="pulse-foot">
+        <span class="ov-kpi-foot-note tnum">${
+          !hasQuota
+            ? "离线或尚未触发首轮采集，暂按本地兜底上限保护"
+            : isStale
+              ? `快照已陈旧（stale）${quota.fetched_str ? " · 上次 " + esc(quota.fetched_str) : ""}，沉浸追片切兜底配额`
+              : `采样于 ${esc(quota.fetched_str || "刚刚")} · 5h≥85% / 7d≥95% 避让`
+        }</span>
+      </div>
+    `;
+  }
+
+  async function loadRuntimePulse() {
+    const ticket = ++state.runtimePulseRequest;
+    const data = await apiGet("runtime/pulse").catch(() => null);
+    if (ticket !== state.runtimePulseRequest) return;
+    if (data !== null) state.runtimePulse = data;
+    if (state.stage === "overview") renderRuntimePulse(data ?? state.runtimePulse);
   }
 
   async function loadToday() {
@@ -2567,12 +2838,18 @@
     `;
     const tick = () => {
       const etaEl = $("tiebaBreakerEta");
-      if (!etaEl) return;
+      if (state.stage !== "tieba" || !etaEl) {
+        clearInterval(state.tiebaBreakerTimer);
+        state.tiebaBreakerTimer = null;
+        return;
+      }
       const ms = toEpochMs(breaker.until);
       etaEl.textContent = ms ? `${formatDurationCountdown(ms - Date.now())}（${formatTs(ms)}）` : "等待人工解除";
     };
     tick();
-    state.tiebaBreakerTimer = setInterval(tick, 1000);
+    if (state.stage === "tieba") {
+      state.tiebaBreakerTimer = setInterval(tick, 1000);
+    }
   }
 
   function renderTiebaSubnav() {
@@ -4189,7 +4466,7 @@
             <div class="s-row">
               <div class="s-meta"><div class="s-label">B 站和抖音决策预筛</div><div class="s-hint">关闭或不可用时使用文本模型</div></div>
               <div class="s-ctrl">${renderToggle("surf", "enable_decision_model", s.enable_decision_model)}
-                <input aria-label="决策模型名称" class="field-input" data-bind="surf.decision_model" value="${esc(s.decision_model)}" />
+                <input aria-label="决策模型名称" class="field-input" data-bind="surf.decision_model" placeholder="留空回退文本模型" value="${esc(s.decision_model)}" />
               </div>
             </div>
             ${[["decision_provider_id", "预筛回退"], ["watch_provider_id", "B 站冲浪"], ["comment_provider_id", "B 站短评 / 推片 / 动态"]].map(([field, label]) => `
@@ -5417,7 +5694,7 @@
   async function loadActiveStage() {
     if (state.stage === "overview") {
       await Promise.all([
-        loadToday(), loadFavorites(),
+        loadToday(), loadRuntimePulse(), loadFavorites(),
         loadOverview().then(() => {
           if (state.overview?.tieba?.available && !state.overview.tieba.auth_status) return loadTiebaOverview();
         }),
@@ -5433,6 +5710,8 @@
       await loadDouyin();
     } else if (state.stage === "brief") {
       await loadBrief();
+    } else if (state.stage === "novel") {
+      await loadNovelStage();
     } else {
       await Promise.all([loadOverview(), loadMediaStage()]);
     }
@@ -5492,11 +5771,12 @@
       if (needMain) await apiPost("config", mainPatch);
       if (needTieba) await apiPost("tieba/config", tiebaPatch);
       await loadAllConfigs();
-      await Promise.all([loadOverview(), loadTiebaOverview().catch(() => {})]);
+      await Promise.all([loadOverview(), loadRuntimePulse().catch(() => {}), loadTiebaOverview().catch(() => {})]);
       if (state.stage === "media") await loadMediaStage();
       if (state.stage === "douyin") await loadDouyin();
       if (state.stage === "brief") await loadBrief();
       if (state.stage === "overview") await loadToday();
+      if (state.stage === "novel") await loadNovelStage();
       if (state.stage === "tieba" && state.tiebaAvailable) await loadTiebaTab();
       showToast("设置已保存");
     } catch (err) {
@@ -5606,8 +5886,10 @@
       $("qrMsg").textContent = res?.account_name ? "登录成功 · " + res.account_name : message;
       $("qrSub").textContent = "";
       showToast(message);
-      const refresh = qr.mode === "douyin" ? loadDouyin() :
-        qr.mode === "xhs" ? loadMediaStage() : loadTiebaOverview();
+      const refresh = qr.mode === "douyin" ? loadDouyin()
+        : qr.mode === "xhs" ? loadMediaStage()
+        : qr.mode === "tieba" ? loadTiebaOverview()
+        : loadBiliTab();
       Promise.allSettled([loadOverview(), refresh]).then(() => {
         if (state.settingsOpen && !qr.attempt) renderSettingsPane();
       });
@@ -6070,6 +6352,7 @@
       if (topBtn) {
         const act = topBtn.dataset.topAct;
         if (act === "brief-refresh") return loadBrief().catch(showLoadError);
+        if (act === "novel-refresh") return loadNovelStage().catch(showLoadError);
         if (act === "dy-refresh") return loadDouyin().catch(showLoadError);
         if (act === "bili-qr") openQrModal("bili");
         else if (act === "tieba-qr") openQrModal("tieba");
@@ -6944,6 +7227,358 @@
       arm.click();
       $("mdCacheConfirm")?.scrollIntoView({ block: "center", behavior: "smooth" });
     });
+
+    bindNovelEvents();
+  }
+
+  /* ───────────────────── Stage 7: Novel & Short-Essay Shelf ───────────────────── */
+
+  const NOVEL_DISABLED_HINT = "小说阅读总开关当前已关闭，请先在 AstrBot 插件配置中开启";
+
+  function novelStepFailText(reason, fallback = "本次未能推进阅读，请稍后再试") {
+    const r = String(reason || "").trim();
+    if (!r) return fallback;
+    if (r === "all_seeds_read") return "内置公版短篇已全部读完";
+    if (r === "buddy_sneak_cap") return "共读防剧透已达上限（最多比主人多看 1 章），请先同步主人进度再续读";
+    if (r === "no_more_chapters") return "已经读到最新章节啦";
+    if (r === "llm_unavailable") return "阅读模型暂不可用，请稍后再试";
+    if (r === "focus_lease_lost") return "当前专注租约已释放，本次阅读未写入，请稍后重试";
+    if (r === "empty_short") return "短篇正文为空，未能完成阅读";
+    if (r === "status_changed") return "书籍状态已变更，本次未继续阅读";
+    if (r === "status=finished") return "本书已经读完啦";
+    if (r === "status=shelved") return "本书当前已搁置，请先续读后再推进";
+    if (r.startsWith("source_broken")) {
+      const detail = r.includes(":") ? r.slice(r.indexOf(":") + 1).trim() : "";
+      const map = {
+        too_short: "正文过短或空章",
+        garbled: "正文乱码比例过高",
+        hijacked_ad: "疑似广告或域名劫持页",
+        review_page: "疑似书评页",
+        truncated_toc: "目录缺失前面章节",
+        empty: "未拉取到正文",
+        timeout: "抓取超时",
+        source_cooled_down: "当前书源冷却中",
+        chapter_fetch_failed: "章节抓取失败",
+      };
+      const label = Object.hasOwn(map, detail) ? map[detail] : (detail || "书源异常");
+      return `书源异常（${label}），未能推进阅读`;
+    }
+    return `${fallback}（${r}）`;
+  }
+
+  function disarmNovelDelete() {
+    if (state.novelDeleteTimer) {
+      clearTimeout(state.novelDeleteTimer);
+      state.novelDeleteTimer = null;
+    }
+    state.novelDeleteArm = "";
+    document.querySelectorAll('#novelShelfList [data-novel-act="delete"].btn-danger-solid').forEach((el) => {
+      el.textContent = "删除";
+      el.classList.remove("btn-danger-solid");
+      el.classList.add("btn-danger-ghost");
+    });
+  }
+
+  async function runNovelGuarded(busyKey, btn, fn) {
+    if (state.novelBusyKeys.has(busyKey)) return;
+    state.novelBusyKeys.add(busyKey);
+    const wasDisabled = Boolean(btn?.disabled);
+    if (btn) btn.disabled = true;
+    try {
+      return await fn();
+    } finally {
+      state.novelBusyKeys.delete(busyKey);
+      if (btn && btn.isConnected) {
+        btn.disabled = wasDisabled || (btn.id === "btnNovelReadSeed" && state.novelEnabled === false);
+      }
+    }
+  }
+
+  async function loadNovelStage() {
+    const ticket = ++state.novelStageRequest;
+    const status = $("selNovelStatus")?.value || "";
+    const mode = $("selNovelMode")?.value || "";
+    const params = {};
+    if (status) params.status = status;
+    if (mode) params.mode = mode;
+    const [shelf, srcStatus] = await Promise.all([
+      apiGet("novel/shelf", params),
+      apiGet("novel/sources/status").catch(() => null),
+    ]);
+    if (ticket !== state.novelStageRequest) return;
+    if (state.novelDeleteArm && !(shelf?.books || []).some((b) => b.book_id === state.novelDeleteArm)) {
+      disarmNovelDelete();
+    }
+    renderNovelStatus(shelf, srcStatus);
+    renderNovelShelf(shelf);
+  }
+
+  function renderNovelStatus(shelf, srcStatus) {
+    const pills = $("novelSourcePills");
+    const quota = $("novelQuotaMeta");
+    const novelEnabled = shelf?.enabled !== false;
+    state.novelEnabled = novelEnabled;
+    const seedBtn = $("btnNovelReadSeed");
+    if (seedBtn) {
+      seedBtn.disabled = !novelEnabled;
+      seedBtn.title = novelEnabled ? "" : NOVEL_DISABLED_HINT;
+    }
+    if (pills) {
+      const rOk = Boolean(srcStatus?.reader?.ok);
+      const staticCnt = num(srcStatus?.static_source_count);
+      const allCnt = num(srcStatus?.all_clean_source_count);
+      const cooling = num(srcStatus?.health?.cooling);
+      const stateLabel = !novelEnabled ? "小说总开关已关" : shelf?.auto_enabled ? "后台追书已开" : "后台追书待开";
+      pills.innerHTML = `
+        <span class="status-pill"><span class="dot ${rOk ? "is-ok" : "is-warn"}"></span><span>Reader ${rOk ? "在线" : "离线（降级静态源）"}</span></span>
+        <span class="status-pill tnum">纯静态源 ${staticCnt} · 全量干净源 ${allCnt}${cooling ? ` · 冷却 ${cooling}` : ""}</span>
+        <span class="status-pill">${stateLabel}</span>
+      `;
+    }
+    if (quota && shelf) {
+      quota.textContent = `今日已读 ${num(shelf.daily_chapters_used)}/${num(shelf.daily_chapter_limit, 6)} 章 · 本周短篇 ${num(shelf.weekly_shorts_used)}/${num(shelf.weekly_short_limit, 2)} 篇`;
+    }
+  }
+
+  function renderNovelShelf(shelf) {
+    const list = $("novelShelfList");
+    const count = $("novelShelfCount");
+    const novelEnabled = shelf?.enabled !== false;
+    const books = shelf?.books || [];
+    if (count) count.textContent = `${books.length} 本`;
+    if (!list) return;
+    if (!books.length) {
+      list.innerHTML = `<div class="empty-state"><p>书架还是空的，可以上传 .txt / .md / .epub、搜索在线书源，或点右上角读一篇公版短篇。</p></div>`;
+      return;
+    }
+    const statusLabel = { reading: "在读", finished: "已读完", shelved: "已搁置" };
+    list.innerHTML = books.map((b) => {
+      const safeIdx = b.visible_chapter_idx !== undefined ? num(b.visible_chapter_idx) : num(b.reader_chapter_idx);
+      const safeNotes = (b.recent_notes || []).filter((n) => b.mode !== "buddy" || num(n.chapter_idx) <= safeIdx);
+      const notesHtml = safeNotes.map((n) => {
+        const delta = num(n.favor_delta);
+        return `
+        <div class="novel-note-item">
+          <div><strong>第${num(n.chapter_idx)}章 ${esc(n.chapter_title || "")}</strong>（好感 ${delta > 0 ? "+" + delta : delta}）：${esc(n.note_text || "")}</div>
+          ${n.quote_text ? `<div class="novel-note-quote">「${esc(n.quote_text)}」</div>` : ""}
+        </div>
+      `;
+      }).join("");
+      const showImpression = Boolean(b.impression_text) && (b.mode !== "buddy" || num(b.impression_chapter_idx) <= safeIdx);
+      const buddyCtrl = b.mode === "buddy" ? `
+        <label class="section-meta">主人进度
+          <input class="input-inline novel-progress-input tnum" type="number" min="0" max="${Math.max(1, num(b.total_chapters))}" value="${num(b.user_chapter_idx)}" data-novel-prog="${esc(b.book_id)}" />
+        </label>
+        <button class="btn btn-sm" type="button" data-novel-act="sync" data-book-id="${esc(b.book_id)}">同步进度</button>
+      ` : "";
+      const armed = state.novelDeleteArm === b.book_id;
+      return `
+        <article class="novel-card">
+          <div class="novel-card-head">
+            <div>
+              <div class="novel-card-title">《${esc(b.title)}》${b.author ? ` <span class="section-meta">${esc(b.author)}</span>` : ""}</div>
+              <div class="novel-badges">
+                <span class="pill pill-muted">${b.kind === "short" ? "短篇/散文" : "长篇"}</span>
+                <span class="pill ${b.mode === "buddy" ? "pill-ocean" : "pill-muted"}">${b.mode === "buddy" ? "共读防剧透" : "自读"}</span>
+                <span class="pill ${b.status === "reading" ? "pill-ok" : b.status === "shelved" ? "pill-warn" : "pill-muted"}">${Object.hasOwn(statusLabel, b.status) ? statusLabel[b.status] : esc(b.status)}</span>
+                <span class="pill pill-muted tnum">可见进度 ${safeIdx}/${num(b.total_chapters)} 章 · 好感 ${num(b.favor_score)}</span>
+                ${b.sneaked_ahead ? `<span class="pill pill-warn">偷跑+1章（防剧透已隐藏）</span>` : ""}
+                ${b.famous ? `<span class="pill pill-tieba">知名作</span>` : ""}
+                ${b.companion_synced ? `<span class="pill pill-ok">已同步陪伴</span>` : ""}
+              </div>
+            </div>
+            <div class="novel-card-actions">
+              ${buddyCtrl}
+              <button class="btn btn-sm" type="button" data-novel-act="step" data-book-id="${esc(b.book_id)}" ${(!novelEnabled || b.status !== "reading") ? "disabled" : ""} ${!novelEnabled ? `title="${esc(NOVEL_DISABLED_HINT)}"` : ""}>推进一节</button>
+              <button class="btn btn-ghost btn-sm" type="button" data-novel-act="toggle-mode" data-book-id="${esc(b.book_id)}" data-cur="${esc(b.mode)}">${b.mode === "buddy" ? "转自读" : "转共读"}</button>
+              <button class="btn btn-ghost btn-sm" type="button" data-novel-act="toggle-famous" data-book-id="${esc(b.book_id)}" data-cur="${b.famous ? "1" : "0"}">${b.famous ? "取消知名" : "标知名"}</button>
+              <button class="btn btn-ghost btn-sm" type="button" data-novel-act="toggle-status" data-book-id="${esc(b.book_id)}" data-cur="${esc(b.status)}">${b.status === "reading" ? "搁置" : "续读"}</button>
+              <button class="btn ${armed ? "btn-danger-solid" : "btn-danger-ghost"} btn-sm" type="button" data-novel-act="delete" data-book-id="${esc(b.book_id)}" data-book-title="${esc(b.title)}">${armed ? "确认删除" : "删除"}</button>
+            </div>
+          </div>
+          ${showImpression ? `<div class="novel-impression"><strong>整体印象（至第${num(b.impression_chapter_idx)}章）：</strong>${esc(b.impression_text)}</div>` : ""}
+          ${notesHtml ? `<div class="novel-notes-list">${notesHtml}</div>` : `<div class="section-meta">${b.sneaked_ahead ? "偷跑章节笔记已隐藏，同步主人进度后解锁。" : "暂无小本本笔记，点「推进一节」开始翻页。"}</div>`}
+        </article>
+      `;
+    }).join("");
+  }
+
+  function bindNovelEvents() {
+    $("btnNovelRefresh")?.addEventListener("click", () => loadNovelStage().catch(showLoadError));
+    $("selNovelStatus")?.addEventListener("change", () => loadNovelStage().catch(showLoadError));
+    $("selNovelMode")?.addEventListener("change", () => loadNovelStage().catch(showLoadError));
+
+    $("btnNovelReadSeed")?.addEventListener("click", async (event) => {
+      if (state.novelEnabled === false) {
+        return showToast(NOVEL_DISABLED_HINT, "warn");
+      }
+      await runNovelGuarded("seed", event.currentTarget, async () => {
+        try {
+          showToast("正在翻阅公版短篇…");
+          const res = await apiPost("novel/step", { seed: true });
+          if (res.done) {
+            showToast("读完一篇公版短篇并记入小本本");
+          } else {
+            const reason = res.reason || res.result?.reason || "";
+            const msg = res.message || novelStepFailText(reason, "暂无未读短篇");
+            showToast(msg, "warn");
+          }
+          await loadNovelStage();
+        } catch (err) {
+          showToast(err.message || "阅读失败", "warn");
+        }
+      });
+    });
+
+    $("btnNovelUpload")?.addEventListener("click", async (event) => {
+      const file = $("inpNovelFile")?.files?.[0];
+      if (!file) return showToast("请先选择 .txt / .md / .epub 文件", "warn");
+      if (!/\.(txt|md|markdown|epub)$/i.test(file.name || "")) {
+        return showToast("仅支持 .txt / .md / .epub 文件", "warn");
+      }
+      if (!file.size || file.size > 25 * 1024 * 1024) {
+        return showToast("文件大小必须在 1 字节至 25 MiB 之间", "warn");
+      }
+      await runNovelGuarded("upload", event.currentTarget, async () => {
+        try {
+          const buf = await file.arrayBuffer();
+          let binary = "";
+          const bytes = new Uint8Array(buf);
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          const b64 = btoa(binary);
+          await apiPost("novel/upload", {
+            filename: file.name,
+            content_b64: b64,
+            title: $("inpNovelTitle")?.value?.trim() || "",
+            mode: $("selNovelUploadMode")?.value || "solo",
+          });
+          if ($("inpNovelFile")) $("inpNovelFile").value = "";
+          if ($("inpNovelTitle")) $("inpNovelTitle").value = "";
+          showToast("已导入书架");
+          await loadNovelStage();
+        } catch (err) {
+          showToast(err.message || "导入失败", "warn");
+        }
+      });
+    });
+
+    $("btnNovelSearch")?.addEventListener("click", async (event) => {
+      const kw = $("inpNovelSearch")?.value?.trim() || "";
+      if (!kw) return showToast("请输入书名或作者关键词", "warn");
+      await runNovelGuarded("search", event.currentTarget, async () => {
+        const box = $("novelSearchResults");
+        if (box) box.innerHTML = `<div class="section-meta">搜索中…</div>`;
+        try {
+          const res = await apiPost("novel/search", { keyword: kw, limit: 10 });
+          const items = res.items || [];
+          if (!box) return;
+          if (!items.length) {
+            box.innerHTML = `<div class="section-meta">未在当前可用书源搜到结果（引擎：${esc(res.engine || "none")}）</div>`;
+            return;
+          }
+          state._novelSearchCache = items;
+          box.innerHTML = items.map((it, idx) => `
+            <div class="novel-search-item">
+              <div>
+                <strong>《${esc(it.title)}》</strong> <span class="section-meta">${esc(it.author || "未知作者")} · ${esc(it.source_name || it.engine)}</span>
+              </div>
+              <div class="novel-card-actions">
+                <button class="btn btn-sm" type="button" data-novel-add="${idx}" data-mode="solo">自读入架</button>
+                <button class="btn btn-ghost btn-sm" type="button" data-novel-add="${idx}" data-mode="buddy">共读入架</button>
+              </div>
+            </div>
+          `).join("");
+        } catch (err) {
+          if (box) box.innerHTML = `<div class="section-meta">${esc(err.message || "搜索失败")}</div>`;
+        }
+      });
+    });
+
+    $("stageNovel")?.addEventListener("click", async (event) => {
+      const addBtn = event.target.closest("[data-novel-add]");
+      if (addBtn) {
+        if (state.novelDeleteArm) disarmNovelDelete();
+        const idx = Number(addBtn.dataset.novelAdd);
+        const item = (state._novelSearchCache || [])[idx];
+        if (!item) return;
+        await runNovelGuarded(`add:${idx}:${addBtn.dataset.mode || "solo"}`, addBtn, async () => {
+          try {
+            await apiPost("novel/add_online", { ...item, mode: addBtn.dataset.mode || "solo" });
+            showToast(`已将《${item.title}》加入书架`);
+            await loadNovelStage();
+          } catch (err) {
+            showToast(err.message || "加入书架失败", "warn");
+          }
+        });
+        return;
+      }
+      const actBtn = event.target.closest("[data-novel-act]");
+      if (!actBtn) return;
+      const act = actBtn.dataset.novelAct;
+      const bookId = actBtn.dataset.bookId;
+      if (!bookId) return;
+
+      if (act === "delete" && state.novelDeleteArm !== bookId) {
+        disarmNovelDelete();
+        state.novelDeleteArm = bookId;
+        actBtn.textContent = "确认删除";
+        actBtn.classList.remove("btn-danger-ghost");
+        actBtn.classList.add("btn-danger-solid");
+        const title = actBtn.dataset.bookTitle || "该书";
+        showToast(`再次点击「确认删除」将从书架移除《${title}》`, "warn");
+        state.novelDeleteTimer = setTimeout(() => {
+          if (state.novelDeleteArm === bookId) {
+            disarmNovelDelete();
+          }
+        }, 6000);
+        return;
+      }
+
+      if (act === "delete") {
+        disarmNovelDelete();
+      } else if (state.novelDeleteArm) {
+        disarmNovelDelete();
+      }
+
+      await runNovelGuarded(`${act}:${bookId}`, actBtn, async () => {
+        try {
+          if (act === "step") {
+            if (state.novelEnabled === false) {
+              return showToast(NOVEL_DISABLED_HINT, "warn");
+            }
+            showToast("正在翻阅下一节…");
+            const res = await apiPost("novel/step", { book_id: bookId, max_chapters: 1 });
+            const r = res.result || {};
+            const readCount = num(r.read_chapters);
+            if (readCount <= 0) {
+              showToast(novelStepFailText(r.reason, "本次未能推进阅读，请稍后再试"), "warn");
+            } else {
+              showToast(`本次阅读 ${readCount} 章`);
+            }
+          } else if (act === "sync") {
+            const inp = document.querySelector(`[data-novel-prog="${cssEsc(bookId)}"]`);
+            await apiPost("novel/update", { book_id: bookId, user_chapter_idx: Number(inp?.value || 0), mode: "buddy" });
+            showToast("已同步主人阅读进度");
+          } else if (act === "toggle-mode") {
+            await apiPost("novel/update", { book_id: bookId, mode: actBtn.dataset.cur === "buddy" ? "solo" : "buddy" });
+          } else if (act === "toggle-famous") {
+            await apiPost("novel/update", { book_id: bookId, famous: actBtn.dataset.cur !== "1" });
+          } else if (act === "toggle-status") {
+            await apiPost("novel/update", { book_id: bookId, status: actBtn.dataset.cur === "reading" ? "shelved" : "reading" });
+          } else if (act === "delete") {
+            await apiPost("novel/delete", { book_id: bookId });
+            showToast("已从书架移除");
+          }
+          await loadNovelStage();
+        } catch (err) {
+          disarmNovelDelete();
+          showToast(err.message || "操作失败", "warn");
+        }
+      });
+    });
   }
 
   /* ───────────────────── Boot ───────────────────── */
@@ -6985,11 +7620,22 @@
     }
     await loadActiveStage().catch(showLoadError);
 
-    // Keep 24h clock hand fresh every minute while on overview
+    // Keep 24h clock hand, runtime pulse & novel stage fresh every minute
     state.clockTickTimer = setInterval(() => {
-      if (state.stage === "overview" && !document.hidden) {
+      if (document.hidden) return;
+      if (state.stage === "overview") {
         loadOverview().catch(() => {});
         loadToday().catch(() => {});
+        loadRuntimePulse().catch(() => {});
+      } else if (state.stage === "novel") {
+        if (
+          state.novelBusyKeys.size > 0
+          || state.novelDeleteArm
+          || document.activeElement?.matches?.("[data-novel-prog]")
+        ) {
+          return;
+        }
+        loadNovelStage().catch(() => {});
       }
     }, 60000);
   }

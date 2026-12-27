@@ -33,6 +33,8 @@ from .video_evidence import (
 MAX_VIDEO_BYTES = 80 * 1024 * 1024
 VIDEO_TURN = "_media_surf_video_evidence_turn"
 CODEX_VISION_TIMEOUT = 60
+FOREGROUND_STORYBOARD_BUDGET = 65
+FOREGROUND_FIRST_ATTEMPT_TIMEOUT = 55
 STORYBOARD_PREPARATION_TIMEOUT = 32
 TRANSCRIPT_GRACE = 2
 joint_deadline = ContextVar("joint_deadline", default=None)
@@ -198,6 +200,7 @@ class VideoCache:
         self._flights = {}
         self._evidence = LRUTTLCache(max_size=64, ttl_seconds=6 * 3600)
         self._background = set()
+        self._pending_unlink = set()
         self._write = asyncio.Lock()
         self.frame_send = asyncio.Lock()
         self._tmp = None
@@ -210,14 +213,30 @@ class VideoCache:
             self._tmp = tempfile.TemporaryDirectory(prefix="astrbot-video-cache-")
         return Path(self._tmp.name)
 
-    def _remove(self, ref):
-        entry = self.entries[ref]
+    def _unlink_best_effort(self, path):
         try:
-            entry.path.unlink(missing_ok=True)
-        except PermissionError:
-            # FFmpeg can briefly hold a file open on Windows.
-            return
-        self.entries.pop(ref)
+            path.unlink(missing_ok=True)
+        except OSError:
+            # FFmpeg or Windows handles can briefly hold a file open.
+            self._pending_unlink.add(path)
+            return False
+        self._pending_unlink.discard(path)
+        return True
+
+    def _sweep_pending_unlinks(self):
+        for path in tuple(self._pending_unlink):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            self._pending_unlink.discard(path)
+
+    def _remove(self, ref):
+        entry = self.entries.pop(ref, None)
+        if entry is None:
+            return False
+        self._unlink_best_effort(entry.path)
+        return True
 
     def _prune(self):
         if self._timer is not None:
@@ -226,15 +245,30 @@ class VideoCache:
         if self._retired:
             return
         if self._write.locked():
-            self._timer = asyncio.get_running_loop().call_later(0.5, self._prune)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._timer = loop.call_later(0.5, self._prune)
             return
         now = self.clock()
         for ref, entry in tuple(self.entries.items()):
             if entry.expires <= now:
                 self._remove(ref)
+        self._sweep_pending_unlinks()
+        delays = []
         if self.entries:
-            delay = max(0.5, min(item.expires for item in self.entries.values()) - now)
-            self._timer = asyncio.get_running_loop().call_later(delay, self._prune)
+            delays.append(max(0.5, min(item.expires for item in self.entries.values()) - now))
+        if self._pending_unlink:
+            delays.append(5.0)
+        if delays:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                self._timer = loop.call_later(min(delays), self._prune)
 
     def _insert(self, entry):
         self.entries[entry.ref] = entry
@@ -266,7 +300,7 @@ class VideoCache:
             return ref
         finally:
             if ref not in self.entries:
-                path.unlink(missing_ok=True)
+                self._unlink_best_effort(path)
 
     async def remember(self, scope, source, alias="", *, key=None, generation=None, order=None):
         order = order or time.time_ns()
@@ -369,11 +403,12 @@ class VideoCache:
 
     async def delete(self, ref):
         async with self._write:
-            if ref not in self.entries:
+            entry = self.entries.pop(ref, None)
+            if entry is None:
                 return False
-            self._remove(ref)
-            if ref in self.entries:
-                raise PermissionError("video cache file is in use")
+            if entry.key is not None and not any(other.key == entry.key for other in self.entries.values()):
+                await self._evidence.invalidate(entry.key)
+            self._unlink_best_effort(entry.path)
         self._prune()
         return True
 
@@ -404,10 +439,16 @@ class VideoCache:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        if self._tmp is not None:
-            self._tmp.cleanup()
-            self._tmp = None
+        for entry in tuple(self.entries.values()):
+            self._unlink_best_effort(entry.path)
         self.entries.clear()
+        self._sweep_pending_unlinks()
+        if self._tmp is not None:
+            try:
+                self._tmp.cleanup()
+            except OSError:
+                logger.debug("Video cache temp directory cleanup deferred")
+            self._tmp = None
 
 
 SHARED_CACHE = VideoCache()
@@ -578,7 +619,7 @@ class VideoPipeline:
                        alias="", umo="", max_duration=MAX_SPARSE_SECONDS, allow_truncate=False, max_chars=4500,
                        peaks=(), frame_limit=None, surf=False, storyboard_path=None, frame_limit_with_asr=None,
                        source_probe=None, separate_audio=None, source_key="", load=None, alignment=None, subtitle_cap=None,
-                       native_current=False):
+                       native_current=False, rewatch=False):
         """Resolve shared evidence before entering a remote loader or decoding local media."""
         generation = self.cache.generation
         order = time.time_ns()
@@ -642,7 +683,7 @@ class VideoPipeline:
         providers = _storyboard_providers(self.context, config, umo, background=background) if allow_visual else ()
         policy = (
             allow_audio, allow_visual, max_duration, allow_truncate, dense, offset, peaks,
-            frame_limit, frame_limit_with_asr, surf, background, sound_request, direct, alignment is not None, subtitle_cap,
+            frame_limit, frame_limit_with_asr, surf, background, sound_request, direct, alignment is not None, subtitle_cap, rewatch,
             tuple(_provider_key(item) for item in providers),
             _provider_key(await self.speech_provider(umo)) if allow_audio else (),
             type(self).__name__, getattr(config, "enable_bcut", True),
@@ -704,6 +745,7 @@ class VideoPipeline:
                         frame_limit=subtitle_cap if has_speech and subtitle_cap is not None else frame_limit,
                         surf=surf, storyboard_path=directory / "board.jpg" if direct else None,
                         frame_limit_with_asr=frame_limit_with_asr, separate_audio=track, background=background,
+                        rewatch=rewatch,
                     )
                     outcome.update(duration=duration, has_audio=bool(probe[1] or track), peaks=tuple(cues)[:5])
                     if outcome.get("text") and duration > min(max_duration, 120) and (samples := outcome.get("sample_times")):
@@ -750,7 +792,7 @@ class VideoPipeline:
     async def _analyze(self, source, directory, *, umo, question, offset, dense,
                        allow_audio, allow_visual, probe, peaks, frame_limit, surf=False,
                        storyboard_path=None, frame_limit_with_asr=None, separate_audio=None, background=False,
-                       subtitle=None, sound_request=False, has_speech=False):
+                       subtitle=None, sound_request=False, has_speech=False, rewatch=False):
         async def optional(call, *args, **kwargs):
             try:
                 return await call(*args, **kwargs)
@@ -770,13 +812,15 @@ class VideoPipeline:
         can_listen = (draw and listen and probe and track_probe and track_probe[0] > 0
                       and (probe[0] <= 300 or sound_request)
                       and any(is_codex_gateway(p) for p in providers))
-        purpose = "BILI_STORYBOARD" if surf else "MEDIA_STORYBOARD"
+        surf_lane = bool(background and not rewatch)
+        purpose = "BILI_STORYBOARD" if surf_lane else ("VIDEO_REWATCH" if rewatch else "MEDIA_STORYBOARD")
         timeout = getattr(self.config, "storyboard_timeout_sec", CODEX_VISION_TIMEOUT)
-        budget = max(timeout, 90) if background else min(timeout, 60)
+        budget = max(timeout, 105) if surf_lane else min(timeout, FOREGROUND_STORYBOARD_BUDGET)
         loop = asyncio.get_running_loop()
+        started = loop.time()
         outer = joint_deadline.get()
         cutoff = outer - 3 if outer is not None else float("inf")
-        deadline = None
+        deadline = None if surf_lane else min(started + budget, cutoff)
         tiles = [] if draw else None
         tile_budget = None
         if can_listen:
@@ -825,13 +869,22 @@ class VideoPipeline:
             nonlocal deadline
             if not await llm_client.supports_native_video(provider):
                 return ""
-            deadline = min(loop.time() + budget, cutoff)
+            if deadline is None:
+                deadline = min(loop.time() + budget, cutoff)
             # Leave time for the already-running storyboard if the new modality stalls.
             reserve = min(12, (deadline - loop.time()) * 0.4)
             async with asyncio.timeout_at(deadline - reserve):
                 data = await native_video(source, directory, probe, allow_audio=allow_audio,
                                           separate_audio=separate_audio)
-                return await codex_chat(provider, prompt + aligned_text(peaks), purpose=purpose, video=data) if data else ""
+                req_timeout = (llm_client.SURF_CHAT_TIMEOUT if surf_lane
+                               else min(FOREGROUND_FIRST_ATTEMPT_TIMEOUT, max(1.0, (deadline - reserve) - loop.time())))
+                return await codex_chat(
+                    provider, prompt + aligned_text(peaks), purpose=purpose, video=data,
+                    service_tier="default" if surf_lane else "priority",
+                    reasoning_effort=None if surf_lane else "low",
+                    codex_lane="surf" if surf_lane else "",
+                    timeout=req_timeout,
+                ) if data else ""
 
         async def watch_audio():
             reserve = 0 if direct else min(6, (deadline - loop.time()) * 0.2)
@@ -846,8 +899,16 @@ class VideoPipeline:
                 if limit and len(tiles) > limit:
                     step = (len(tiles) - 1) / max(1, limit - 1)
                     frames = [tiles[round(i * step)] for i in range(limit)]
-                return await codex_chat(provider, prompt + aligned_text(sample_times), purpose=purpose,
-                                        images=await finish_thread(frame_urls, frames), audio=data)
+                req_timeout = (llm_client.SURF_CHAT_TIMEOUT if surf_lane
+                               else min(FOREGROUND_FIRST_ATTEMPT_TIMEOUT, max(1.0, (deadline - reserve) - loop.time())))
+                return await codex_chat(
+                    provider, prompt + aligned_text(sample_times), purpose=purpose,
+                    images=await finish_thread(frame_urls, frames), audio=data,
+                    service_tier="default" if surf_lane else "priority",
+                    reasoning_effort=None if surf_lane else "low",
+                    codex_lane="surf" if surf_lane else "",
+                    timeout=req_timeout,
+                )
 
         async def detail_frame(images):
             index = await finish_thread(dense_text_frame, tiles) if tiles else None
@@ -882,9 +943,16 @@ class VideoPipeline:
                 images = [image]
                 instruction += await detail_frame(images)
                 for candidate in providers:
+                    attempt_timeout = max(1.0, deadline - loop.time())
+                    if not surf_lane:
+                        attempt_timeout = min(attempt_timeout, FOREGROUND_FIRST_ATTEMPT_TIMEOUT)
                     answer = await chat_with_fallback(
-                        candidate, instruction, purpose=purpose, images=images, timeout=budget,
-                        max_tokens=1200 if is_codex_gateway(candidate) else 1500, raw_codex=True, fallback_on_error=True,
+                        candidate, instruction, purpose=purpose, images=images, timeout=attempt_timeout,
+                        max_tokens=1200 if is_codex_gateway(candidate) else 1500,
+                        service_tier="default" if surf_lane else "priority",
+                        reasoning_effort=None if surf_lane else "low",
+                        codex_lane="surf" if surf_lane else "",
+                        raw_codex=True, fallback_on_error=True,
                     )
                     if answer:
                         provider = candidate
@@ -928,7 +996,7 @@ class VideoPipeline:
                     instruction += f"\n只提供前 {seconds:.0f} 秒音轨，勿推断其余部分声音。"
                 answer, provider, heard = await llm_client.video_call(
                     providers, instruction, purpose=purpose, images=frames, audio=data, deadline=deadline,
-                    transcript=audio)
+                    transcript=audio, surf_lane=surf_lane)
                 if not heard and answer:
                     answer = llm_client.NO_SOUND + "\n" + answer
             elif not managed and not answer and board and can_listen and tiles and deadline > loop.time():
@@ -1148,6 +1216,7 @@ class VideoPipeline:
                     cut, event=event, detail=True, question=question, offset=start_sec, dense=True, remember=False,
                     allow_visual=getattr(config, "enable_video_visual_understanding", True),
                     allow_audio=allow_audio and getattr(config, "discussion_allow_audio_asr", True),
+                    rewatch=True,
                 )
         if target and (generation != self.cache.generation or await wx_proof(event, *target) is None):
             wx_history(self.cache, event, forget=target)

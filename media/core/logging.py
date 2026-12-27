@@ -21,8 +21,10 @@ class TaggedLogger:
         # Standalone media workers must not initialize the AstrBot host on import.
         from astrbot.api import logger
 
-        getattr(logger, level)(f"[{self._tag}] {msg}", *args, **kwargs)
+        method = getattr(logger, level, None) or logger.info
+        method(f"[{self._tag}] {msg}", *args, **kwargs)
 
+    # public API ---------------------------------------------------------
     def exception(self, msg: str, *a: Any, **kw: Any) -> None:
         self._emit("exception", msg, *a, **kw)
 

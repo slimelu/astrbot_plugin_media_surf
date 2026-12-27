@@ -31,4 +31,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.stdout.write(json.dumps(main()) + "\n")
+    print(json.dumps(main()))

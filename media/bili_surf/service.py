@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from ..auth.cookies import AUTH_FIELDS, credential_key
 from ..bilibili_evidence import subtitle_excerpt
+from ..core import focus_lease
 from ..core.decision_client import LEVELS, decide, quality_score
 from ..core.surf_filter import bili_pool, select_batch
 from ..core.tasks import cancel_tasks, finish_thread
@@ -106,7 +107,7 @@ def _interest_score(state):
         return None
     mean = state.get("interest_sum", state["interest"]) / weight
     score = (state.get("interest_peak", state["interest"]) + mean) / 2
-    return max(1, score) if math.isfinite(score) else None
+    return round(max(1, score), 1) if math.isfinite(score) else None
 
 
 def _clock():
@@ -197,6 +198,7 @@ class BiliSurf:
         self._schedule_revision = 0
         self._running = False
         self._watch_log_dirty = False
+        self._focus_token = None
 
     @staticmethod
     def day_start():
@@ -208,11 +210,12 @@ class BiliSurf:
         return qq or self.settings["owner_umo"] or wechat
 
     def _qq_owner_umo(self):
+        ctx = getattr(self, "context", None)
         qq, _ = owner_sessions(getattr(self.services, "config", {}))
-        if qq and is_qq_private_umo(qq):
+        if qq and is_qq_private_umo(qq, context=ctx):
             return qq
         fallback = str(self.settings.get("owner_umo") or "").strip()
-        return fallback if is_qq_private_umo(fallback) else ""
+        return fallback if is_qq_private_umo(fallback, context=ctx) else ""
 
     def _is_owner(self, umo):
         owners = getattr(getattr(self, "plugin", None), "_share_owner_sessions", None)
@@ -551,7 +554,8 @@ class BiliSurf:
         if self._job_task is not None and not self._job_task.done():
             return
         linked = companion is not None and companion["available"]
-        ready = not await self._quiet(companion=companion) and now >= self.db.get("cooldown_until", 0)
+        cooldown_until = await finish_thread(self.db.get, "cooldown_until", 0)
+        ready = not await self._quiet(companion=companion) and now >= cooldown_until
         if self._closing or settings is not self.settings:
             return
         due_watchlist = None
@@ -562,9 +566,20 @@ class BiliSurf:
             return
         for job in due:
             key = job["key"]
-            if job["kind"] == "watchlist" and now >= job["payload"]["expires_at"]:
-                await finish_thread(self.db.mark, key, "expired", result="expired", continuous=self._continuous_enabled)
-                continue
+            if job["kind"] == "watchlist":
+                payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+                bvid = payload.get("bvid")
+                expires_at = payload.get("expires_at")
+                if (
+                    not isinstance(bvid, str) or not bvid.strip()
+                    or not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool)
+                    or not math.isfinite(expires_at)
+                ):
+                    await finish_thread(self.db.mark, key, "failed", result="corrupt_payload", continuous=self._continuous_enabled)
+                    continue
+                if now >= expires_at:
+                    await finish_thread(self.db.mark, key, "expired", result="expired", continuous=self._continuous_enabled)
+                    continue
             elif job["kind"] == "round" and job["due_at"] < self.day_start():
                 await finish_thread(self.db.mark, key, "skipped", result="day_elapsed")
                 continue
@@ -581,9 +596,9 @@ class BiliSurf:
             if key.startswith("plan:") and self.settings["schedule_mode"] != "manual":
                 if self._before_earliest_surf(_clock()):
                     continue
-                last_start = self.db.get("last_plan_started", 0)
+                last_start = await finish_thread(self.db.get, "last_plan_started", 0)
                 if companion_mode:
-                    last_start = max(last_start, self.db.get("last_round_at", 0))
+                    last_start = max(last_start, await finish_thread(self.db.get, "last_round_at", 0))
                 earliest = last_start + self.settings["min_gap_minutes"] * 60
                 if now < earliest:
                     if datetime.fromtimestamp(earliest).date() == _clock().date():
@@ -609,13 +624,14 @@ class BiliSurf:
                 if self._closing or settings is not self.settings:
                     return
                 if trigger:
-                    if active_slot is not None:
-                        await finish_thread(self._reserve_agenda_slot, active_slot, moment, now)
+                    slot_reservation = (active_slot, moment, now) if active_slot is not None else None
                     if pending_pulse is None:
                         key = "idle:" + uuid.uuid4().hex
                         await finish_thread(self.db.enqueue, key, "round", {}, now)
                         pending_pulse = {"key": key, "kind": "round"}
-                    self._job_task = asyncio.create_task(self._run_job(pending_pulse, watchlist=None))
+                    self._job_task = asyncio.create_task(
+                        self._run_job(pending_pulse, watchlist=None, agenda_slot=slot_reservation)
+                    )
                     return
         if ready and self._can_use_account():
             self._job_task = asyncio.create_task(self._background(self._poll_actions, now))
@@ -740,9 +756,9 @@ class BiliSurf:
     async def _maintenance(self, now):
         if self._can_use_account():
             await self.profile()
-        elif self.db.get("profile_account"):
-            self.db.set("profile", {})
-            self.db.set("profile_account", "")
+        elif await finish_thread(self.db.get, "profile_account"):
+            await finish_thread(self.db.set, "profile", {})
+            await finish_thread(self.db.set, "profile_account", "")
         if self.settings["enabled"] and self._can_use_account():
             await self.refresh_credentials(scheduled=True)
 
@@ -762,10 +778,13 @@ class BiliSurf:
             return state["silent"] or state.get("busy", False)
         return False
 
-    async def _run_job(self, job, *, watchlist=None):
+    async def _run_job(self, job, *, watchlist=None, _lease_held=False, agenda_slot=None):
         claimed = False
         settling = False
         started_at = None
+        lease_token = None
+        watched_any = False
+        result = None
         planned = job["key"].startswith("plan:")
         revision = self._schedule_revision
         settings = self.settings
@@ -784,7 +803,14 @@ class BiliSurf:
         try:
             if (not settings["enabled"] or (job["kind"] != "verify" and await self._quiet())
                     or self._closing or settings is not self.settings):
-                return
+                return None
+            if job["kind"] in {"round", "watchlist"} and not _lease_held:
+                lease_token = await focus_lease.try_acquire(
+                    "bili_surf", "刷B站", ttl=420.0, bypass_rest=job["key"].startswith("manual:"),
+                )
+                if lease_token is None:
+                    return None
+                self._focus_token = lease_token
             # finish_thread drains a cancelled claim before re-raising. Preserve its result for rollback.
             def claim():
                 nonlocal claimed
@@ -792,21 +818,49 @@ class BiliSurf:
 
             await finish_thread(claim)
             if not claimed:
-                return
+                return None
             if self._closing or settings is not self.settings or stale_plan():
                 settling = True
                 await release_claim()
-                return
+                return None
+            budget_checked = False
+            if (job["kind"] == "round" and watchlist is None
+                    and self._round_needs_continuous_budget(settings)
+                    and await finish_thread(self.db.watch_count, self.day_start()) < settings["daily_watch_limit"]):
+                ok_budget, budget_reason, budget_detail = await self._check_continuous_budget()
+                if not ok_budget:
+                    logger.info(
+                        "B站沉浸追片预算预检未通过，延后本轮 [reason=%s%s]",
+                        budget_reason or "unknown",
+                        f", {budget_detail}" if budget_detail else "",
+                    )
+                    settling = True
+                    await finish_thread(self.db.mark, job["key"], "pending", due_at=time.time() + 30 * 60)
+                    return "retry"
+                budget_checked = True
+            if agenda_slot is not None:
+                slot_bounds, slot_moment, slot_now = agenda_slot
+                await finish_thread(self._reserve_agenda_slot, slot_bounds, slot_moment, slot_now)
             if job["kind"] == "round":
                 self._running = True
                 started_at = time.time()
                 if watchlist is None:
-                    result = await self._round()
+                    result = await self._round(_budget_checked=budget_checked)
+                    watched_any = isinstance(result, str) and result.startswith("watched:") and result != "watched:0"
                 else:
-                    await self._run_job(watchlist)
-                    result = "watchlist"
+                    wl_result = await self._run_job(watchlist, _lease_held=True)
+                    if wl_result == "retry" or wl_result is None:
+                        result = "retry"
+                    elif wl_result == "callback_retry":
+                        result = "watchlist_callback_retry"
+                    elif wl_result == "watched":
+                        result = "watchlist"
+                    else:
+                        result = "watched:0"
+                    watched_any = wl_result in ("watched", "callback_retry")
             elif job["kind"] == "watchlist":
                 result = await self._watchlist(job)
+                watched_any = result in ("watched", "callback_retry")
             else:
                 payload = job["payload"]
                 if payload.get("account") != self._account_hash():
@@ -817,10 +871,11 @@ class BiliSurf:
                         result = "account_changed"
             # A cancellation during the final write must not requeue a completed action.
             settling = True
-            if result == "retry":
+            if result in ("retry", "callback_retry"):
                 await finish_thread(self.db.mark, job["key"], "pending", due_at=time.time() + 30 * 60)
             else:
                 await finish_thread(self.db.mark, job["key"], "done", result=result, continuous=self._continuous_enabled)
+            return result
         except asyncio.CancelledError:
             if claimed and not settling:
                 try:
@@ -838,26 +893,32 @@ class BiliSurf:
                         await finish_thread(self.db.mark, job["key"], "skipped", result="failed", continuous=self._continuous_enabled)
             except Exception as recovery_error:
                 logger.warning(f"B站任务失败处理异常 ({type(recovery_error).__name__})")
+            return None
         finally:
-            if claimed:
-                try:
+            try:
+                if claimed:
                     try:
-                        if job["kind"] in {"round", "watchlist"} and self._watch_log_dirty and not self._closing:
-                            self._watch_log_dirty = False
-                            if await self.safe_read(finish_thread(self.db.export_watch_log), None) is None:
-                                self._watch_log_dirty = True
-                    finally:
-                        if started_at is not None:
-                            self._running = False
+                        try:
+                            if job["kind"] in {"round", "watchlist"} and self._watch_log_dirty and not self._closing:
+                                self._watch_log_dirty = False
+                                if await self.safe_read(finish_thread(self.db.export_watch_log), None) is None:
+                                    self._watch_log_dirty = True
+                        finally:
+                            if started_at is not None:
+                                self._running = False
+                                if result != "retry":
+                                    def record_round():
+                                        self.db.set("last_round_at", time.time())
+                                        if planned:
+                                            self.db.set("last_plan_started", started_at)
 
-                            def record_round():
-                                self.db.set("last_round_at", time.time())
-                                if planned:
-                                    self.db.set("last_plan_started", started_at)
-
-                            await finish_thread(record_round)
-                except Exception as error:
-                    logger.warning(f"B站任务收尾失败 ({type(error).__name__})")
+                                    await finish_thread(record_round)
+                    except Exception as error:
+                        logger.warning(f"B站任务收尾失败 ({type(error).__name__})")
+            finally:
+                if lease_token is not None:
+                    self._focus_token = None
+                    await focus_lease.release(lease_token, skip_rest=not watched_any)
 
     async def _chat_topics(self, settings):
         if not settings["chat_topics"]:
@@ -889,11 +950,22 @@ class BiliSurf:
             topics = await self._chat_topics(settings)
             recent = await finish_thread(self.db.get, "recent_queries", [])
             avoid = (*settings["avoid_tags"], *settings.get("blocked_words", ()))
+            spark = focus_lease.take_spark(
+                "bili_surf",
+                prob=0.45,
+                accept=lambda kw: (
+                    bool(_QUERIES.fullmatch(kw))
+                    and kw not in recent
+                    and not any(word in kw for word in avoid)
+                ),
+            )
+            if spark:
+                chosen.append(spark)
             weights = {}
             for group, weight in ((settings["explore_seeds"], 1), (settings["prefer_tags"], 2),
                                   ([t for t in topics if t in TOPICS], 3)):
                 for term in group:
-                    if (_QUERIES.fullmatch(term) and term not in recent
+                    if (_QUERIES.fullmatch(term) and term not in recent and term not in chosen
                             and not any(word in term for word in avoid)):
                         weights[term] = weights.get(term, 0) + weight
             while weights and len(chosen) < 2:
@@ -934,7 +1006,23 @@ class BiliSurf:
     def _continuous_enabled(self):
         return self._continuous_config.get("bili_continuous_watch_enabled") is True
 
-    async def _round(self):
+    def _round_needs_continuous_budget(self, settings=None):
+        if not self._continuous_enabled:
+            return False
+        active = settings or self.settings
+        cfg = getattr(getattr(self, "services", None), "config", None)
+        if cfg is not None and not getattr(cfg, "enable_video_visual_understanding", True):
+            return False
+        if active.get("strategy") == "subtitle_only" or active.get("frame_limit") == 0:
+            return False
+        return True
+
+    async def _check_continuous_budget(self, cw_cfg=None):
+        from ..continuous_watch import check_budget, options
+        cfg = cw_cfg if cw_cfg is not None else options(self._continuous_config)
+        return await check_budget(self.context, self.services.data_dir, cfg)
+
+    async def _round(self, *, _budget_checked=False):
         settings = self.settings
         limit = min(settings["per_round_limit"], max(0, settings["daily_watch_limit"] - await finish_thread(self.db.watch_count, self.day_start())))
         account = _uid(self)
@@ -951,49 +1039,119 @@ class BiliSurf:
         pending = []
         if self._continuous_enabled:
             from ..continuous_watch import Bookmarks, options
-            marks = await finish_thread(Bookmarks, self.db, options(self._continuous_config), self._account_hash())
+            cw_cfg = options(self._continuous_config)
+            if not _budget_checked and self._round_needs_continuous_budget(settings):
+                ok_budget, budget_reason, budget_detail = await self._check_continuous_budget(cw_cfg)
+                if not ok_budget:
+                    logger.info(
+                        "B站沉浸追片预算预检未通过，跳过本轮 [reason=%s%s]",
+                        budget_reason or "unknown",
+                        f", {budget_detail}" if budget_detail else "",
+                    )
+                    return "retry"
+            marks = await finish_thread(Bookmarks, self.db, cw_cfg, self._account_hash())
             for row in await finish_thread(marks.rows):
                 if await finish_thread(self.db.seen, row["bvid"], row["page"]):
                     await finish_thread(marks.delete, (row["bvid"], row["page"]))
                 elif row["page"] == 1:
                     pending.append(dict(bvid=row["bvid"], source="resume"))
-        if pending:
-            picks = pending
-        else:
-            discovered = await self._discover(settings)
-            now = time.time()
-            history = await finish_thread(self.db.feedback, now)
-            pool = bili_pool(discovered, settings, history, now)
-            if not pool:
-                return "no_candidates"
-            picks = await select_batch(self, "BILI", pool, history, limit)
         count, best = 0, None
-        for item in picks:
-            bvid = item["bvid"]
-            if await self._quiet() or not self.settings["enabled"] or count >= min(limit, self.settings["per_round_limit"]):
-                break
-            if account != _uid(self) or time.time() < await finish_thread(self.db.get, "cooldown_until", 0):
-                break
-            if await finish_thread(self.db.seen, bvid):
-                continue
-            result = await self._watch(bvid, 1, candidate=item)
-            if result == "paused":
-                if best and account == _uid(self) and self.settings["share_enabled"] and gate:
+        tried = set()
+        lease_lost = False
+
+        async def _consume(picks):
+            nonlocal count, best, lease_lost
+            for item in picks:
+                bvid = item["bvid"]
+                if (getattr(self, "_closing", False) or await self._quiet() or not self.settings["enabled"]
+                        or count >= min(limit, self.settings["per_round_limit"])):
+                    return "stopped"
+                if account != _uid(self) or time.time() < await finish_thread(self.db.get, "cooldown_until", 0):
+                    return "stopped"
+                if bvid in tried or await finish_thread(self.db.seen, bvid):
+                    tried.add(bvid)
+                    continue
+                tried.add(bvid)
+                if getattr(self, "_focus_token", None):
+                    if not await focus_lease.renew(self._focus_token, ttl=420.0):
+                        lease_lost = True
+                        logger.info("B站专注租约已失租，提前结束本轮")
+                        return "stopped"
+                result = await self._watch(bvid, 1, candidate=item)
+                if result == "paused":
+                    return "paused"
+                if result:
+                    if not self._continuous_enabled or not result.get("write_blocked"):
+                        count += 1
+                    if getattr(self, "_focus_token", None):
+                        if not await focus_lease.renew(self._focus_token, ttl=420.0):
+                            lease_lost = True
+                            logger.info("B站专注租约已失租，跳过后续互动并结束本轮")
+                            return "stopped"
+                    if account != _uid(self):
+                        return "stopped"
+                    if result.get("write_blocked") or result.get("interaction_disabled"):
+                        continue
+                    await self._react(result)
+                    if (result.get("worth_share_owner") and result["score"] >= self.settings["share_min_score"]
+                            and result.get("author_mid") not in self.settings["blocked_uids"]
+                            and (not best or result["score"] > best["score"])):
+                        best = result
+            return "done"
+
+        round_base_idle = None
+        if pending and settings.get("schedule_mode") == "companion" and getattr(self, "context", None) is not None:
+            round_state = await companion_state(self.context, self.owner_umo)
+            if round_state.get("available"):
+                round_base_idle = round_state.get("idle_ready_at") or 0
+
+        status = "done"
+        if pending:
+            status = await _consume(pending)
+            if status == "paused":
+                if not lease_lost and best and account == _uid(self) and self.settings["share_enabled"] and gate:
                     self._defer(best)
                 return f"watched:{count}"
-            if result:
-                if not self._continuous_enabled or not result.get("write_blocked"):
-                    count += 1
-                if account != _uid(self):
-                    break
-                if result.get("write_blocked") or result.get("interaction_disabled"):
-                    continue
-                await self._react(result)
-                if (result.get("worth_share_owner") and result["score"] >= self.settings["share_min_score"]
-                        and result.get("author_mid") not in self.settings["blocked_uids"]
-                        and (not best or result["score"] > best["score"])):
-                    best = result
-        if best and account == _uid(self) and self.settings["share_enabled"] and gate:
+
+        if status == "done":
+            active_settings = self.settings
+            daily_left = max(0, active_settings["daily_watch_limit"] - await finish_thread(self.db.watch_count, self.day_start()))
+            remaining = min(min(limit, active_settings["per_round_limit"]) - count, daily_left)
+            blocked = (
+                remaining <= 0
+                or getattr(self, "_closing", False)
+                or not active_settings["enabled"]
+                or account != _uid(self)
+                or time.time() < await finish_thread(self.db.get, "cooldown_until", 0)
+            )
+            if not blocked and pending:
+                if round_base_idle is not None:
+                    state = await companion_state(self.context, self.owner_umo)
+                    blocked = bool(
+                        state.get("busy", False)
+                        or (state.get("available") and (state.get("idle_ready_at") or 0) > round_base_idle)
+                        or await self._quiet(companion=state)
+                    )
+                else:
+                    blocked = bool(await self._quiet())
+            if not blocked:
+                discovered = await self._discover(active_settings)
+                if tried:
+                    discovered = [item for item in discovered if item.get("bvid") not in tried]
+                now = time.time()
+                history = await finish_thread(self.db.feedback, now)
+                pool = bili_pool(discovered, active_settings, history, now)
+                if not pool:
+                    if not pending:
+                        return "no_candidates"
+                else:
+                    picks = await select_batch(self, "BILI", pool, history, remaining)
+                    if await _consume(picks) == "paused":
+                        if not lease_lost and best and account == _uid(self) and self.settings["share_enabled"] and gate:
+                            self._defer(best)
+                        return f"watched:{count}"
+
+        if not lease_lost and best and account == _uid(self) and self.settings["share_enabled"] and gate:
             quiet = await self._quiet()
             if account != _uid(self):
                 return f"watched:{count}"
@@ -1017,10 +1175,19 @@ class BiliSurf:
         with tempfile.TemporaryDirectory(prefix="bili-surf-") as temporary:
             storyboard_path = Path(temporary) / "storyboard.jpg"
             owner = getattr(self, "owner_umo", settings.get("owner_umo", ""))
-            evidence = await self.safe_read(self.services.discussion.read_video(
-                _ref(bvid, page), umo=owner, strategy=settings["strategy"], force_visual=force_visual,
+            is_resume = candidate.get("source") == "resume"
+            read_kwargs = dict(
+                umo=owner, strategy=settings["strategy"], force_visual=force_visual,
                 frame_limit=settings["frame_limit"], max_duration=settings["max_duration_minutes"] * 60, surf=True,
                 storyboard_path=storyboard_path, surf_worker=self,
+            )
+            if is_resume and session:
+                from ..continuous_watch import Bookmarks, options
+                marks = await finish_thread(Bookmarks, self.db, options(self._continuous_config), session[1], task_key)
+                if bm_identity := await finish_thread(marks.identity, (bvid, page)):
+                    read_kwargs["skip_judge"] = bm_identity
+            evidence = await self.safe_read(self.services.discussion.read_video(
+                _ref(bvid, page), **read_kwargs,
             ), {})
             if session and (self._closing or not self.settings["enabled"] or session[1] != self._account_hash() or session[-1] != self._watch_generation
                             or not self._continuous_enabled):
@@ -1060,11 +1227,19 @@ class BiliSurf:
                 base_idle = (await companion_state(self.context, self.owner_umo)).get("idle_ready_at") or 0
 
                 async def occupied():
+                    if getattr(self, "_focus_token", None):
+                        if not await focus_lease.renew(self._focus_token, ttl=420.0):
+                            logger.info("B站长视频专注租约已失租，暂停续看")
+                            return True
                     state = await companion_state(self.context, self.owner_umo)
                     return (state.get("busy", False)
                             or (state.get("available") and (state.get("idle_ready_at") or 0) > base_idle)
                             or await self._quiet(companion=state))
 
+                if getattr(self, "_focus_token", None):
+                    if not await focus_lease.renew(self._focus_token, ttl=420.0):
+                        logger.info("B站长视频专注租约已失租，跳过本批观看")
+                        return None if task_key else "paused"
                 state = await run_batch(self, identity, page, duration, evidence["segments"],
                                         options(self._continuous_config), valid, occupied, task_key)
                 if isinstance(state, str):
@@ -1077,13 +1252,20 @@ class BiliSurf:
                 score = _interest_score(state)
                 if score is None:
                     return None
+                hooks = [a["note"] for a in memory["anchors"] if isinstance(a, dict) and a.get("note")]
+                if not hooks and last:
+                    hooks = [last[:35]]
+                worth_comment = memory.get("worth_comment")
+                if not isinstance(worth_comment, bool):
+                    worth_comment = bool(score >= settings["comment_min_score"] and hooks)
                 answer = dict(objective_fact=memory["summary"], first_impression=first, anchors=memory["anchors"],
                               my_reaction=first if first == last else f"最初：{first}；看完：{last}",
-                              score=score, hooks=[a["note"] for a in memory["anchors"]],
+                              score=score, hooks=hooks, worth_comment=worth_comment,
                               craving=memory.get("craving", ""))
                 level = "visual+audio" if state["audio"] else "visual_only"
+                discussion = _watch_discussion(evidence)
                 record = await self._complete_watch(bvid, page, candidate, force_visual, evidence, level,
-                                                  duration, settings, answer, "", "", "", valid, account=account)
+                                                  duration, settings, answer, "", discussion, "", valid, account=account)
                 if record:
                     from ..continuous_watch import cleanup
                     await cleanup(self.services.data_dir, identity, self.db, options(self._continuous_config))
@@ -1229,6 +1411,8 @@ class BiliSurf:
             record.update(interaction_disabled=True, worth_comment=False, worth_share_owner=False)
         elif valid or record["worth_share_owner"]:
             record["worth_share_owner"] = score >= self.settings["share_min_score"]
+            if valid:
+                record["worth_comment"] = bool(record["worth_comment"] and score >= self.settings["comment_min_score"])
         if "hooks" not in answer:
             record["legacy_watch_format"] = True
         if valid:
@@ -1254,7 +1438,26 @@ class BiliSurf:
             return None
         self._watch_log_dirty = True
         await finish_thread(self.db.add_action, "l2" if level in {"visual+audio", "visual_only"} else "l1", bvid)
-        if not getattr(self, "_closing", False) and self.settings["enabled"]:
+        if not record.get("write_blocked") and not record.get("interaction_disabled"):
+            spark_kw = (
+                record.get("craving")
+                or next((t.strip() for t in record.get("tags", ()) if isinstance(t, str) and 2 <= len(t.strip()) <= 12), "")
+                or (tname if 2 <= len(tname) <= 12 else "")
+            )
+            journal = getattr(getattr(self, "services", None), "surf_journal", None)
+            if journal is not None and score >= 6.0:
+                try:
+                    await finish_thread(
+                        journal.record, "bili", record["title"],
+                        record["my_reaction"] or record["objective_fact"],
+                        score=score, mood_tag=tname,
+                        spark_keywords=[spark_kw] if spark_kw else (),
+                    )
+                except Exception as exc:
+                    logger.debug("Bili surf journal skipped (%s)", type(exc).__name__)
+            if score >= 7.5 and spark_kw:
+                focus_lease.emit_spark(spark_kw, "bili_surf")
+        if not self._closing and self.settings["enabled"]:
             try:
                 await self._maybe_apply_food_craving(record, account=watch_account)
             except Exception as exc:
@@ -1432,13 +1635,13 @@ class BiliSurf:
             await self._highlight(record)
             return "watched"
         if await self._quiet(umo):
-            return "retry"
+            return "callback_retry"
         note = " ".join(safe_text(payload.get("owner_note")).split())[:180]
         details = {**record, "owner_note": note, "evidence_level_cn": EVIDENCE_CN[record["evidence_level"]]}
         prompt = render(WATCHLIST_CALLBACK_PROMPT, **details)
         text = (await self.ask(prompt, purpose="BILI_WATCHLIST", umo=umo)).strip()[:600]
         if not text and self.db.running(job["key"]):
-            return "retry"
+            return "callback_retry"
         if text and text.upper() != "SKIP" and self._is_owner(umo) and self.db.running(job["key"]):
             if note:
                 text = f"「{note}」\n{text}"
@@ -1446,7 +1649,7 @@ class BiliSurf:
                                     lambda: self._deliver(umo, text, job["key"], watchlist=True), callback_umo=umo,
                                     can_dispatch=lambda: self.db.running(job["key"]) and self._is_owner(umo))
             if not self.db.action_exists(job["key"]):
-                return "retry"
+                return "callback_retry"
         if self.db.running(job["key"]):
             await self._highlight(record)
         return "watched"
@@ -1468,7 +1671,7 @@ class BiliSurf:
             return
         bvid, page = row["bvid"], row.get("page") or 1
         head = "[B站高光] 刷到《"
-        suffix = f'》({row["score"]:g}分)。细聊调 bili_recall("{bvid}") 查观看分库。'
+        suffix = f'》({round(row["score"], 1):g}分)。细聊调 bili_recall("{bvid}") 查观看分库。'
         title = " ".join(row["title"].split())[:max(0, 65 - len(head + suffix))]
         if title:
             async def write():
@@ -1573,13 +1776,16 @@ class BiliSurf:
         if not message or message.upper() == "SKIP":
             gate.record_skip("bili", "model_skip", item_id=key, title=row["title"], score=row["score"])
             return
+        receipt = {}
         if await gate.send(
             "bili", row["title"], link, row["objective_fact"], message, key,
             score=row["score"], min_score=self.settings["share_min_score"], item_id=key,
             limit=limit, can_dispatch=eligible, expected_target=preview[0],
-            card=("bili", row["title"], row.get("author"), row.get("pic")),
+            receipt=receipt, card=("bili", row["title"], row.get("author"), row.get("pic")),
         ):
-            self.db.add_action("share", bvid, operation_key=key, payload={"text": message, "url": link})
+            self.db.add_action("share", bvid, operation_key=key, payload={
+                "text": receipt.get("text", message), "url": link if receipt.get("url_sent") else "",
+            })
             self._watch_log_dirty = True
         elif account == self._account_hash() and gate.deferred(key):
             self._defer(row, expires)

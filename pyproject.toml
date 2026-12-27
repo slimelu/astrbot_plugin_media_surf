@@ -1,7 +1,7 @@
 [project]
 name = "astrbot_plugin_media_surf"
-description = "Media reader for 13 platforms with optional scheduled browsing for AstrBot 4.30+"
-version = "3.5.0"
+description = "Media reader for 13 platforms with optional scheduled browsing and novel shelf for AstrBot 4.30+"
+version = "3.6.0"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 readme = "README.md"
@@ -17,11 +17,16 @@ dependencies = [
   "segno>=1.5",
   "requests>=2.31",
   "Pillow>=10.0",
+  "beautifulsoup4>=4.12",
+  "defusedxml>=0.7.1",
+  "lxml>=5.0",
   "pywin32>=306; sys_platform == \"win32\"",
 ]
 
 [project.optional-dependencies]
 douyin = ["playwright>=1.40", "psutil>=5.9"]
+xhs = ["playwright>=1.40", "opencv-python>=4.8", "numpy>=1.26"]
+browser-qr = ["playwright>=1.40", "opencv-python>=4.8", "numpy>=1.26"]
 wechat = ["curl_cffi>=0.7"]
 
 [tool.ruff]

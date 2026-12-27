@@ -66,8 +66,9 @@ async def test_unlisted_bar_cannot_be_published_to_or_liked():
 @pytest.mark.asyncio
 async def test_automatic_thread_chooses_only_a_configured_bar_with_quota():
     dive = object.__new__(Dive)
+    dive.client = None
     dive.config = {"enabled": True, "BARS": ["甲", "乙"], "ENABLE_NEW_THREAD": True}
-    dive.store = NS(thread_available=lambda bar, *a: bar == "乙")
+    dive.store = NS(thread_available=lambda bar, *a: bar == "乙", roam_read_only=lambda bar: False)
     dive.writable = lambda: True
     dive.materials = AsyncMock(return_value=[])
     dive.gallery = NS(prompt_context=lambda **kwargs: "")
@@ -100,10 +101,16 @@ async def test_bili_recall_only_reads_in_an_authorized_owner_session():
     plugin._terminating = False
     plugin._media_requests = set()
     plugin._services = NS(config=PluginConfig(owner_qq_umo=owner))
+    plugin.context = NS(get_platform_inst=lambda pid: NS(meta=lambda: NS(id=pid), self_id="bot-1"))
     plugin.surf = NS(recall=Mock(return_value=[{"title":"示例"}]), settings={"owner_umo":""})
     plugin.tieba_dive = NS(config={})
     def event(umo, group=""):
-        return NS(unified_msg_origin=umo, get_group_id=lambda:group, is_private_chat=lambda:not group)
+        platform, _, sender = umo.partition(":")
+        _, _, sender = sender.partition(":")
+        return NS(
+            unified_msg_origin=umo, get_group_id=lambda: group, is_private_chat=lambda: not group,
+            get_platform_id=lambda: platform, get_sender_id=lambda: sender, get_self_id=lambda: "bot-1",
+        )
     for scope in (event("demo:FriendMessage:guest"), event("demo:GroupMessage:room", "room")):
         assert "示例" not in await plugin.bili_recall(scope)
     plugin.surf.recall.assert_not_called()
@@ -136,7 +143,7 @@ async def test_pausing_all_shares_stops_pending_delivery_before_reservation(tmp_
     from astrbot_plugin_media_surf.media.core import host_bridge
     from astrbot_plugin_media_surf.media.core.share_gate import ShareGate
     ctx = NS(send_message=AsyncMock(return_value=True))
-    gate = ShareGate(ctx, tmp_path, lambda: ("demo:FriendMessage:11",""),
+    gate = ShareGate(ctx, tmp_path, lambda: ("qq:FriendMessage:11",""),
                      clock=lambda:datetime(2026, 1, 2, 12).timestamp())
     async def cancel(*args):
         gate.daily_limit = 0

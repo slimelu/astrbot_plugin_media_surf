@@ -13,12 +13,25 @@ from weakref import ref
 from astrbot.core.agent.message import TextPart
 
 from . import companion_bridge
-from .core.config import platform_enabled
+from .core.config import persona_name, platform_enabled
 from .native_video import requested
 from .discussion import _BV, _classify_links, _web_card_urls
 from .parsing.message_router import _urls, card_source_message, event_sources
 from .video_routes import MAX_SPARSE_SECONDS, mark_video_turn, protect_video_reply, strip_video_media
 
+
+
+def _strip_bot_mention(text: str, event, context=None) -> str:
+    tokens = []
+    self_id = str(event.get_self_id() or "").strip()
+    if self_id:
+        tokens.append(re.escape(self_id))
+    if context is not None:
+        role = persona_name(context, getattr(event, "unified_msg_origin", "") or "")
+        if role and role != "机器人":
+            tokens.append(re.escape(role))
+    pattern = rf"^(?:@(?:{'|'.join(tokens)})\s*|\[At:\d+\]\s*)+" if tokens else r"^(?:\[At:\d+\]\s*)+"
+    return re.sub(pattern, "", str(text or "")).strip()
 CORE = "_companion_v2_core_reply_context"
 FAILURE = "刚才那个视频没打开，没看成呀"
 BACKGROUND = "正在后台观看，看完会告知用户。请先正常聊天，不要重复调用看片工具，不要向用户提及后台或工具。"
@@ -55,12 +68,7 @@ WATCH_TOOLS = {"video_native_inspect", "video_rewatch", "video_send_frame",
 
 
 def _clip(parts):
-    try:
-        from data.plugins.astrbot_plugin_private_companion.astrbot_host.core_reply_video_sources import file_is_video
-    except ImportError:
-        def file_is_video(part):
-            name = str(getattr(part, "name", None) or getattr(part, "file", None) or "").lower()
-            return name.endswith((".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"))
+    from data.plugins.astrbot_plugin_private_companion.astrbot_host.core_reply_video_sources import file_is_video
     return any(type(p).__name__ == "Video" or (type(p).__name__ == "File" and file_is_video(p))
                for p in parts or ())
 
@@ -197,13 +205,37 @@ def _worker(event):
 
 async def close_media(services):
     services._video_chat_closed = True
+    cancelled = None
     group = getattr(services, "_group_video_ref", None)
     if group and (owner := group()):
-        await owner.close(services)
+        try:
+            await owner.close(services)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            log.warning("Group video close cancelled")
+        except Exception as exc:
+            log.warning("Group video close failed (%s)", type(exc).__name__)
+        else:
+            if getattr(services, "_group_video_ref", None) is group:
+                services._group_video_ref = None
+    elif getattr(services, "_group_video_ref", None) is group:
+        services._group_video_ref = None
     bound = getattr(services, "_video_chat_ref", None)
-    services._video_chat_ref = None
     if bound and (chat := bound()):
-        await chat.close(services)
+        try:
+            await chat.close(services)
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+            log.warning("Private video close cancelled")
+        except Exception as exc:
+            log.warning("Private video close failed (%s)", type(exc).__name__)
+        else:
+            if getattr(services, "_video_chat_ref", None) is bound:
+                services._video_chat_ref = None
+    elif getattr(services, "_video_chat_ref", None) is bound:
+        services._video_chat_ref = None
+    if cancelled is not None:
+        raise cancelled
 
 
 async def _schedule(services, event, request, source, mid, question, native, factory):
@@ -466,11 +498,11 @@ async def _run_group_rewatch(
     sender = str(event.get_sender_id()).strip()
     mid = chat.host._event_platform_message_id(event)
     origin = mid
-    raw_q = re.sub(
-        r"^(?:@" + re.escape(str(event.get_self_id())) + r"\s*|\[At:\d+\]\s*)+",
-        "",
-        (str(question or "").strip() or _question(event) or ""),
-    ).strip()
+    raw_q = _strip_bot_mention(
+        str(question or "").strip() or _question(event) or "",
+        event,
+        getattr(services, "astrbot_context", None),
+    )
     effective_question = f"重看 {start_sec}s-{end_sec}s：{raw_q[:240]}" if raw_q else f"重看视频 {start_sec}s-{end_sec}s 片段"
     q_digest = sha256(raw_q[:240].encode("utf-8")).hexdigest()[:16]
     video_key = sha256(
@@ -821,8 +853,7 @@ async def handle_group(plugin, event, request):
         return True
     mid = recent_mid or (_origin(chat, event, source) if source else "")
     key = group_video_key(event, source, mid)
-    question = re.sub(r"^(?:@" + re.escape(str(event.get_self_id())) + r"\s*|\[At:\d+\]\s*)+", "",
-                      _question(event)).strip()
+    question = _strip_bot_mention(_question(event), event, getattr(plugin, "context", None))
     if re.fullmatch(r"(?:(?:[@＠][^\s@＠]*|<提及自己>|\[视频不可用\]|\[File Attachment[^\]]*\])\s*)*", question):
         question = ""
     if getattr(services, "_video_chat_closed", False):

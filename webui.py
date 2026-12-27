@@ -15,6 +15,8 @@ import secrets
 import shutil
 import sqlite3
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Mapping
 from contextlib import closing
 from datetime import date, datetime, timedelta
@@ -25,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
+import aiohttp
 from astrbot.core.provider.register import llm_tools
 from astrbot.api.web import (
     error_response,
@@ -33,6 +36,8 @@ from astrbot.api.web import (
 )
 
 from .media import activity, daily_brief_web, xhs_surf
+from .media.novel_read import service as novel_read_svc
+from .media.novel_read.sources import NetworkSourceError
 from .media.activity import MediaActivity, PLATFORMS
 from .media.core import share_gate
 from .media.media_io import find_ffmpeg
@@ -55,6 +60,7 @@ if TYPE_CHECKING:
 
 
 PLUGIN = "astrbot_plugin_media_surf"
+CODEX_LANE_ORDER: tuple[str, ...] = ("astra63_chat", "astra63_fast", "astra63", "astra63_surf")
 PLATFORM_SWITCHES: tuple[tuple[str, str], ...] = (
     ("enable_bilibili_read", "B 站"),
     ("enable_douyin_read", "抖音"),
@@ -67,10 +73,10 @@ PLATFORM_SWITCHES: tuple[tuple[str, str], ...] = (
 
 _DEFAULTS = PluginConfig()
 MEDIA_BOOL_DEFAULTS = dict.fromkeys((
-    "enable_bcut", "auto_read_video_links", *(key for key, _ in PLATFORM_SWITCHES),
+    "auto_read_video_links", *(key for key, _ in PLATFORM_SWITCHES),
     "enable_video_visual_understanding", "discussion_allow_audio_asr", "enable_card_unpacker",
     "enable_forward_video", "enable_video_rewatch", "enable_read_image_url",
-), True) | {"enable_owner_documents": False}
+), True) | {"enable_bcut": False, "enable_owner_documents": False}
 MEDIA_INT_LIMITS = {key: (*bounds, getattr(_DEFAULTS, key)) for key, bounds in MEDIA_BOUNDS.items()}
 MEDIA_STR_DEFAULTS = dict.fromkeys(("video_visual_provider_id", "vision_provider_id", "video_stt_provider_id"), "")
 
@@ -93,6 +99,7 @@ MEDIA_FIELDS = frozenset({
 
 WORKBENCH_SECTIONS = {
     "xhs_surf": xhs_surf.DEFAULTS,
+    "novel_read": novel_read_svc.DEFAULTS,
     "public_persona": {"mode": "name", "persona_id": "", "custom_prompt": ""},
     "douyin_surf": {"enabled": False, "share_enabled": False, "rounds_per_day": 2, "per_round_limit": 3, "min_gap_minutes": 150},
     "hot_topics": {"enabled": False, "share_enabled": False},
@@ -116,6 +123,10 @@ def _workbench_patch(body):
             if group == "xhs_surf":
                 if not xhs_surf.valid(key, value):
                     raise ValueError("小红书冲浪参数超出范围或格式不正确")
+                continue
+            if group == "novel_read":
+                if not novel_read_svc.valid_setting(key, value):
+                    raise ValueError("小说阅读参数超出范围或格式不正确")
                 continue
             if type(value) is not type(defaults[key]):
                 raise ValueError("工作台配置格式不正确")
@@ -411,14 +422,17 @@ class WebUI:
         self.plugin = plugin
         self._id_salt = secrets.token_bytes(32)
         self._save_lock = asyncio.Lock()
+        self._save_tasks: set[asyncio.Task] = set()
         self._qr_lock = asyncio.Lock()
         self._qr_key = ""
         self._qr_phase = "waiting"
         self._qr_expires = 0.0
+        self._closing = False
         self._active = True
         self.tieba_dive = getattr(plugin, 'tieba_dive', None)
         self.routes = (
             ("overview", "GET", self.overview),
+            ("runtime/pulse", "GET", self.runtime_pulse),
             ("douyin/overview", "GET", self.douyin_overview),
             ("douyin/unpause", "POST", self.douyin_unpause),
             ("douyin/qr/start", "POST", self.douyin_qr_start),
@@ -457,6 +471,15 @@ class WebUI:
             ("surf/verify_pm", "GET", self.surf_verify_pm),
             ("surf/run_round", "POST", self.surf_run_round),
             ("surf/reset_breaker", "POST", self.surf_reset_breaker),
+            ("novel/shelf", "GET", self.novel_shelf),
+            ("novel/book", "GET", self.novel_book),
+            ("novel/upload", "POST", self.novel_upload),
+            ("novel/search", "POST", self.novel_search),
+            ("novel/add_online", "POST", self.novel_add_online),
+            ("novel/update", "POST", self.novel_update),
+            ("novel/step", "POST", self.novel_step),
+            ("novel/delete", "POST", self.novel_delete),
+            ("novel/sources/status", "GET", self.novel_sources_status),
         )
         if self.tieba_dive is not None:
             thread_routes = {"threads", "actions", "feeds", "action/create_thread",
@@ -483,6 +506,7 @@ class WebUI:
         return self.plugin.surf
 
     def register(self) -> None:
+        self._closing = False
         self._active = True
         # The optional document ingress is lazy, including after a restart.
         if data_dir := getattr(getattr(self.plugin, "_services", None), "data_dir", None):
@@ -495,12 +519,21 @@ class WebUI:
                 register(f"/{PLUGIN}/{endpoint}", handler, [method], endpoint)
 
     def unregister(self) -> None:
+        self._closing = True
         self._active = False
         self._qr_key, self._qr_phase = "", "expired"
         apis = getattr(self.plugin.context, "registered_web_apis", None)
         if apis is not None:
             handlers = {handler for _, _, handler in self.routes}
             apis[:] = [entry for entry in apis if entry[1] not in handlers]
+
+    async def close(self) -> None:
+        """Stop accepting new config saves and wait for in-flight save tasks to finish."""
+        self.unregister()
+        while pending := [task for task in tuple(self._save_tasks) if not task.done()]:
+            await asyncio.gather(*(asyncio.shield(task) for task in pending), return_exceptions=True)
+
+    aclose = close
 
     # ───────────────────── security & redaction helpers ─────────────────────
 
@@ -570,7 +603,8 @@ class WebUI:
         raw = getattr(self.plugin, "_raw_config", {}) or {}
         for section, keys in (("access", ("owner_qq_umo", "owner_wechat_umo", "OWNER_QQ_UMO", "OWNER_WECHAT_UMO")),
                               ("tieba_dive", ("BDUSS", "STOKEN", "OWNER_QQ_UMO", "OWNER_WECHAT_UMO")),
-                              ("hot_topics", ("fallback_proxy",)), ("bili_surf", ("owner_umo", "owner_user_id"))):
+                              ("hot_topics", ("fallback_proxy",)), ("bili_surf", ("owner_umo", "owner_user_id")),
+                              ("novel_read", ("novel_read_reader_access_token",))):
             group = raw.get(section) or {}
             for key in keys:
                 value = group.get(key)
@@ -702,8 +736,14 @@ class WebUI:
         surf_out["owner_user_id_configured"] = bool(surf["owner_user_id"])
         presets, _ = self._owner_umo_presets()
 
+        workbench = _workbench_values(getattr(self.plugin, "_raw_config", {}) or {})
+        if isinstance(workbench.get("novel_read"), dict) and workbench["novel_read"].get("novel_read_reader_access_token"):
+            workbench["novel_read"] = {
+                **workbench["novel_read"],
+                "novel_read_reader_access_token": "",
+            }
         return {
-            **_workbench_values(getattr(self.plugin, "_raw_config", {}) or {}),
+            **workbench,
             "media": media_out,
             "surf": surf_out,
             "providers": self._list_providers(),
@@ -821,6 +861,272 @@ class WebUI:
         name = persona_name(getattr(self.plugin, "context", None))
         return _ok({"persona_name": name, "account": bili, "surf": surf_data, "tieba": tieba, "clock": clock,
                     "media": media, "providers": providers, "douyin": douyin})
+
+    def _codex_provider(self):
+        context = getattr(self.plugin, "context", None)
+        get_all = getattr(context, "get_all_providers", None)
+        if not callable(get_all):
+            return None
+        matches = [p for p in (get_all() or ()) if is_codex_gateway(p)]
+        if not matches:
+            return None
+        for provider in matches:
+            cfg = getattr(provider, "provider_config", None) or {}
+            pid = str(cfg.get("id") or "").strip()
+            if pid == "codex-astra-63" and getattr(getattr(provider, "client", None), "api_key", None):
+                return provider
+        for provider in matches:
+            if getattr(getattr(provider, "client", None), "api_key", None):
+                return provider
+        return matches[0]
+
+    async def _probe_codex_runtime(self) -> dict[str, Any]:
+        offline_lanes = {name: {"status": "offline", "busy": None} for name in CODEX_LANE_ORDER}
+        empty_quota = {"available": False, "stale": True, "fetched_at": None, "fetched_str": "", "windows": {}}
+        provider = self._codex_provider()
+        if provider is None or CODEX_PORT is None:
+            return {
+                "available": False, "configured": False, "online": False, "state": "unconfigured",
+                "port": CODEX_PORT, "latency_ms": None, "lanes": offline_lanes, "quota": empty_quota,
+            }
+        api_key = getattr(getattr(provider, "client", None), "api_key", None)
+        if not isinstance(api_key, str) or not api_key.strip():
+            probe = await _probe(CODEX_PORT)
+            lanes = {name: {"status": "unreported" if probe["up"] else "offline", "busy": None}
+                     for name in CODEX_LANE_ORDER}
+            return {
+                "available": bool(probe["up"]), "configured": True, "online": bool(probe["up"]),
+                "state": "no_auth" if probe["up"] else "offline",
+                "port": CODEX_PORT, "latency_ms": probe["latency_ms"], "lanes": lanes, "quota": empty_quota,
+            }
+        started = time.monotonic()
+        url = f"http://127.0.0.1:{CODEX_PORT}/v1/codex/rate_limits"
+        try:
+            async with asyncio.timeout(1.4):
+                async with aiohttp.ClientSession(
+                    headers={"Authorization": f"Bearer {api_key.strip()}"},
+                    trust_env=False,
+                ) as client:
+                    async with client.get(
+                        url,
+                        allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=1.2),
+                    ) as resp:
+                        if resp.status != 200:
+                            return {
+                                "available": False, "configured": True, "online": False, "state": "offline",
+                                "port": CODEX_PORT, "latency_ms": None, "lanes": offline_lanes, "quota": empty_quota,
+                            }
+                        payload = await resp.json()
+        except TimeoutError:
+            return {
+                "available": False, "configured": True, "online": False, "state": "timeout",
+                "port": CODEX_PORT, "latency_ms": None, "lanes": offline_lanes, "quota": empty_quota,
+            }
+        except Exception:
+            return {
+                "available": False, "configured": True, "online": False, "state": "offline",
+                "port": CODEX_PORT, "latency_ms": None, "lanes": offline_lanes, "quota": empty_quota,
+            }
+        latency_ms = round((time.monotonic() - started) * 1000)
+        if not isinstance(payload, Mapping) or payload.get("ok") is not True:
+            return {
+                "available": False, "configured": True, "online": False, "state": "offline",
+                "port": CODEX_PORT, "latency_ms": None, "lanes": offline_lanes, "quota": empty_quota,
+            }
+        raw_lanes = payload.get("lanes") if isinstance(payload.get("lanes"), Mapping) else {}
+        lanes: dict[str, dict[str, Any]] = {}
+        for name in CODEX_LANE_ORDER:
+            entry = raw_lanes.get(name)
+            if isinstance(entry, Mapping) and type(entry.get("busy")) is bool:
+                is_busy = entry["busy"]
+                lanes[name] = {"status": "busy" if is_busy else "idle", "busy": is_busy}
+            else:
+                lanes[name] = {"status": "unreported", "busy": None}
+        windows_out: dict[str, dict[str, Any]] = {}
+        raw_windows = payload.get("windows")
+        if isinstance(raw_windows, list):
+            for item in raw_windows:
+                if not isinstance(item, Mapping):
+                    continue
+                wname = item.get("name")
+                if wname not in ("5h", "7d"):
+                    continue
+                used = item.get("used_percent")
+                resets_at = item.get("resets_at")
+                window_mins = item.get("window_mins")
+                if (type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100):
+                    continue
+                reset_val = float(resets_at) if type(resets_at) in (int, float) and math.isfinite(resets_at) and resets_at > 0 else 0.0
+                mins_val = int(window_mins) if type(window_mins) is int and window_mins > 0 else (300 if wname == "5h" else 10080)
+                windows_out[wname] = {
+                    "used_percent": round(float(used), 1),
+                    "resets_at": reset_val,
+                    "resets_str": _format_ts(reset_val, "%m-%d %H:%M") if reset_val > 0 else "",
+                    "window_mins": mins_val,
+                }
+        fetched_raw = payload.get("fetched_at")
+        fetched_at = float(fetched_raw) if type(fetched_raw) in (int, float) and math.isfinite(fetched_raw) and fetched_raw > 0 else None
+        available = bool(payload.get("available") is True and windows_out)
+        stale = bool(payload.get("stale") is True or not available)
+        return {
+            "available": True,
+            "configured": True,
+            "online": True,
+            "state": "ok",
+            "port": CODEX_PORT,
+            "latency_ms": latency_ms,
+            "lanes": lanes,
+            "quota": {
+                "available": available,
+                "stale": stale,
+                "fetched_at": fetched_at,
+                "fetched_str": _format_ts(fetched_at, "%m-%d %H:%M") if fetched_at else "",
+                "windows": windows_out,
+            },
+        }
+
+    def _read_route_d_pulse(self) -> dict[str, Any]:
+        from .media import continuous_watch
+
+        raw = getattr(self.plugin, "_raw_config", {}) or {}
+        cw_raw = raw.get("continuous_watch") if isinstance(raw.get("continuous_watch"), Mapping) else {}
+        enabled = cw_raw.get("bili_continuous_watch_enabled") is True
+        opts = continuous_watch.options(cw_raw)
+        daily_limit = max(1, int(opts["daily_limit"]))
+        failsafe_limit = int(opts["failsafe_daily_limit"])
+        bookmark_max = int(opts["bookmark_max_count"])
+
+        now = time.time()
+        day_start = now - (now + 28800) % 86400
+        hour = int((now + 28800) % 86400 // 3600)
+        morning_cap = max(1, daily_limit * 1 // 3)
+        afternoon_cap = max(1, daily_limit * 2 // 3)
+        evening_cap = daily_limit
+        phase = 1 if hour < 12 else 2 if hour < 18 else 3
+        phase_label = {1: "早段", 2: "午段", 3: "晚段"}[phase]
+        released_limit = {1: morning_cap, 2: afternoon_cap, 3: evening_cap}[phase]
+
+        today_used = 0
+        today_tokens = 0
+        budget_available = False
+        data_dir = getattr(self.services, "data_dir", None)
+        if data_dir:
+            budget_path = Path(data_dir) / "continuous_budget.sqlite3"
+            if budget_path.is_file():
+                try:
+                    with closing(sqlite3.connect(budget_path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
+                        row = db.execute(
+                            "SELECT COUNT(*), COALESCE(SUM(tokens), 0) FROM surf WHERE ts >= ?",
+                            (day_start,),
+                        ).fetchone()
+                        if row:
+                            today_used = int(row[0] or 0)
+                            today_tokens = int(row[1] or 0)
+                            budget_available = True
+                except (OSError, sqlite3.Error):
+                    budget_available = False
+
+        bookmarks_count = 0
+        store = getattr(self.surf, "db", None)
+        conn = getattr(store, "conn", None)
+        lock = getattr(store, "_lock", None)
+        if conn is not None and lock is not None:
+            try:
+                with lock:
+                    has_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_bookmarks'"
+                    ).fetchone()
+                    if has_table:
+                        row = conn.execute(
+                            "SELECT COUNT(*) FROM watch_bookmarks WHERE schema_ver=1 AND expires_at>?",
+                            (now,),
+                        ).fetchone()
+                        bookmarks_count = int(row[0] or 0) if row else 0
+            except (OSError, sqlite3.Error):
+                bookmarks_count = 0
+
+        return {
+            "enabled": enabled,
+            "budget_available": budget_available,
+            "today_used": today_used,
+            "today_tokens": today_tokens,
+            "daily_limit": daily_limit,
+            "failsafe_daily_limit": failsafe_limit,
+            "phase": phase,
+            "phase_label": phase_label,
+            "released_limit": released_limit,
+            "remaining_released": max(0, released_limit - today_used),
+            "remaining_daily": max(0, daily_limit - today_used),
+            "phases": [
+                {"phase": 1, "label": "早段", "range": "00–12", "limit": morning_cap},
+                {"phase": 2, "label": "午段", "range": "12–18", "limit": afternoon_cap},
+                {"phase": 3, "label": "晚段", "range": "18–24", "limit": evening_cap},
+            ],
+            "bookmarks_count": bookmarks_count,
+            "bookmark_max_count": bookmark_max,
+            "weekly_share_pct": float(opts["weekly_share_pct"]),
+        }
+
+    def _read_xhs_and_novel_pulse(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        xhs_out: dict[str, Any] = {"available": False}
+        xhs = getattr(self.services, "xhs_surf", None)
+        if xhs is not None and callable(getattr(xhs, "snapshot", None)):
+            try:
+                snap = xhs.snapshot() or {}
+                xhs_out = {
+                    "available": True,
+                    "enabled": bool(snap.get("enabled")),
+                    "active": bool(snap.get("active")),
+                    "today": _count(snap.get("today")),
+                    "daily_rounds": _count(snap.get("daily_rounds"), 3),
+                    "paused": bool(snap.get("paused")),
+                    "verified": bool(snap.get("verified")),
+                    "reason": self._scrub_text(snap.get("reason") or "")[:100],
+                }
+            except Exception:
+                xhs_out = {"available": False}
+
+        novel_out: dict[str, Any] = {"available": False}
+        svc = self.novel_read
+        if svc is not None and callable(getattr(svc, "shelf_snapshot", None)):
+            try:
+                snap = svc.shelf_snapshot() or {}
+                books = snap.get("books") if isinstance(snap.get("books"), list) else []
+                reading = sum(1 for b in books if isinstance(b, Mapping) and b.get("status") == "reading")
+                finished = sum(1 for b in books if isinstance(b, Mapping) and b.get("status") == "finished")
+                novel_out = {
+                    "available": True,
+                    "enabled": bool(snap.get("enabled", True)),
+                    "auto_enabled": bool(snap.get("auto_enabled")),
+                    "total_books": len(books),
+                    "reading_books": reading,
+                    "finished_books": finished,
+                    "daily_chapters_used": _count(snap.get("daily_chapters_used")),
+                    "daily_chapter_limit": _count(snap.get("daily_chapter_limit"), 6),
+                    "weekly_shorts_used": _count(snap.get("weekly_shorts_used")),
+                    "weekly_short_limit": _count(snap.get("weekly_short_limit"), 2),
+                }
+            except Exception:
+                novel_out = {"available": False}
+        return xhs_out, novel_out
+
+    async def runtime_pulse(self):
+        route_d, (xhs, novel), codex = await asyncio.gather(
+            finish_thread(self._read_route_d_pulse),
+            finish_thread(self._read_xhs_and_novel_pulse),
+            self._probe_codex_runtime(),
+        )
+        return _ok(
+            {
+                "route_d": route_d,
+                "xhs": xhs,
+                "novel": novel,
+                "codex": codex,
+                "codex_available": bool(codex.get("online")),
+            },
+            no_store=True,
+        )
 
     async def _browser_action(self, site, action, *, start=False):
         body = await request.json() if await request.body() else {}
@@ -1350,9 +1656,14 @@ class WebUI:
         def check(key, name, state, detail):
             checks.append({"key": key, "name": name, "status": state, "detail": detail})
 
-        for key, name, found in (("ffmpeg", "ffmpeg", ffmpeg), ("ffprobe", "ffprobe", ffprobe),
-                                 ("yt_dlp", "yt-dlp", ytdlp)):
-            check(key, name, "ok" if found else "warn", "已找到" if found else "未找到，请检查安装")
+        check("ffmpeg", "ffmpeg", "ok" if ffmpeg else "warn", "已找到" if ffmpeg else "未找到，请检查安装")
+        if ffprobe:
+            check("ffprobe", "ffprobe", "ok", "已找到")
+        elif native_ffmpeg:
+            check("ffprobe", "ffprobe", "info", "未找到，已由 ffmpeg 兜底探测")
+        else:
+            check("ffprobe", "ffprobe", "warn", "未找到，请检查安装")
+        check("yt_dlp", "yt-dlp", "ok" if ytdlp else "warn", "已找到" if ytdlp else "未找到，请检查安装")
         proxy = getattr(cfg, "fallback_proxy", "")
         resolve = getattr(daily_brief_web, "fallback_proxy", None)
         active = await finish_thread(resolve, proxy) if callable(resolve) else proxy
@@ -1379,11 +1690,12 @@ class WebUI:
         model = _text(getattr(cfg, "native_video_model", ""), limit=80)
         detail = ["已启用" if enabled else "未启用", model or "未设置模型",
                   "凭据已就绪，未联网验证" if ready else "凭据未就绪"]
+        probe_ready = ffprobe or native_ffmpeg
         if enabled and not native_ffmpeg:
             detail.append("缺少转码用 ffmpeg")
-        if enabled and not ffprobe:
+        if enabled and not probe_ready:
             detail.append("缺少 ffprobe")
-        state = "ok" if ready and model and native_ffmpeg and ffprobe else "warn"
+        state = "ok" if ready and model and native_ffmpeg and probe_ready else "warn"
         check("native_video", "原生视频", state if enabled else "info", " · ".join(detail))
         bili = getattr(self.services, "is_logged_in", lambda: False)()
         check("bilibili", "B 站登录", "ok" if bili else "warn", "本地已登录" if bili else "待扫码")
@@ -1678,139 +1990,181 @@ class WebUI:
 
     async def save_config(self):
         body = await request.json()
-        async with self._save_lock:
-            return await self._save_config(body)
+        return await self._save_config(body)
 
     async def _save_config(self, body):
-        if not isinstance(body, dict):
-            return error_response("配置必须为 JSON 对象", status_code=400)
-        if not self._active:
+        if self._closing or not self._active:
             return error_response("插件正在重载", status_code=503)
-
-        # Support structured {"media": {...}, "surf": {...}} as well as legacy flat media keys.
-        sections = {"media", "surf", *WORKBENCH_SECTIONS}
-        if sections.intersection(body):
-            if set(body) - sections:
-                return error_response("未知的工作台配置分组", status_code=400)
-            raw_media = body.get("media") if body.get("media") is not None else {}
-            raw_surf = body.get("surf") if body.get("surf") is not None else {}
-            if not isinstance(raw_media, dict) or not isinstance(raw_surf, dict):
-                return error_response("media 与 surf 必须为 JSON 对象", status_code=400)
-        else:
-            raw_media = body
-            raw_surf = {}
-
+        await self._save_lock.acquire()
+        transferred = False
         try:
-            section_changes = _workbench_patch(body)
-            media_changes = self._validate_media_patch(raw_media) if raw_media else {}
-            surf_next = self._validate_surf_patch(raw_surf) if raw_surf else None
-        except (TypeError, ValueError) as exc:
-            return error_response(str(exc) or "配置字段或参数范围不正确", status_code=400)
+            if not isinstance(body, dict):
+                return error_response("配置必须为 JSON 对象", status_code=400)
+            if self._closing or not self._active:
+                return error_response("插件正在重载", status_code=503)
 
-        raw = self.plugin._raw_config
-        updated = {section: {**(raw.get(section) or {}), **patch} for section, patch in section_changes.items()}
-        if ("access_mode" in media_changes and "group_list" not in media_changes
-                and self.services.config.allowed_groups and media_changes["access_mode"] != self.services.config.access_mode):
-            media_changes["group_list"] = list(self.services.config.group_list)
-        if ("group_list" in media_changes and self.services.config.allowed_groups
-                and tuple(media_changes["group_list"]) == self.services.config.group_list
-                and media_changes.get("access_mode", "whitelist") == "whitelist"):
-            # Older clients submit every field, including unchanged masked aliases.
-            media_changes.pop("group_list")
-        if "group_list" in media_changes:
-            media_changes["group_list"] = ",".join(media_changes["group_list"])
-            # Keep distinct historic scopes until the user edits the unified list.
-            media_changes["allowed_groups"] = []
-        if "disabled_platforms" in media_changes:
-            # The workbench replaces the full exclusion list. Retire old false flags
-            # so removing an exclusion can actually restore a platform on reload.
-            for switch in LEGACY_SWITCHES.values():
-                if switch in raw or switch in (raw.get("discussion") or {}):
-                    media_changes[switch] = True
-        for key, value in media_changes.items():
-            group = MEDIA_GROUPS.get(key, "discussion")
-            bucket = updated.setdefault(group, dict(raw.get(group) or {}))
-            bucket[key] = value
-            if key in raw and not isinstance(raw.get(key), Mapping):
-                # A later reset in AstrBot must not resurrect a hidden flat override.
-                default = getattr(_DEFAULTS, key)
-                updated[key] = "" if key == "group_list" else list(default) if isinstance(default, tuple) else default
-        if surf_next is not None:
-            updated["bili_surf"] = {**(raw.get("bili_surf") or {}),
-                                    **{key: surf_next[key] for key in raw_surf if key in surf_next}}
+            # Support structured {"media": {...}, "surf": {...}} as well as legacy flat media keys.
+            sections = {"media", "surf", *WORKBENCH_SECTIONS}
+            if sections.intersection(body):
+                if set(body) - sections:
+                    return error_response("未知的工作台配置分组", status_code=400)
+                raw_media = body.get("media") if body.get("media") is not None else {}
+                raw_surf = body.get("surf") if body.get("surf") is not None else {}
+                if not isinstance(raw_media, dict) or not isinstance(raw_surf, dict):
+                    return error_response("media 与 surf 必须为 JSON 对象", status_code=400)
+            else:
+                raw_media = body
+                raw_surf = {}
 
-        if updated:
+            try:
+                section_changes = _workbench_patch(body)
+                media_changes = self._validate_media_patch(raw_media) if raw_media else {}
+                surf_next = self._validate_surf_patch(raw_surf) if raw_surf else None
+            except (TypeError, ValueError) as exc:
+                return error_response(str(exc) or "配置字段或参数范围不正确", status_code=400)
+
+            raw = self.plugin._raw_config
+            if "novel_read" in section_changes and section_changes["novel_read"].get("novel_read_reader_access_token") == "":
+                # Empty string in WebUI means keep existing redacted reader access token.
+                section_changes["novel_read"] = {
+                    k: v for k, v in section_changes["novel_read"].items() if k != "novel_read_reader_access_token"
+                }
+                if not section_changes["novel_read"]:
+                    section_changes.pop("novel_read", None)
+            updated = {section: {**(raw.get(section) or {}), **patch} for section, patch in section_changes.items()}
+            if ("access_mode" in media_changes and "group_list" not in media_changes
+                    and self.services.config.allowed_groups and media_changes["access_mode"] != self.services.config.access_mode):
+                media_changes["group_list"] = list(self.services.config.group_list)
+            if ("group_list" in media_changes and self.services.config.allowed_groups
+                    and tuple(media_changes["group_list"]) == self.services.config.group_list
+                    and media_changes.get("access_mode", "whitelist") == "whitelist"):
+                # Older clients submit every field, including unchanged masked aliases.
+                media_changes.pop("group_list")
+            if "group_list" in media_changes:
+                media_changes["group_list"] = ",".join(media_changes["group_list"])
+                # Keep distinct historic scopes until the user edits the unified list.
+                media_changes["allowed_groups"] = []
+            if "disabled_platforms" in media_changes:
+                # The workbench replaces the full exclusion list. Retire old false flags
+                # so removing an exclusion can actually restore a platform on reload.
+                for switch in LEGACY_SWITCHES.values():
+                    if switch in raw or switch in (raw.get("discussion") or {}):
+                        media_changes[switch] = True
+            for key, value in media_changes.items():
+                group = MEDIA_GROUPS.get(key, "discussion")
+                bucket = updated.setdefault(group, dict(raw.get(group) or {}))
+                bucket[key] = value
+                if key in raw and not isinstance(raw.get(key), Mapping):
+                    # A later reset in AstrBot must not resurrect a hidden flat override.
+                    default = getattr(_DEFAULTS, key)
+                    updated[key] = "" if key == "group_list" else list(default) if isinstance(default, tuple) else default
+            if surf_next is not None:
+                updated["bili_surf"] = {**(raw.get("bili_surf") or {}),
+                                        **{key: surf_next[key] for key in raw_surf if key in surf_next}}
+
+            if not updated:
+                final_surf = self._surf_values()
+                return _ok({
+                    "saved": True,
+                    "config": self._redacted_config_payload(),
+                    "schedule": self._build_schedule_summary(final_surf),
+                }, no_store=True)
+
             original = copy.deepcopy(dict(raw))
             merged_raw = {**original, **updated}
             next_plugin_config = PluginConfig.from_mapping(merged_raw)
-            try:
-                save_fn = getattr(raw, "save_config", None)
-                if callable(save_fn):
-                    sig = inspect.signature(save_fn)
-                    if "replace_config" in sig.parameters:
-                        save_fn(replace_config=updated)
-                    else:
-                        raw.update(updated)
-                        save_fn()
-                else:
-                    raw.update(updated)
-            except Exception:
-                raw.clear()
-                raw.update(original)
-                return error_response("配置保存失败", status_code=503)
 
-            async def apply_sections(settings):
-                if "share_gate" in section_changes:
-                    for key, value in settings["share_gate"].items():
-                        setattr(self.plugin.share_gate, key, value)
-                if "xhs_surf" in section_changes:
-                    await self.services.xhs_surf.apply_settings(settings["xhs_surf"])
-                if "douyin_surf" in section_changes:
-                    await self.services.douyin_surf.apply_settings(settings["douyin_surf"])
-                if "hot_topics" in section_changes:
-                    hot = self.plugin.hot_topics
-                    hot.enabled = settings["hot_topics"]["enabled"]
-                    hot.share_enabled = settings["hot_topics"]["share_enabled"]
-                    if hot.enabled:
-                        hot.start()
-                    else:
-                        await hot.stop()
-
-            committed = True
-            try:
-                if section_changes:
-                    await apply_sections({**_workbench_values(merged_raw), "douyin_surf": merged_raw.get("douyin_surf")})
-                if surf_next is not None:
-                    await self.surf.apply_settings(surf_next)
-            except Exception:
-                committed = False
-                raw.clear()
-                raw.update(original)
+            async def commit_and_release():
                 try:
-                    if callable(save_fn):
-                        save_fn()
-                    if section_changes:
-                        await apply_sections({**_workbench_values(original), "douyin_surf": original.get("douyin_surf") or {}})
-                except Exception:
-                    return error_response("排期刷新失败，请检查保存状态并重新加载插件", status_code=503)
-                return error_response("刷新后台排期失败，配置已恢复", status_code=503)
-            finally:
-                # A cancelled HTTP request cannot undo an already persisted change.
-                if committed:
-                    self.services.config = next_plugin_config
-                    self.services.video_cache.set_ttl(next_plugin_config.rewatch_ttl_minutes * 60)
-            if not next_plugin_config.enable_video_rewatch:
-                try:
-                    await self.plugin.clear_rewatch()
-                except OSError:
-                    return error_response("配置已保存，暂时无法清除重看缓存", status_code=503)
+                    try:
+                        save_fn = getattr(raw, "save_config", None)
+                        if callable(save_fn):
+                            sig = inspect.signature(save_fn)
+                            if "replace_config" in sig.parameters:
+                                save_fn(replace_config=updated)
+                            else:
+                                raw.update(updated)
+                                save_fn()
+                        else:
+                            raw.update(updated)
+                    except Exception:
+                        raw.clear()
+                        raw.update(original)
+                        return error_response("配置保存失败", status_code=503)
 
-        final_surf = self._surf_values()
-        return _ok({
-            "saved": True,
-            "config": self._redacted_config_payload(),
-            "schedule": self._build_schedule_summary(final_surf),
-        }, no_store=True)
+                    async def apply_sections(settings):
+                        if "share_gate" in section_changes:
+                            for key, value in settings["share_gate"].items():
+                                setattr(self.plugin.share_gate, key, value)
+                        if "xhs_surf" in section_changes:
+                            await self.services.xhs_surf.apply_settings(settings["xhs_surf"])
+                        if "novel_read" in section_changes and getattr(self.plugin, "novel_read", None) is not None:
+                            await self.plugin.novel_read.apply_settings(settings["novel_read"])
+                        if "douyin_surf" in section_changes:
+                            await self.services.douyin_surf.apply_settings(settings["douyin_surf"])
+                        if "hot_topics" in section_changes:
+                            hot = self.plugin.hot_topics
+                            hot.enabled = settings["hot_topics"]["enabled"]
+                            hot.share_enabled = settings["hot_topics"]["share_enabled"]
+                            if hot.enabled:
+                                hot.start()
+                            else:
+                                await hot.stop()
+
+                    committed = False
+                    try:
+                        if section_changes:
+                            await apply_sections({**_workbench_values(merged_raw), "douyin_surf": merged_raw.get("douyin_surf")})
+                        if surf_next is not None:
+                            await self.surf.apply_settings(surf_next)
+                        committed = True
+                    except Exception:
+                        committed = False
+                        raw.clear()
+                        raw.update(original)
+                        try:
+                            if callable(save_fn):
+                                save_fn()
+                            if section_changes:
+                                await apply_sections({**_workbench_values(original), "douyin_surf": original.get("douyin_surf") or {}})
+                        except Exception:
+                            return error_response("排期刷新失败，请检查保存状态并重新加载插件", status_code=503)
+                        return error_response("刷新后台排期失败，配置已恢复", status_code=503)
+                    finally:
+                        if committed:
+                            self.services.config = next_plugin_config
+                            self.services.video_cache.set_ttl(next_plugin_config.rewatch_ttl_minutes * 60)
+
+                    if not next_plugin_config.enable_video_rewatch:
+                        try:
+                            await self.plugin.clear_rewatch()
+                        except OSError:
+                            return error_response("配置已保存，暂时无法清除重看缓存", status_code=503)
+
+                    final_surf = self._surf_values()
+                    return _ok({
+                        "saved": True,
+                        "config": self._redacted_config_payload(),
+                        "schedule": self._build_schedule_summary(final_surf),
+                    }, no_store=True)
+                finally:
+                    self._save_lock.release()
+
+            # Shield persist + hot-apply/rollback under _save_lock so HTTP cancellation cannot split runtime and disk state.
+            task = asyncio.create_task(commit_and_release())
+            transferred = True
+            self._save_tasks.add(task)
+
+            def _on_save_done(done_task: asyncio.Task) -> None:
+                self._save_tasks.discard(done_task)
+                if not done_task.cancelled():
+                    done_task.exception()
+
+            task.add_done_callback(_on_save_done)
+        finally:
+            if not transferred:
+                self._save_lock.release()
+        return await asyncio.shield(task)
 
     async def feeds(self):
         refs = self.services.video_cache.references()
@@ -2134,3 +2488,315 @@ class WebUI:
     async def surf_reset_breaker(self):
         self.surf.clear_cooldown()
         return _ok({"cleared": True, "message": "已解除风控冷却熔断"})
+
+    # ─────────────────────────── Novel Shelf APIs ───────────────────────────
+
+    @property
+    def novel_read(self):
+        return getattr(self.plugin, "novel_read", None)
+
+    @staticmethod
+    async def _read_json_dict() -> tuple[dict[str, Any] | None, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            return None, error_response("请求体 JSON 格式无效", status_code=400)
+        if not isinstance(body, dict):
+            return None, error_response("请求体必须为 JSON 对象", status_code=400)
+        return body, None
+
+    async def novel_shelf(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        status = _query_param("status", "").strip()
+        kind = _query_param("kind", "").strip()
+        mode = _query_param("mode", "").strip()
+        snap = await finish_thread(svc.shelf_snapshot, status=status, kind=kind, mode=mode)
+        return _ok(snap, no_store=True)
+
+    async def novel_book(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        book_id = _query_param("book_id", "").strip()
+        if not book_id:
+            return error_response("缺少 book_id", status_code=400)
+
+        def _load_detail():
+            book = svc.store.get_book(book_id)
+            if not book:
+                return None
+            chapters = svc.store.list_chapters(book_id, include_content=False)
+            # Re-read latest book state after listing chapters so concurrent buddy updates cannot leak future titles.
+            latest = svc.store.get_book(book_id) or book
+            safe_book = dict(svc.build_safe_webui_book(latest, notes_limit=50))
+            chat_view = svc.build_chat_view(book_id)
+            is_buddy = (
+                latest.get("mode") == "buddy"
+                or safe_book.get("mode") == "buddy"
+                or (isinstance(chat_view, Mapping) and chat_view.get("mode") == "buddy")
+            )
+            if is_buddy:
+                if safe_book.get("mode") != "buddy":
+                    latest = svc.store.get_book(book_id) or latest
+                    if latest.get("mode") == "buddy":
+                        safe_book = dict(svc.build_safe_webui_book(latest, notes_limit=50))
+                    else:
+                        safe_book["mode"] = "buddy"
+                        if isinstance(chat_view, Mapping) and "user_chapter_idx" in chat_view:
+                            safe_book["user_chapter_idx"] = int(chat_view.get("user_chapter_idx") or 0)
+                opts = getattr(svc, "opts", None)
+                strict_guard = not isinstance(opts, Mapping) or bool(opts.get("novel_read_strict_spoiler_guard", True))
+                caps = [int(safe_book.get("visible_chapter_idx") or 0)]
+                if strict_guard:
+                    caps.append(int(safe_book.get("user_chapter_idx") or 0))
+                    if latest.get("mode") == "buddy":
+                        caps.append(int(latest.get("user_chapter_idx") or 0))
+                if isinstance(chat_view, Mapping) and chat_view.get("mode") == "buddy":
+                    if "visible_chapter_idx" in chat_view:
+                        caps.append(int(chat_view.get("visible_chapter_idx") or 0))
+                    if strict_guard and "user_chapter_idx" in chat_view:
+                        caps.append(int(chat_view.get("user_chapter_idx") or 0))
+                safe_idx = max(0, min(caps))
+                chapters = [ch for ch in chapters if int(ch.get("chapter_idx") or 0) <= safe_idx]
+                safe_notes = [
+                    n for n in (safe_book.get("recent_notes") or ())
+                    if isinstance(n, Mapping) and int(n.get("chapter_idx") or 0) <= safe_idx
+                ]
+                safe_book["visible_chapter_idx"] = safe_idx
+                safe_book["recent_notes"] = safe_notes
+                imp_idx = int(safe_book.get("impression_chapter_idx") or latest.get("impression_chapter_idx") or 0)
+                impression_ok = imp_idx > 0 and imp_idx <= safe_idx
+                if not impression_ok:
+                    if "impression_text" in safe_book or safe_book.get("impression_text"):
+                        safe_book["impression_text"] = ""
+                    if "impression_chapter_idx" in safe_book or safe_book.get("impression_chapter_idx"):
+                        safe_book["impression_chapter_idx"] = 0
+                if isinstance(chat_view, Mapping):
+                    chat_view = dict(chat_view)
+                    chat_view["mode"] = "buddy"
+                    chat_view["visible_chapter_idx"] = safe_idx
+                    if isinstance(chat_view.get("notes"), list):
+                        chat_view["notes"] = [
+                            n for n in chat_view["notes"]
+                            if isinstance(n, Mapping) and int(n.get("chapter_idx") or 0) <= safe_idx
+                        ]
+                    if not impression_ok and ("impression_text" in chat_view or chat_view.get("impression_text")):
+                        chat_view["impression_text"] = ""
+            return {
+                "book": safe_book,
+                "notes": list(safe_book.get("recent_notes") or []),
+                "chapters": chapters[:200],
+                "chat_view": chat_view,
+            }
+
+        get_lock = getattr(svc, "_get_buddy_state_lock", None)
+        buddy_lock = get_lock() if callable(get_lock) else getattr(svc, "_buddy_state_lock", None)
+        if buddy_lock is not None and hasattr(buddy_lock, "__aenter__"):
+            async with buddy_lock:
+                detail = await finish_thread(_load_detail)
+        else:
+            detail = await finish_thread(_load_detail)
+        if detail is None:
+            return error_response("书籍不存在", status_code=404)
+        return _ok(detail, no_store=True)
+
+    async def novel_upload(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        body, err = await self._read_json_dict()
+        if err is not None:
+            return err
+        filename = str(body.get("filename") or "").strip()
+        raw_b64 = body.get("content_b64")
+        if not isinstance(raw_b64, str):
+            return error_response("请提供文件名与 Base64 文件内容", status_code=400)
+        b64 = raw_b64.strip()
+        if not filename or not b64:
+            return error_response("请提供文件名与 Base64 文件内容", status_code=400)
+        if len(b64) > 35_000_000:
+            return error_response("上传文件体积超过上限（25 MiB）", status_code=400)
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except Exception:
+            return error_response("文件内容编码无效", status_code=400)
+        try:
+            book = await svc.import_bytes(
+                filename,
+                raw,
+                title=str(body.get("title") or "").strip(),
+                author=str(body.get("author") or "").strip(),
+                kind=str(body.get("kind") or "").strip(),
+                mode="buddy" if body.get("mode") == "buddy" else "solo",
+                famous=body.get("famous") if isinstance(body.get("famous"), bool) else None,
+            )
+        except zipfile.BadZipFile:
+            return error_response("EPUB 文件损坏或格式无效", status_code=400)
+        except ET.ParseError:
+            return error_response("EPUB 内部 XML 格式异常", status_code=400)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        return _ok({"book": svc.build_safe_webui_book(book, notes_limit=5)}, no_store=True)
+
+    async def novel_search(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        body, err = await self._read_json_dict()
+        if err is not None:
+            return err
+        keyword = str(body.get("keyword") or "").strip()[:80]
+        if not keyword:
+            return error_response("请输入搜索关键词", status_code=400)
+        limit = _coerce_int(body.get("limit"), 10, 1, 20)
+        res = await svc.search_online(keyword, limit=limit)
+        return _ok(res, no_store=True)
+
+    async def novel_add_online(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        body, err = await self._read_json_dict()
+        if err is not None:
+            return err
+        title = str(body.get("title") or "").strip()
+        book_url = str(body.get("book_url") or "").strip()
+        if not title or not book_url:
+            return error_response("缺少书名或 book_url", status_code=400)
+        try:
+            book = await svc.import_online_book(
+                title=title,
+                author=str(body.get("author") or "").strip(),
+                book_url=book_url,
+                source_url=str(body.get("source_url") or "").strip(),
+                source_name=str(body.get("source_name") or "").strip(),
+                engine=str(body.get("engine") or "static").strip(),
+                mode="buddy" if body.get("mode") == "buddy" else "solo",
+                famous=body.get("famous") if isinstance(body.get("famous"), bool) else None,
+            )
+        except (ValueError, NetworkSourceError) as exc:
+            status = 502 if isinstance(exc, NetworkSourceError) else 400
+            msg = self._scrub_text(str(exc)).strip() or ("在线书源暂不可达，请稍后重试" if status == 502 else "参数无效")
+            return error_response(msg, status_code=status)
+        return _ok({"book": svc.build_safe_webui_book(book, notes_limit=5)}, no_store=True)
+
+    async def novel_update(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        body, err = await self._read_json_dict()
+        if err is not None:
+            return err
+        book_id = str(body.get("book_id") or "").strip()
+        if not book_id:
+            return error_response("缺少 book_id", status_code=400)
+        existing = await finish_thread(svc.store.get_book, book_id)
+        if not existing:
+            return error_response("书籍不存在", status_code=404)
+        patch: dict[str, Any] = {}
+        if "mode" in body:
+            if body["mode"] not in {"solo", "buddy"}:
+                return error_response("阅读模式仅支持 solo 或 buddy", status_code=400)
+            patch["mode"] = body["mode"]
+        if "status" in body:
+            if body["status"] not in {"reading", "shelved", "finished"}:
+                return error_response("状态仅支持 reading / shelved / finished", status_code=400)
+            patch["status"] = body["status"]
+        if "famous" in body:
+            patch["famous"] = bool(body["famous"])
+        if "user_chapter_idx" in body:
+            try:
+                raw_idx = int(body["user_chapter_idx"])
+            except (TypeError, ValueError):
+                return error_response("章节号必须为非负整数", status_code=400)
+            patch["user_chapter_idx"] = novel_read_svc.clamp_user_chapter_idx(
+                raw_idx, int(existing.get("total_chapters") or 0)
+            )
+        updated = await svc.update_book_state(book_id, **patch)
+        safe_book = await finish_thread(svc.build_safe_webui_book, updated or existing, notes_limit=5)
+        chat_view = await finish_thread(svc.build_chat_view, book_id)
+        return _ok({"book": safe_book, "chat_view": chat_view}, no_store=True)
+
+    @staticmethod
+    def _novel_step_reason_message(reason: str) -> str:
+        clean = str(reason or "").strip()
+        if not clean:
+            return "本次未能完成阅读，请稍后再试"
+        mapping = {
+            "all_seeds_read": "内置公版短篇已全部读完",
+            "llm_unavailable": "阅读模型暂不可用，请稍后再试",
+            "focus_lease_lost": "当前专注租约已释放，本次阅读未写入，请稍后重试",
+            "empty_short": "短篇正文为空，未能完成阅读",
+            "status_changed": "书籍状态已变更，本次未继续阅读",
+            "buddy_sneak_cap": "共读防剧透已达上限（最多比主人多看 1 章），请先同步主人进度再续读",
+            "no_more_chapters": "已经读到最新章节啦",
+            "status=finished": "本书已经读完啦",
+            "status=shelved": "本书当前已搁置，请先续读后再推进",
+        }
+        if clean in mapping:
+            return mapping[clean]
+        if clean.startswith("source_broken"):
+            return "书源抓取或正文质量异常，未能完成阅读"
+        return f"本次未能完成阅读（{clean}）"
+
+    async def novel_step(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        disabled_msg = "小说阅读总开关当前已关闭，请先在 AstrBot 插件配置中开启"
+        if not svc.enabled:
+            return error_response(disabled_msg, status_code=403)
+        body, err = await self._read_json_dict()
+        if err is not None:
+            return err
+        if body.get("seed") is True:
+            res = await svc.read_next_short_seed()
+            if not res:
+                return _ok({"done": False, "reason": "all_seeds_read", "message": "内置公版短篇已全部读完"}, no_store=True)
+            if res.get("disabled"):
+                return error_response(disabled_msg, status_code=403)
+            if res.get("focus_busy"):
+                label = res.get("focus_label") or "别的事"
+                return error_response(f"当前正专心在{label}，请等这轮收尾后再读。", status_code=409)
+            done = int(res.get("read_chapters") or 0) > 0
+            reason = str(res.get("reason") or "").strip()
+            payload: dict[str, Any] = {"done": done, "reason": reason, "result": res}
+            if not done:
+                payload["message"] = self._novel_step_reason_message(reason)
+            return _ok(payload, no_store=True)
+        book_id = str(body.get("book_id") or "").strip()
+        if not book_id:
+            return error_response("缺少 book_id", status_code=400)
+        max_chapters = _coerce_int(body.get("max_chapters"), 1, 1, 3)
+        try:
+            res = await svc.read_novel_step(book_id, max_chapters=max_chapters)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        if res.get("disabled"):
+            return error_response(disabled_msg, status_code=403)
+        if res.get("focus_busy"):
+            label = res.get("focus_label") or "别的事"
+            return error_response(f"当前正专心在{label}，请等这轮收尾后再读。", status_code=409)
+        return _ok({"result": res}, no_store=True)
+
+    async def novel_delete(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        body, err = await self._read_json_dict()
+        if err is not None:
+            return err
+        book_id = str(body.get("book_id") or "").strip()
+        if not book_id:
+            return error_response("缺少 book_id", status_code=400)
+        removed = await finish_thread(svc.store.delete_book, book_id)
+        return _ok({"removed": removed, "book_id": book_id}, no_store=True)
+
+    async def novel_sources_status(self):
+        svc = self.novel_read
+        if svc is None:
+            return error_response("小说阅读模块未挂载", status_code=503)
+        status = await svc.sources_status()
+        return _ok(status, no_store=True)

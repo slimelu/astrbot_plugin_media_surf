@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 from io import BytesIO
 from astrbot.api import logger
@@ -83,13 +84,33 @@ def _is_wechat(event):
     return _platform(event) in _WECHAT_PLATFORMS
 
 
+_WECHAT_BRIDGE_STRONG_KEYS = frozenset({"xwechat_files_dir", "bot_wxid", "owner_wxids", "astrbot_ws"})
+_WECHAT_BRIDGE_PAIR_KEYS = frozenset({"ws_url", "media_root", "bot_self_id", "allowed_groups"})
+
+
+def _is_wechat_bridge_config(cfg_path: Path) -> bool:
+    try:
+        if not cfg_path.is_file() or cfg_path.is_symlink() or cfg_path.stat().st_size > 262_144:
+            return False
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    keys = data.keys()
+    return bool(_WECHAT_BRIDGE_STRONG_KEYS & keys) or len(_WECHAT_BRIDGE_PAIR_KEYS & keys) >= 2
+
+
 def _inbound_dir(path):
-    if data := os.getenv("WECHAT_BRIDGE_DATA_DIR"):
+    if data := os.getenv("WECHAT_BRIDGE_DATA_DIR", "").strip():
         return path.parent == Path(data).resolve() / "tmp/inbound_media"
-    # Accept the standard sibling installation only. Never search from the plugin tree.
+    # Accept a sibling bridge installation's data/tmp/inbound_media only when its config.json matches WeChat bridge keys.
     from astrbot.core.utils.astrbot_path import get_astrbot_root
-    return (len(path.parents) >= 5 and path.parents[4] == Path(get_astrbot_root()).parent
-            and tuple(p.lower() for p in path.parts[-5:-1]) == ("wechatbridge", "data", "tmp", "inbound_media"))
+    if (len(path.parents) >= 5 and path.parents[4].resolve() == Path(get_astrbot_root()).resolve().parent
+            and tuple(p.lower() for p in path.parts[-4:-1]) == ("data", "tmp", "inbound_media")):
+        bridge_dir = path.parents[3]
+        return _is_wechat_bridge_config(bridge_dir / "config.json")
+    return False
 
 
 _WX_MAX = MAX_VIDEO_BYTES
@@ -726,10 +747,12 @@ class ForwardVideos:
         if not self.markers:
             return False
 
+        from data.plugins.astrbot_plugin_private_companion.astrbot_host.dsh_local_hooks import _sanitize_inline
+
         async def describe_one(locator):
             try:
                 response = await asyncio.wait_for(self.analyzer(locator), FORWARD_VIDEO_TIMEOUT_SECONDS)
-                summary = " ".join(response.split())
+                summary = _sanitize_inline(response, len(response))
             except Exception:
                 summary = ""
             return f"[视频：{summary}]" if summary else VIDEO_PLACEHOLDER

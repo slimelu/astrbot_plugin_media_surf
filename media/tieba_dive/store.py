@@ -214,7 +214,8 @@ class Store:
                                'promoted_at': 'REAL NOT NULL DEFAULT 0',
                                'interaction_failures': 'INTEGER NOT NULL DEFAULT 0',
                                'ai_read_only': 'INTEGER NOT NULL DEFAULT 0',
-                               'failures': 'INTEGER NOT NULL DEFAULT 0', 'last_read_at': 'REAL NOT NULL DEFAULT 0'}),
+                               'failures': 'INTEGER NOT NULL DEFAULT 0', 'last_read_at': 'REAL NOT NULL DEFAULT 0',
+                               'rules_hash': "TEXT NOT NULL DEFAULT ''"}),
                 ('digests', {'is_roam': 'INTEGER NOT NULL DEFAULT 0'}),
                 ('digests', dict.fromkeys(('bar', 'tid', 'title'), "TEXT NOT NULL DEFAULT ''")),
             ):
@@ -352,6 +353,11 @@ class Store:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM roam_bars ORDER BY last_seen_at DESC, rowid")]
 
+    def roam_bar(self, bar):
+        with self.database() as db:
+            row = db.execute("SELECT * FROM roam_bars WHERE bar_name=?", (bar,)).fetchone()
+            return dict(row) if row else None
+
     @_write(on_busy=None)
     def seed_roam(self, candidates, *, skip=()):
         with self.database(write=True) as db:
@@ -413,7 +419,8 @@ class Store:
             return True
 
     @_write(on_busy=None)
-    def observe_roam(self, bar, info, now, maximum, reason="", *, reject=False, verified=False):
+    def observe_roam(self, bar, info, now, maximum, reason="", *, reject=False, verified=False,
+                     circle_checked=True, rules_hash=None):
         with self.database(write=True) as db:
             row = db.execute("SELECT * FROM roam_bars WHERE bar_name=?", (bar,)).fetchone()
             if not row or row["state"] in ("blocked", "cooldown") or row["next_allowed_at"] > now:
@@ -435,11 +442,13 @@ class Store:
             elif verified and not reason and first and now - first >= 4 * 3600:
                 state = "mingle"
             promoted = (row["promoted_at"] if row["state"] == "mingle" else now) if state == "mingle" else 0
+            meta_cached_at = now if (circle_checked or not row["meta_cached_at"]) else row["meta_cached_at"]
+            stored_rules_hash = row["rules_hash"] if rules_hash is None else str(rules_hash)
             db.execute("""UPDATE roam_bars SET state=?,fid=?,member_count=?,post_count=?,
                 first_seen_at=?,last_seen_at=?,seen_count=seen_count+1,next_allowed_at=?,
-                meta_cached_at=?,reason=?,verified=?,promoted_at=?,failures=0 WHERE bar_name=?""",
+                meta_cached_at=?,rules_hash=?,reason=?,verified=?,promoted_at=?,failures=0 WHERE bar_name=?""",
                 (state, info.fid, info.member_count, info.post_count, 0 if reason else first or now,
-                 now, now + 604800 if reject else 0, now, reason, verified, promoted, bar))
+                 now, now + 604800 if reject else 0, meta_cached_at, stored_rules_hash, reason, verified, promoted, bar))
             return state
 
     @_write()
@@ -519,10 +528,23 @@ class Store:
         with self.database(write=True) as db:
             self._set_state(db, f'daily_plan:{day_at(now)}', json.dumps(plan, ensure_ascii=False))
 
-    def has_claimed(self, kind, target):
+    def has_claimed(self, kind, target, now=None):
+        check_now = time.time() if now is None else now
         with self.database() as db:
-            return bool(db.execute('SELECT 1 FROM seen WHERE kind=? AND target=? AND handled>0',
-                                   (kind, target)).fetchone())
+            return bool(db.execute(
+                'SELECT 1 FROM seen WHERE kind=? AND target=? AND (handled>0 OR (handled=-1 AND due>?))',
+                (kind, target, check_now),
+            ).fetchone())
+
+    def get_271_streak(self):
+        with self.database() as db:
+            return float(self._state(db, 'last_271_at') or 0), int(self._state(db, 'streak_271') or 0)
+
+    @_write()
+    def set_271_streak(self, last_at, streak):
+        with self.database(write=True) as db:
+            self._set_state(db, 'last_271_at', float(last_at or 0))
+            self._set_state(db, 'streak_271', int(streak or 0))
 
     @property
     def breaker_until(self):
@@ -557,17 +579,61 @@ class Store:
                        ('notice', target, day_at(now), due))
             row = db.execute('SELECT due, handled FROM seen WHERE kind=? AND target=?',
                              ('notice', target)).fetchone()
-            return not row['handled'] and row['due'] <= now
+            return row['handled'] in (0, -1) and row['due'] <= now
 
     @_write(on_busy=False)
-    def claim(self, kind, target, now):
+    def claim(self, kind, target, now, *, lease_seconds=600, done=False):
         with self.database(write=True) as db:
             if kind == 'notice':
-                return bool(db.execute('''UPDATE seen SET handled=1, day=?
-                    WHERE kind=? AND target=? AND handled=0 AND due<=?''',
-                    (day_at(now), kind, target, now)).rowcount)
+                if done:
+                    updated = db.execute('''UPDATE seen SET handled=2, day=?, due=0
+                        WHERE kind=? AND target=? AND ((handled=0 AND due<=?) OR (handled=-1 AND due<=?))''',
+                        (day_at(now), kind, target, now, now)).rowcount
+                    if updated:
+                        return True
+                    return bool(db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, 0, 2)',
+                                           (kind, target, day_at(now))).rowcount)
+                return bool(db.execute('''UPDATE seen SET handled=-1, day=?, due=?
+                    WHERE kind=? AND target=? AND ((handled=0 AND due<=?) OR (handled=-1 AND due<=?))''',
+                    (day_at(now), now + lease_seconds, kind, target, now, now)).rowcount)
+            if kind == 'thread' and not done:
+                inserted = db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, ?, -1)',
+                                      (kind, target, day_at(now), now + lease_seconds)).rowcount
+                if inserted:
+                    return True
+                return bool(db.execute('''UPDATE seen SET day=?, due=?, handled=-1
+                    WHERE kind=? AND target=? AND handled=-1 AND due<=?''',
+                    (day_at(now), now + lease_seconds, kind, target, now)).rowcount)
             return bool(db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, 0, 1)',
                                    (kind, target, day_at(now))).rowcount)
+
+    @_write()
+    def finish_claim(self, kind, target, now=None, *, lease_due=None):
+        stamp = time.time() if now is None else now
+        with self.database(write=True) as db:
+            if lease_due is not None:
+                return bool(db.execute(
+                    'UPDATE seen SET handled=2, day=?, due=0 WHERE kind=? AND target=? AND handled=-1 AND due=?',
+                    (day_at(stamp), kind, target, lease_due),
+                ).rowcount)
+            changed = db.execute(
+                'UPDATE seen SET handled=2, day=?, due=0 WHERE kind=? AND target=?',
+                (day_at(stamp), kind, target),
+            ).rowcount
+            if not changed:
+                db.execute('INSERT OR IGNORE INTO seen VALUES (?, ?, ?, 0, 2)',
+                           (kind, target, day_at(stamp)))
+            return True
+
+    def can_claim_round(self, target, now, *, gap=0, maximum=None):
+        day = day_at(now)
+        with self.database() as db:
+            if maximum is not None:
+                count = db.execute("SELECT count(*) FROM seen WHERE kind='round' AND day=?", (day,)).fetchone()[0]
+                last = db.execute("SELECT max(due) FROM seen WHERE kind='round'").fetchone()[0]
+                if count >= maximum or (last and now - last < gap):
+                    return False
+            return not bool(db.execute("SELECT 1 FROM seen WHERE kind='round' AND target=?", (target,)).fetchone())
 
     @_write(on_busy=False)
     def claim_round(self, target, now, *, gap=0, maximum=None):
@@ -582,12 +648,27 @@ class Store:
                                    (target, day, now)).rowcount)
 
     @_write()
-    def unclaim(self, kind, target):
+    def unclaim(self, kind, target, *, lease_due=None):
         with self.database(write=True) as db:
+            if lease_due is not None:
+                if kind == 'notice':
+                    return bool(db.execute(
+                        'UPDATE seen SET handled=0, due=0 WHERE kind=? AND target=? AND handled=-1 AND due=?',
+                        (kind, target, lease_due),
+                    ).rowcount)
+                return bool(db.execute(
+                    'DELETE FROM seen WHERE kind=? AND target=? AND handled=-1 AND due=?',
+                    (kind, target, lease_due),
+                ).rowcount)
             if kind == 'notice':
-                db.execute('UPDATE seen SET handled=0 WHERE kind=? AND target=?', (kind, target))
-            else:
-                db.execute('DELETE FROM seen WHERE kind=? AND target=?', (kind, target))
+                return bool(db.execute(
+                    'UPDATE seen SET handled=0, due=0 WHERE kind=? AND target=? AND handled<=1',
+                    (kind, target),
+                ).rowcount)
+            return bool(db.execute(
+                'DELETE FROM seen WHERE kind=? AND target=? AND handled<=1',
+                (kind, target),
+            ).rowcount)
 
     @_write()
     def finish_sign(self, key, started, success):
@@ -738,7 +819,8 @@ class Store:
     @_write()
     def finish_reply(self, key, status, text='', pid='', spid='', due=0, *,
                      error_detail='', breaker_until=0, tid=None, lookup_author='',
-                     material_id='', finished_at=None, image_attached=None):
+                     material_id='', finished_at=None, image_attached=None,
+                     count_lzl_meme=False, lzl_meme_at=None):
         with self.database(write=True) as db:
             db.execute("""UPDATE action SET status=?, content=?, pid=?, spid=?, due=?,
                 error_detail=?, tid=COALESCE(?, tid), lookup_author=?, ts=COALESCE(?, ts),
@@ -746,6 +828,9 @@ class Store:
                 drawn_kind=CASE WHEN ?=0 THEN '' ELSE drawn_kind END WHERE id=?""",
                 (status, text, pid, spid, due, error_detail, tid, lookup_author, finished_at,
                  image_attached, image_attached, key))
+            if status == 'sent' and count_lzl_meme and image_attached:
+                quota_ts = lzl_meme_at if lzl_meme_at is not None else (finished_at if finished_at is not None else time.time())
+                self._increment(db, day_at(quota_ts), 'lzl_meme')
             if status == "sent" and key.startswith("roam:"):
                 db.execute("""UPDATE roam_bars SET reply_count=reply_count+1
                               WHERE bar_name=(SELECT bar FROM action WHERE id=?)""", (key,))

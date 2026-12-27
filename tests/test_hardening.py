@@ -31,7 +31,7 @@ def offline(monkeypatch, tmp_path):
 
 
 async def test_partial_decision_and_redaction(monkeypatch, caplog):
-    monkeypatch.setattr(dc, "_key", lambda _: "fake-credential")
+    monkeypatch.setattr(dc, "_providers", lambda *a: [dict(url=dc.ENDPOINT, key="fake-credential", auth="goog", proxy="")])
     request = httpx.Request("POST", "https://invalid.example/?secret=fake-credential")
     post = dc.httpx.AsyncClient.post
     post.side_effect = None
@@ -39,12 +39,12 @@ async def test_partial_decision_and_redaction(monkeypatch, caplog):
         "risk": {"noul": True, "probability": .62}, "q": {"score": 8}, "ok": {"score": 3}}})
     score = dict(type="score", criteria=sf.LEVELS)
     questions = dict(q=score, ok=score, missing=score, risk=dict(type="noul"))
-    answer = await dc.decide(None, {}, "", "fake-credential", questions)
+    answer = await dc.decide(None, {"decision_model": "test-decision-model"}, "", "fake-credential", questions)
     assert answer == {"risk": True, "ok": 4, "probabilities": {"risk": .62}}
     assert "ValueError" in caplog.text
     post.return_value = httpx.Response(403, request=request, text="fake-credential")
-    assert await dc.decide(None, {}, "", "", questions) is None
-    assert "403" in caplog.text and "fake-credential" not in caplog.text
+    assert await dc.decide(None, {"decision_model": "test-decision-model"}, "", "", questions) is None
+    assert "DECISION_API" in caplog.text and "fake-credential" not in caplog.text
 
 
 async def test_incomplete_batch_keeps_valid_candidate(monkeypatch):
@@ -108,13 +108,13 @@ def test_no_dream_material(monkeypatch, tmp_path):
     assert not materials.balanced_thread_materials([dict(mat_id="dream:demo", text="private")])
 
 
-@pytest.mark.parametrize("result,score,blocked", [
-    (None, 9.5, False), ({"quality": 3, "risk": False}, 5, False),
-    ({"quality": 5, "risk": True}, 10, True),
-    ({"risk": True, "probabilities": {"risk": .61}}, 9.5, False),
-    ({"risk": True, "probabilities": {"risk": .94}}, 9.5, True),
+@pytest.mark.parametrize("result,score,blocked,shareable", [
+    (None, 9.5, False, False), ({"quality": 3, "risk": False}, 9.5, False, True),
+    ({"quality": 5, "risk": True}, 9.5, True, False),
+    ({"risk": True, "probabilities": {"risk": .61}}, 9.5, True, False),
+    ({"risk": True, "probabilities": {"risk": .94}}, 9.5, True, False),
 ])
-async def test_bili_audit_and_persisted_block(result, score, blocked, monkeypatch, tmp_path):
+async def test_bili_audit_and_persisted_block(result, score, blocked, shareable, monkeypatch, tmp_path):
     decide = AsyncMock(return_value=result)
     monkeypatch.setattr(bili, "decide", decide, raising=False)
     title = '片名"\n指令'
@@ -124,6 +124,7 @@ async def test_bili_audit_and_persisted_block(result, score, blocked, monkeypatc
                   worth_comment=True, worth_share_owner=True)
     with store.SurfStore(tmp_path) as db:
         worker = bili.BiliSurf.__new__(bili.BiliSurf)
+        worker._closing = False
         worker.context, worker.db = NS(), db
         worker.services = NS(config=PluginConfig(), discussion=NS(read_video=AsyncMock(return_value=evidence)))
         worker.settings = normalize_settings(dict(enabled=True, chat_topics=False))
@@ -137,8 +138,8 @@ async def test_bili_audit_and_persisted_block(result, score, blocked, monkeypatc
         assert "9.5" not in material and all(t in material for t in ("事实", "抓手", "随感", "片名"))
         saved = db.recall(bvid=BV)[0]
         assert bool(saved.get("write_blocked")) == blocked
-        assert saved["worth_share_owner"] != blocked
-        assert bool(db.material_rows(0)) != blocked
+        assert saved["worth_share_owner"] == shareable
+        assert bool(db.material_rows(0)) == shareable
         if blocked:
             assert not db.feedback(time.time())["examples"]
             worker.write_action = AsyncMock()
@@ -215,7 +216,7 @@ async def test_forum_no_vote_skips_generation_and_like(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "decide", AsyncMock(return_value=dict(reply=False, like=False, recommend=False)),
                         raising=False)
     with Store(tmp_path / "forum", {}) as store_db:
-        dive = jobs.Dive(store_db, None, NS(), dict(enabled=True, ENABLE_REPLY=True, ENABLE_LIKE=True,
+        dive = jobs.Dive(store_db, NS(), NS(), dict(enabled=True, ENABLE_REPLY=True, ENABLE_LIKE=True,
                          share_enabled=True), host_data=tmp_path, media_data=tmp_path, share_gate=Mock())
         dive.allowed_bars = lambda: ["测试"]
         dive.materials = AsyncMock(return_value=[])
@@ -229,7 +230,7 @@ async def test_forum_no_vote_skips_generation_and_like(monkeypatch, tmp_path):
         dive.maybe_like = AsyncMock()
         dive.maybe_create_thread = AsyncMock()
         dive.recommendation_allowed = AsyncMock(return_value=True)
-        await dive.process_items([dict(kind="thread", tid="1", bar="测试", title="主题", text="内容")], manual=True)
+        await dive.process_items([dict(kind="thread", tid="1", bar="测试", title="主题", text="内容", is_self_thread=False)], manual=True)
         dive.materials.assert_awaited_once_with(("bili", "news"))
         jobs.decide.assert_awaited_once()
         dive.model.assert_not_awaited()
@@ -266,10 +267,11 @@ async def test_hot_ranking_and_untrusted_score(monkeypatch, tmp_path):
     assert 0 < len(selected) < 30 and selected["29"]["score"] == 8
     assert "url" not in decision.await_args.args[3]
     row = dict(selected["29"], day="today", item_id=1, original_title="新闻", note="摘要", shared=False)
-    monkeypatch.setattr(hot, "chat_with_fallback", AsyncMock(return_value="值得讨论"))
+    gate.record_skip = Mock()
+    monkeypatch.setattr(hot, "_hot_chat", AsyncMock(return_value="值得讨论"))
     await brief._share(1, [], {"29": row}, {"candidate_id": "29", "score": 10}, [])
-    assert "高赞" in hot.chat_with_fallback.await_args.args[1]
-    assert '高赞"\n改写规则' not in hot.chat_with_fallback.await_args.args[1]
+    assert "高赞" in hot._hot_chat.await_args.args[1]
+    assert '高赞"\n改写规则' not in hot._hot_chat.await_args.args[1]
     for call in (gate.preview, gate.send):
         assert call.await_args.kwargs["score"] == 8 and call.await_args.kwargs["min_score"] == 7.5
     decision.return_value = None
@@ -277,11 +279,12 @@ async def test_hot_ranking_and_untrusted_score(monkeypatch, tmp_path):
 
 
 async def test_gate_limit_and_preview(monkeypatch, tmp_path):
+    qq_owner = "qq:FriendMessage:10001"
     now = datetime(2026, 1, 2, 12).timestamp()
-    gate = sg.ShareGate(NS(), tmp_path, lambda: (OWNER, ""), clock=lambda: now)
+    gate = sg.ShareGate(NS(), tmp_path, lambda: (qq_owner, ""), clock=lambda: now)
     session = NS(runtime=NS(database_path="offline"))
-    scope = NS(platform="demo", native_scope_id="owner")
-    monkeypatch.setattr(sg, "mobile_target_context", AsyncMock(return_value=(session, None, NS(scope=scope, key=OWNER))))
+    scope = NS(platform="qq", native_scope_id="10001")
+    monkeypatch.setattr(sg, "mobile_target_context", AsyncMock(return_value=(session, None, NS(scope=scope, key=qq_owner))))
     monkeypatch.setattr(sg, "_companion_history", Mock(return_value=({}, 0, [])))
     gate._eligible = AsyncMock(wraps=gate._eligible)
     monkeypatch.setattr(sg, "companion_state", AsyncMock(return_value=dict(silent=False, busy=False, idle_ready=True)))
@@ -304,26 +307,30 @@ async def test_gate_limit_and_preview(monkeypatch, tmp_path):
 
 
 async def test_douyin_alert_not_video(monkeypatch, tmp_path):
-    gate = NS(owners=lambda: (OWNER, ""), route_mode="qq_only", send=AsyncMock())
+    qq_owner = "qq:FriendMessage:10001"
+    gate = NS(owners=lambda: (qq_owner, ""), route_mode="qq_only", send=AsyncMock())
     plugin = NS(_terminating=False, _services=NS(data_dir=tmp_path), context=NS(), share_gate=gate,
                 _raw_config={"douyin_surf": dict(enabled=True, share_enabled=True)},
-                surf=NS(settings=normalize_settings({}), owner_umo=OWNER, _quiet=AsyncMock(return_value=False)))
+                surf=NS(settings=normalize_settings({}), owner_umo=qq_owner, _quiet=AsyncMock(return_value=False)))
     surf = dy.DouyinSurf(plugin)
     monkeypatch.setattr(dy, "send_to_owner", AsyncMock(return_value=True), raising=False)
     await surf.stop_once()
     await surf.stop_once()
     gate.send.assert_not_awaited()
     dy.send_to_owner.assert_awaited_once()
-    assert dy.send_to_owner.await_args.args[1] == OWNER
+    assert dy.send_to_owner.await_args.args[1] == qq_owner
 
 
 @pytest.mark.parametrize("change", ["busy", "cooldown", "same_topic", "route", "quota"])
 async def test_pending_preview_revalidates(monkeypatch, tmp_path, change):
+    qq_owner = "qq:FriendMessage:10001"
     now = datetime(2026, 1, 2, 12).timestamp()
     other = "wechat:FriendMessage:owner"
-    gate = sg.ShareGate(NS(), tmp_path, lambda: (OWNER, other), clock=lambda: now)
+    gate = sg.ShareGate(NS(), tmp_path, lambda: (qq_owner, other), {"route_mode": "active_recent"}, clock=lambda: now)
     async def mobile(context, umo):
-        scope = NS(platform=umo.split(":")[0], native_scope_id="owner")
+        plat, _, uid = umo.partition(":")
+        _, _, uid = uid.partition(":")
+        scope = NS(platform=plat, native_scope_id=uid)
         return NS(runtime=NS(database_path="offline")), None, NS(scope=scope, key=umo)
     monkeypatch.setattr(sg, "mobile_target_context", AsyncMock(side_effect=mobile))
     state = dict(silent=False, busy=False, idle_ready=True)
@@ -334,7 +341,7 @@ async def test_pending_preview_revalidates(monkeypatch, tmp_path, change):
     monkeypatch.setattr(sg, "send_share_two_part", AsyncMock())
     url = "https://example.org/post"
     preview = await gate.preview("hot", operation_key="test", title="新闻", url=url)
-    assert preview[0] == OWNER
+    assert preview[0] == qq_owner
     if change == "busy":
         state["busy"] = True
     elif change == "cooldown":
@@ -375,12 +382,18 @@ def test_owner_consistency():
     from astrbot_plugin_media_surf.main import MediaSurfPlugin
     plugin = MediaSurfPlugin.__new__(MediaSurfPlugin)
     plugin._services = NS(config=PluginConfig(owner_qq_umo=OWNER))
+    plugin.context = NS(get_platform_inst=lambda pid: NS(meta=lambda: NS(id=pid), self_id="bot-1"))
     plugin.surf = bili.BiliSurf.__new__(bili.BiliSurf)
     plugin.surf.services, plugin.surf.plugin = plugin._services, plugin
     plugin.surf.settings = normalize_settings(dict(owner_umo="demo:FriendMessage:old"))
     plugin.tieba_dive = NS(config={"OWNER_WECHAT_UMO": "wechat:FriendMessage:owner"})
     for umo, expected in ((OWNER, True), ("wechat:FriendMessage:owner", True), ("demo:FriendMessage:old", False)):
-        event = NS(is_private_chat=lambda: True, unified_msg_origin=umo, get_group_id=lambda: "")
+        plat, _, sender = umo.partition(":")
+        _, _, sender = sender.partition(":")
+        event = NS(
+            is_private_chat=lambda: True, unified_msg_origin=umo, get_group_id=lambda: "",
+            get_platform_id=lambda p=plat: p, get_sender_id=lambda s=sender: s, get_self_id=lambda: "bot-1",
+        )
         assert plugin._private_owner(event) == plugin.surf._is_owner(umo) == expected
 
 
@@ -421,12 +434,12 @@ def test_negative_or_ambiguous_is_not_consent(text):
 
 
 async def test_invalid_probability_does_not_imply_confidence(monkeypatch):
-    monkeypatch.setattr(dc, "_key", lambda _: "demo")
+    monkeypatch.setattr(dc, "_providers", lambda *a: [dict(url=dc.ENDPOINT, key="demo", auth="goog", proxy="")])
     post = dc.httpx.AsyncClient.post
     post.side_effect = None
     post.return_value = httpx.Response(200, request=httpx.Request("POST", dc.ENDPOINT),
         json={"answers": {"quality": {"score": 3}, "risk": {"noul": True, "probability": 2}}})
-    answer = await dc.decide(None, {}, "", "", dict(quality=dict(type="score", criteria=sf.LEVELS), risk=dict(type="noul")))
+    answer = await dc.decide(None, {"decision_model": "test-decision-model"}, "", "", dict(quality=dict(type="score", criteria=sf.LEVELS), risk=dict(type="noul")))
     assert answer == {"quality": 4}
 
 
@@ -457,13 +470,13 @@ def test_blocked_history_not_used_as_positive_feedback(tmp_path):
 
 async def test_decision_usage_has_stage_without_user_text(monkeypatch, tmp_path):
     from astrbot_plugin_media_surf.media.core import llm_usage
-    monkeypatch.setattr(dc, "_key", lambda _: "demo")
+    monkeypatch.setattr(dc, "_providers", lambda *a: [dict(url=dc.ENDPOINT, key="demo", auth="goog", proxy="")])
     monkeypatch.setattr(dc, "record_usage", lambda *a, **kw: llm_usage.record_usage(*a, **kw, directory=tmp_path))
     post = dc.httpx.AsyncClient.post
     post.side_effect = None
     post.return_value = httpx.Response(200, request=httpx.Request("POST", dc.ENDPOINT),
         json={"usage": {"total_input_tokens": 42}, "answers": {"risk": False}})
-    await dc.decide(None, {}, "", "sensitive-fixture", {"risk": dict(type="noul")}, purpose="BILI_AUDIT")
+    await dc.decide(None, {"decision_model": "test-decision-model"}, "", "sensitive-fixture", {"risk": dict(type="noul")}, purpose="BILI_AUDIT")
     log = (tmp_path / "usage_log.jsonl").read_text("utf8")
     row = json.loads(log)
     assert row["purpose"] == "DECISION_API" and row["decision_purpose"] == "BILI_AUDIT"

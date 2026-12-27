@@ -6,13 +6,19 @@ import asyncio
 import json
 import time
 import re
+import socket
 import sqlite3
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, aclosing
 from functools import wraps
 from pathlib import Path
 from weakref import WeakSet
+
+import aiohttp
+import httpx
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -30,14 +36,18 @@ from .media.channels import ChannelsTurns
 from .media import companion_bridge
 from .media.video_ack import quiet_tools, request_hook, slow_tool, start_tool
 from .media.core.config import PluginConfig, platform_enabled
+from .media.core.decision_client import close_decision_clients
 from .media.core.logging import get_logger
 from .media.core.owner import is_owner_private, owner_sessions, private_target
 from .media.core.share_gate import ShareGate
 from .media.core.sqlite import readonly
+from .media.core.surf_journal import SurfJournal
 from .media.core.tasks import cancel_tasks, drain, finish_thread
 from .media.public_http import close_anonymous_session
 from .media.handlers import login
 from .media.hot_topics import BRIEF_EMPTY, HotTopics
+from .media.novel_read.service import NovelReadService
+from .media.novel_read.sources import NetworkSourceError
 from .media.parsing import card_unpacker
 from .media.services import MediaSurfServices
 from .media.tieba_dive.service import TiebaDive
@@ -50,10 +60,68 @@ from .media.tools.zhihu_read import read_zhihu
 from .webui import WebUI
 
 
+_MIGRATION_SENTINEL_VERSION = "3.6.0"
+_CONFIG_MIGRATE_SENTINEL_FILE = ".config_migrate_sentinel.json"
+_CONFIG_MIGRATE_SENTINEL_SCOPE = "config"
+
+
+def _migration_sentinel_path(config_path: Path) -> Path:
+    try:
+        if config_path.parent.resolve() == Path(get_astrbot_config_path()).resolve():
+            return Path(get_astrbot_data_path()) / "plugin_data" / "astrbot_plugin_media_surf" / _CONFIG_MIGRATE_SENTINEL_FILE
+    except OSError:
+        pass
+    return config_path.with_name(f".{config_path.stem}.config_migrate_sentinel.json")
+
+
+def _migration_sentinel_matches(sentinel: Path, config_path: Path) -> bool:
+    try:
+        data = json.loads(sentinel.read_text("utf-8-sig"))
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != _MIGRATION_SENTINEL_VERSION
+            or data.get("scope") != _CONFIG_MIGRATE_SENTINEL_SCOPE
+        ):
+            return False
+        st = config_path.stat()
+        return (
+            data.get("config_path") == str(config_path.resolve())
+            and data.get("mtime_ns") == st.st_mtime_ns
+            and data.get("size") == st.st_size
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _write_migration_sentinel(sentinel: Path, config_path: Path) -> None:
+    try:
+        st = config_path.stat()
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "version": _MIGRATION_SENTINEL_VERSION,
+                "scope": _CONFIG_MIGRATE_SENTINEL_SCOPE,
+                "config_path": str(config_path.resolve()),
+                "mtime_ns": st.st_mtime_ns,
+                "size": st.st_size,
+            },
+            ensure_ascii=False,
+        )
+        tmp = sentinel.with_suffix(".json.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(sentinel)
+    except OSError:
+        pass
+
+
 def _legacy_settings(path):
     # AstrBot 4.30 imports main before pruning keys missing from the new schema.
     # Retain only settings which need moving, never the entire on-disk config.
+    path = Path(path)
     if not path.is_file():
+        return {}
+    sentinel = _migration_sentinel_path(path)
+    if _migration_sentinel_matches(sentinel, path):
         return {}
     from .tools.migrate import group_legacy_config
 
@@ -65,12 +133,16 @@ def _legacy_settings(path):
             moved = {key: value for key, value in values.items() if old.get(key) != value}
             if moved:
                 changes[group] = moved
+    if not changes:
+        _write_migration_sentinel(sentinel, path)
     return changes
 
 
-_pending_settings = _legacy_settings(
+_pending_settings_path = (
     Path(get_astrbot_config_path()) / f"{__package__.split('.')[-1]}_config.json"
-) if __package__.startswith("data.plugins.") else {}
+    if __package__.startswith("data.plugins.") else None
+)
+_pending_settings = _legacy_settings(_pending_settings_path) if _pending_settings_path is not None else {}
 
 
 def _plugin_config(config):
@@ -79,6 +151,11 @@ def _plugin_config(config):
             config.setdefault(group, {}).update(moved)
         if callable(save := getattr(config, "save_config", None)):
             save()
+            saved_path = getattr(config, "config_path", None) or _pending_settings_path
+            if saved_path:
+                cfg_file = Path(saved_path)
+                if cfg_file.is_file():
+                    _write_migration_sentinel(_migration_sentinel_path(cfg_file), cfg_file)
         _pending_settings.clear()
     # The document tool is opt-in even when the host passes a sparse config.
     if not isinstance(config.get("discussion"), dict):
@@ -139,10 +216,13 @@ class MediaSurfPlugin(Star):
 
         from .media.group_captions import GroupCaptions
 
-        self._group_captions = GroupCaptions(self.context, config or {})
+        self._group_captions = GroupCaptions(self.context, config or {}, usage_dir=data_dir)
         self._channels = ChannelsTurns(self._services)
+        self.surf_journal = SurfJournal(data_dir)
+        self._services.surf_journal = self.surf_journal
         share_settings = (config or {}).get("share_gate")
         self.share_gate = ShareGate(context, data_dir, self._share_owner_sessions, share_settings)
+        self.share_gate.surf_journal = self.surf_journal
         self.hot_topics = None
         self.surf = BiliSurf(self)
         self.share_gate.surf_settings = lambda: self.surf.settings
@@ -153,6 +233,8 @@ class MediaSurfPlugin(Star):
         self.tieba_dive = TiebaDive(context, config, host_data=get_astrbot_data_path(), media_data=data_dir,
                                    bili_rows=self.surf.db.material_rows, share_gate=self.share_gate)
         self._services.xhs_surf = XhsSurf(self)
+        self.novel_read = NovelReadService(self)
+        self._services.novel_read = self.novel_read
         self.browser_qr = BrowserQR(self._services)
         self._webui = WebUI(self, foreground=self.run_foreground)
         self._image_url_reader = ImageUrlReader(context, lambda: self._services.config, self._services.record_media)
@@ -195,8 +277,9 @@ class MediaSurfPlugin(Star):
 
     def _share_owner_sessions(self):
         qq, wechat = owner_sessions(self._services.config)
-        qq = qq or self.tieba_dive.config.get("OWNER_QQ_UMO", "")
-        wechat = wechat or self.tieba_dive.config.get("OWNER_WECHAT_UMO", "")
+        tieba_cfg = getattr(getattr(self, "tieba_dive", None), "config", None) or {}
+        qq = qq or tieba_cfg.get("OWNER_QQ_UMO", "")
+        wechat = wechat or tieba_cfg.get("OWNER_WECHAT_UMO", "")
         legacy = self.surf.settings["owner_umo"]
         if not qq and legacy != wechat and private_target(legacy):
             qq = legacy
@@ -226,7 +309,8 @@ class MediaSurfPlugin(Star):
             companion_bridge.bind_services(self._services)
             for name, service in (("tieba_dive", self.tieba_dive), ("bili_surf", self.surf),
                                   ("douyin_surf", getattr(self._services, "douyin_surf", None)),
-                                  ("xhs_surf", getattr(self._services, "xhs_surf", None))):
+                                  ("xhs_surf", getattr(self._services, "xhs_surf", None)),
+                                  ("novel_read", getattr(self, "novel_read", None))):
                 if service is None:
                     continue
                 try:
@@ -263,11 +347,167 @@ class MediaSurfPlugin(Star):
                 await self.terminate()
             raise
 
+    _OWNER_PLACEHOLDER_IDS = frozenset({"", "self", "bot", "bot_self", "unknown", "role", "none", "null"})
+
     def _private_owner(self, event):
-        return event.is_private_chat() and is_owner_private(
-            event.unified_msg_origin, self._services.config, event.get_group_id(),
+        if event is None:
+            return False
+        try:
+            is_private = event.is_private_chat()
+            umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+            group_id = str(event.get_group_id() or "").strip()
+        except Exception:
+            return False
+        if is_private is not True or group_id:
+            return False
+        target = private_target(umo)
+        if not target or not is_owner_private(
+            umo, self._services.config, group_id,
             configured=self._share_owner_sessions(), use_fallback=False,
-        )
+        ):
+            return False
+        umo_platform, umo_user = target
+
+        msg_obj = getattr(event, "message_obj", None)
+        if msg_obj is not None:
+            if str(getattr(msg_obj, "group_id", "") or "").strip():
+                return False
+            msg_type = getattr(msg_obj, "type", None)
+            if msg_type is not None:
+                type_val = str(getattr(msg_type, "value", msg_type) or "").strip()
+                if type_val not in {"FriendMessage", "PrivateMessage"}:
+                    return False
+
+        get_platform_id = getattr(event, "get_platform_id", None)
+        get_sender_id = getattr(event, "get_sender_id", None)
+        get_self_id = getattr(event, "get_self_id", None)
+        if not (callable(get_platform_id) and callable(get_sender_id) and callable(get_self_id)):
+            return False
+        try:
+            platform_id = str(get_platform_id() or "").strip()
+            sender_id = str(get_sender_id() or "").strip()
+            self_id = str(get_self_id() or "").strip()
+        except Exception:
+            return False
+        if (not platform_id or platform_id != umo_platform
+                or not sender_id or sender_id != umo_user
+                or sender_id.casefold() in self._OWNER_PLACEHOLDER_IDS
+                or not self_id or self_id.casefold() in self._OWNER_PLACEHOLDER_IDS
+                or self_id == sender_id):
+            return False
+
+        pmeta = getattr(event, "platform_meta", None)
+        if pmeta is not None:
+            meta_pid = str(getattr(pmeta, "id", "") or "").strip()
+            if not meta_pid or meta_pid != platform_id:
+                return False
+        if msg_obj is not None:
+            sender_obj = getattr(msg_obj, "sender", None)
+            if sender_obj is not None:
+                obj_uid = str(getattr(sender_obj, "user_id", "") or "").strip()
+                if not obj_uid or obj_uid != sender_id:
+                    return False
+            obj_self = getattr(msg_obj, "self_id", None)
+            if obj_self is not None and str(obj_self).strip() != self_id:
+                return False
+            raw = getattr(msg_obj, "raw_message", None)
+            if isinstance(raw, dict):
+                if raw.get("group_id"):
+                    return False
+                if "post_type" in raw and str(raw.get("post_type") or "").strip() != "message":
+                    return False
+                if "message_type" in raw and str(raw.get("message_type") or "").strip() != "private":
+                    return False
+                if "sub_type" in raw and str(raw.get("sub_type") or "").strip() not in {"", "friend"}:
+                    return False
+                if "user_id" in raw and str(raw.get("user_id") or "").strip() != sender_id:
+                    return False
+                if "self_id" in raw and str(raw.get("self_id") or "").strip() != self_id:
+                    return False
+
+        ctx = getattr(self, "context", None)
+        if ctx is None:
+            return False
+        verified_binding = False
+
+        get_inst = getattr(ctx, "get_platform_inst", None)
+        if callable(get_inst):
+            try:
+                adapter = get_inst(platform_id)
+            except Exception:
+                return False
+            if adapter is None:
+                return False
+            adapter_meta = getattr(adapter, "meta", None)
+            if callable(adapter_meta):
+                try:
+                    am = adapter_meta()
+                except Exception:
+                    return False
+                if str(getattr(am, "id", "") or "").strip() != platform_id:
+                    return False
+            adapter_bots = set()
+            get_client = getattr(adapter, "get_client", None)
+            client = None
+            if callable(get_client):
+                try:
+                    client = get_client()
+                except Exception:
+                    return False
+            if client is not None:
+                ev_bot = getattr(event, "bot", None)
+                if ev_bot is not None and ev_bot is not client:
+                    return False
+                wsr = getattr(client, "_wsr_api_clients", None)
+                if isinstance(wsr, (dict, set, list, tuple)):
+                    adapter_bots.update(str(k).strip() for k in wsr if str(k).strip())
+                c_self = getattr(client, "self_id", None)
+                if c_self is not None and str(c_self).strip():
+                    adapter_bots.add(str(c_self).strip())
+            for attr in ("self_id", "bot_self_id"):
+                val = getattr(adapter, attr, None)
+                if val is not None and str(val).strip():
+                    adapter_bots.add(str(val).strip())
+            aconf = getattr(adapter, "config", None)
+            if isinstance(aconf, dict) and str(aconf.get("self_id") or "").strip():
+                adapter_bots.add(str(aconf["self_id"]).strip())
+            if adapter_bots:
+                if self_id not in adapter_bots:
+                    return False
+                verified_binding = True
+
+        get_stars = getattr(ctx, "get_all_stars", None)
+        if callable(get_stars):
+            try:
+                stars = get_stars() or ()
+            except Exception:
+                stars = ()
+            if not isinstance(stars, (list, tuple, set)):
+                stars = ()
+            for star in stars:
+                if getattr(star, "name", "") != "astrbot_plugin_private_companion" or not getattr(star, "activated", True):
+                    continue
+                plugin_obj = getattr(star, "star_cls", None)
+                api = getattr(plugin_obj, "extension_api", None)
+                if getattr(api, "api_version", None) != "companion.product.v1":
+                    continue
+                controller = getattr(api, "controller", None)
+                settings = getattr(controller, "settings", None)
+                accounts = getattr(settings, "accounts", None)
+                if accounts is not None and (getattr(controller, "_multi_host", False) or len(accounts) > 0):
+                    matched = [
+                        acc for acc in accounts
+                        if str(getattr(acc, "platform_id", "") or "").strip() == platform_id
+                        and str(getattr(acc, "self_id", "") or "").strip() == self_id
+                        and (not callable(getattr(settings, "private_target", None))
+                             or settings.private_target(platform_id, acc.self_id, sender_id) is not None)
+                    ]
+                    if len(matched) != 1:
+                        return False
+                    verified_binding = True
+                break
+
+        return verified_binding
 
     @filter.command("简报", alias={"早报", "热榜", "新闻"})
     @_foreground_stream
@@ -444,6 +684,138 @@ class MediaSurfPlugin(Star):
             return "这条视频已经在待看清单。"
         return "已加入 72 小时待看清单。"
 
+    @filter.llm_tool(name="novel_search")
+    @_foreground
+    @slow_tool
+    async def novel_search(self, event: AstrMessageEvent, keyword: str = "", limit: int = 8) -> str:
+        """当主人点名想让你看某本小说、想让你找旧书/近代散文，或发现书架里没有这本书时，请直接主动调用 novel_search 在线搜书、再调用 novel_import 导入书架，不要推托“无法下载”或让主人手动传文件；如果主人只说“你自己去淘本近代散文/老书看”，传 keyword="" 或主题词（如“近代散文”/“汪曾祺”）调 novel_search 即可自动发现精选可导入书目。
+
+        在干净书源（优先本机 reader，不可达时降级纯静态书源与中文维基文库公版库）搜索小说与散文。返回书名、作者、来源、engine 与 book_url，可用于随后调用 novel_import 加入书架。
+
+        Args:
+            keyword(string): 书名、作者或主题词（如“近代散文”“汪曾祺”）；留空 "" 自动推荐未读近代散文与经典老书。
+            limit(number): 返回条数，默认8条。
+        """
+        if not self._private_owner(event):
+            return "小说书架仅限主人私聊使用。"
+        if not getattr(self, "novel_read", None) or not self.novel_read.enabled:
+            return "当前未启用小说阅读功能。"
+        try:
+            return await self.novel_read.tool_search(keyword, limit=limit)
+        except (ValueError, TypeError) as exc:
+            return f"搜书参数无效：{exc}"
+        except (NetworkSourceError, aiohttp.ClientError, httpx.HTTPError, ConnectionError, TimeoutError, socket.gaierror):
+            return "网络或维基文库暂不可达，已降级，请稍后再试。"
+
+    @filter.llm_tool(name="novel_import")
+    @_foreground
+    @slow_tool
+    async def novel_import(
+        self,
+        event: AstrMessageEvent,
+        attachment_token: str = "",
+        title: str = "",
+        author: str = "",
+        book_url: str = "",
+        source_url: str = "",
+        engine: str = "static",
+        mode: str = "solo",
+        kind: str = "",
+    ) -> str:
+        """当主人点名想让你看某本小说、想让你找旧书/近代散文，或发现书架里没有这本书时，请先调用 novel_search 搜书，再用本工具主动在线导入书架（传 book_url、source_url、title、author、engine），不要推托“无法下载”或让主人手动传文件。
+
+        支持导入 novel_search 搜到的在线小说/维基文库公版散文，或主人私聊发来的 .txt/.md/.epub 书稿附件（传 attachment_token 或留空取最新附件）。在线导入时会自动预抓并清洗验活第 1 章；若某书源验活失败或为广告烂源会自动回滚，请直接改选 novel_search 返回的下一个候选源重试。
+
+        Args:
+            attachment_token(string): 私聊上传书稿后的暂存令牌，留空或填 latest 自动取最新书稿。
+            title(string): 可选书名覆盖。
+            author(string): 可选作者名。
+            book_url(string): 可选，在线搜书得到的书籍详情链接或中文维基文库链接。
+            source_url(string): 可选，在线搜书对应的书源地址。
+            engine(string): 在线书源引擎，reader、static 或 wikisource。
+            mode(string): 阅读模式，solo（自读）或 buddy（与主人共读，严格防剧透）。
+            kind(string): 可选分类，novel（长篇）或 short（短篇/散文）。
+        """
+        if not self._private_owner(event):
+            return "小说书架仅限主人私聊使用。"
+        if not getattr(self, "novel_read", None) or not self.novel_read.enabled:
+            return "当前未启用小说阅读功能。"
+        try:
+            return await self.novel_read.tool_import(
+                attachment_token=attachment_token,
+                title=title,
+                author=author,
+                book_url=book_url,
+                source_url=source_url,
+                engine=engine,
+                mode=mode,
+                kind=kind,
+            )
+        except zipfile.BadZipFile:
+            return "导入失败：EPUB 文件损坏或不是有效的压缩包。"
+        except ET.ParseError:
+            return "导入失败：EPUB 内部目录 XML 格式异常。"
+        except ValueError as exc:
+            return str(exc)
+        except (NetworkSourceError, aiohttp.ClientError, httpx.HTTPError, ConnectionError, TimeoutError, socket.gaierror):
+            return "网络或维基文库暂不可达，已降级，请稍后再试或改选其他书源。"
+        except OSError:
+            return "导入失败：读取书稿文件时发生磁盘错误，请重新发送文件再试。"
+
+    @filter.llm_tool(name="novel_shelf")
+    @_foreground
+    async def novel_shelf(self, event: AstrMessageEvent, book_query: str = "", status: str = "") -> str:
+        """查看我的小说与散文书架、在读进度、印象和小本本笔记（共读模式下严格按主人已读进度截断防剧透）。若书架里没有主人提到的书，不要推托“没有书/不能下载”，请直接主动调用 novel_search 在线搜书并用 novel_import 导入书架；若主人让你现在立刻再读一两章，请调用 novel_read_now。
+
+        Args:
+            book_query(string): 可选书名或 book_id，留空列出全部书架。
+            status(string): 可选筛选：reading（在读）、shelved（搁置/弃坑）、finished（已读完）。
+        """
+        if not self._private_owner(event):
+            return "小说书架仅限主人私聊使用。"
+        if not getattr(self, "novel_read", None) or not self.novel_read.enabled:
+            return "当前未启用小说阅读功能。"
+        return await self.novel_read.tool_shelf(book_query=book_query, status=status)
+
+    @filter.llm_tool(name="novel_read_now")
+    @_foreground
+    @slow_tool
+    async def novel_read_now(self, event: AstrMessageEvent, book_query: str = "", chapters: int = 1) -> str:
+        """当主人让你现在立刻去读一两章书架里的小说/散文时调用本工具立即开读并返回读后感（本插件书架中的长篇小说与散文均在此读取）。
+
+        Args:
+            book_query(string): 可选书名或 book_id；留空默认读当前在读的最近一本书。
+            chapters(number): 本次立即阅读章节数，默认1章，最多2章。
+        """
+        if not self._private_owner(event):
+            return "小说书架仅限主人私聊使用。"
+        if not getattr(self, "novel_read", None) or not self.novel_read.enabled:
+            return "当前未启用小说阅读功能。"
+        try:
+            return await self.novel_read.tool_read_now(book_query=book_query, chapters=chapters)
+        except (ValueError, TypeError) as exc:
+            return f"即时读章参数无效：{exc}"
+        except (NetworkSourceError, aiohttp.ClientError, httpx.HTTPError, ConnectionError, TimeoutError, socket.gaierror):
+            return "网络或书源暂不可达，未能读取新章节，请稍后再试。"
+
+    @filter.llm_tool(name="novel_sync_progress")
+    @_foreground
+    async def novel_sync_progress(self, event: AstrMessageEvent, book_query: str, chapter_idx: int) -> str:
+        """同步主人在共读小说中的当前章节进度（1-based 章节号），自动解锁对应进度的笔记讨论并切为共读模式。若书架里还没有这本书，请先主动调用 novel_search 在线搜书并用 novel_import（mode="buddy"）导入后再同步进度。
+
+        Args:
+            book_query(string): 书名或 book_id。
+            chapter_idx(number): 主人当前已看到的章节号（从 1 开始）。
+        """
+        if not self._private_owner(event):
+            return "小说书架仅限主人私聊使用。"
+        if not getattr(self, "novel_read", None) or not self.novel_read.enabled:
+            return "当前未启用小说阅读功能。"
+        try:
+            return await self.novel_read.tool_sync_progress(book_query, int(chapter_idx))
+        except (ValueError, TypeError) as exc:
+            return f"同步进度失败：{exc}"
+
     @filter.llm_tool(name="read_image_url")
     @_foreground
     @slow_tool
@@ -480,7 +852,7 @@ class MediaSurfPlugin(Star):
         from .media.video_routes import handles_video, strip_video_media
         from .media.tools.chart_delivery import deliver_result
 
-        event._media_surf_deliver_chart = deliver_result
+        event._dsh_deliver_chart = event._media_surf_deliver_chart = deliver_result
         event._media_surf_video_request = request
         try:
             await companion_bridge.attach_host_videos(self._services, event, request)
@@ -489,18 +861,81 @@ class MediaSurfPlugin(Star):
         if handles_video(event):
             strip_video_media(request)
         config = self._services.config
-        if config.enable_owner_documents:
+        novel_enabled = bool(getattr(self, "novel_read", None) and self.novel_read.enabled)
+        if config.enable_owner_documents or novel_enabled:
             if self._owner_document_ingress is None:
                 from .media.tools.owner_documents import OwnerDocumentIngress
 
                 self._owner_document_ingress = OwnerDocumentIngress(
                     lambda: self._services.config, self._services.record_media
                 )
-            await self._owner_document_ingress.add_verified_attachment(event, request)
+            await self._owner_document_ingress.add_verified_attachment(
+                event, request, allow_novel_inbox=novel_enabled
+            )
         else:
             self._owner_document_ingress = None
             event._media_surf_owner_document_umo = None
-            event._media_surf_can_read_owner_document = None
+            event._dsh_can_read_owner_document = event._media_surf_can_read_owner_document = None
+        is_owner = self._private_owner(event)
+        novel_summary = ""
+        if novel_enabled and is_owner:
+            try:
+                novel_summary = self.novel_read.build_prompt_summary(max_chars=300)
+                if novel_summary:
+                    from astrbot.core.agent.message import TextPart
+                    request.extra_user_content_parts.append(TextPart(text=novel_summary).mark_as_temp())
+            except Exception as exc:
+                self._tag.debug(f"Novel prompt summary unavailable: {type(exc).__name__}")
+        if (is_owner and getattr(self, "surf_journal", None) is not None
+                and not any(getattr(p, "text", "").startswith("[近期冲浪余温")
+                            for p in request.extra_user_content_parts)):
+            try:
+                exclude_novels = ()
+                exclude_novel_book_ids = ()
+                buddy_progress = {}
+                buddy_progress_by_id = None
+                if novel_enabled and getattr(self.novel_read, "store", None) is not None:
+                    if novel_summary:
+                        reading_books = self.novel_read.store.list_books(status="reading", limit=4)
+                        finished_books = self.novel_read.store.list_books(status="finished", limit=2)
+                        shelf_picks = (*reading_books[:3], *finished_books[:1])
+                        exclude_novels = tuple(
+                            b["title"] for b in shelf_picks
+                            if isinstance(b, dict) and b.get("title")
+                        )
+                        exclude_novel_book_ids = tuple(
+                            b["book_id"] for b in shelf_picks
+                            if isinstance(b, dict) and b.get("book_id")
+                        )
+                    try:
+                        buddy_books = self.novel_read.store.list_books(mode="buddy", limit=50)
+                    except TypeError:
+                        buddy_books = ()
+                    buddy_progress = {}
+                    for b in buddy_books:
+                        if isinstance(b, dict) and b.get("title"):
+                            bt = b["title"]
+                            prog = int(b.get("user_chapter_idx") or 0)
+                            buddy_progress[bt] = min(buddy_progress[bt], prog) if bt in buddy_progress else prog
+                    buddy_progress_by_id = {}
+                    for b in buddy_books:
+                        if isinstance(b, dict) and b.get("book_id"):
+                            bid = b["book_id"]
+                            prog = int(b.get("user_chapter_idx") or 0)
+                            buddy_progress_by_id[bid] = min(buddy_progress_by_id[bid], prog) if bid in buddy_progress_by_id else prog
+                afterglow = await finish_thread(
+                    self.surf_journal.render_afterglow,
+                    max_chars=450,
+                    exclude_novel_titles=exclude_novels,
+                    exclude_novel_book_ids=exclude_novel_book_ids,
+                    buddy_progress=buddy_progress,
+                    buddy_progress_by_id=buddy_progress_by_id,
+                )
+                if afterglow:
+                    from astrbot.core.agent.message import TextPart
+                    request.extra_user_content_parts.append(TextPart(text=afterglow).mark_as_temp())
+            except Exception as exc:
+                self._tag.debug(f"Surf afterglow unavailable: {type(exc).__name__}")
         tools = request.func_tool
         if tools:
             from astrbot.core.agent.tool import ToolSet
@@ -509,6 +944,8 @@ class MediaSurfPlugin(Star):
             disabled = set()
             if not config.enable_owner_documents:
                 disabled.update(OWNER_DOCUMENT_TOOLS)
+            if not novel_enabled:
+                disabled.update(("novel_search", "novel_import", "novel_shelf", "novel_read_now", "novel_sync_progress"))
             if not config.enable_read_image_url:
                 disabled.add("read_image_url")
             if not config.enable_video_rewatch:
@@ -875,7 +1312,8 @@ class MediaSurfPlugin(Star):
     # ────────────────────── lifecycle ───────────────────────
 
     async def terminate(self) -> None:
-        if getattr(self, "_shutdown_task", None) is None:
+        task = getattr(self, "_shutdown_task", None)
+        if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
             self._terminating = True
             self._services._video_chat_closed = True
             self._shutdown_task = asyncio.create_task(self._shutdown(asyncio.current_task()))
@@ -884,53 +1322,124 @@ class MediaSurfPlugin(Star):
     async def _release_sessions(self):
         self._pool_users.discard(self)
         if not self._pool_users:
-            await close_anonymous_session()
+            try:
+                await close_anonymous_session()
+            finally:
+                await close_decision_clients()
 
     async def _shutdown(self, caller):
-        from .media.video_chat import close_media
-        await close_media(self._services)
+        async def _stop_hot_topics(target):
+            try:
+                if getattr(self, "hot_topics", None) is target:
+                    self.hot_topics = None
+                await target.stop()
+            except Exception as exc:
+                logger.warning(f"hot_topics shutdown failed: {type(exc).__name__}")
+
+        async def _close_browser_qr(target):
+            try:
+                await target.close_all()
+            except Exception as exc:
+                logger.warning(f"browser_qr shutdown failed: {type(exc).__name__}")
+
+        async def _close_webui(target):
+            try:
+                if callable(close_fn := getattr(target, "close", None)):
+                    await close_fn()
+                else:
+                    target.unregister()
+            except Exception as exc:
+                logger.warning(f"WebUI shutdown failed: {type(exc).__name__}")
+
+        if (webui_early := getattr(self, "_webui", None)) is not None:
+            try:
+                webui_early.unregister()
+            except Exception as exc:
+                logger.warning(f"WebUI unregister failed: {type(exc).__name__}")
+
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(self._release_sessions)
             cleanup.push_async_callback(self._services.shutdown)
             if gate := getattr(self, "share_gate", None):
                 cleanup.push_async_callback(gate.close)
-            cleanup.push_async_callback(self.surf.terminate)
-            cleanup.push_async_callback(self.tieba_dive.terminate)
-            cleanup.push_async_callback(self.surf.stop)
+            if journal := getattr(self, "surf_journal", None):
+                cleanup.push_async_callback(journal.aclose)
+            if surf := getattr(self, "surf", None):
+                cleanup.push_async_callback(surf.terminate)
+            if tieba := getattr(self, "tieba_dive", None):
+                cleanup.push_async_callback(tieba.terminate)
+            if surf is not None:
+                cleanup.push_async_callback(surf.stop)
             if douyin := getattr(self._services, "douyin_surf", None):
                 cleanup.push_async_callback(douyin.terminate)
             if xhs := getattr(self._services, "xhs_surf", None):
                 cleanup.push_async_callback(xhs.terminate)
-            if browser_qr := getattr(self, "browser_qr", None):
-                await browser_qr.close_all()
-            if (loading := getattr(self, "_initializing", None)) and not loading.done() and loading is not caller:
-                await cancel_tasks(loading)
+            if novel := getattr(self, "novel_read", None):
+                cleanup.push_async_callback(novel.terminate)
             if captions := getattr(self, "_group_captions", None):
-                if getattr(self.context, "group_captions", None) is captions:
-                    self.context.group_captions = None
+                ctx = getattr(self, "context", None)
+                if ctx is not None and getattr(ctx, "group_captions", None) is captions:
+                    ctx.group_captions = None
                 cleanup.push_async_callback(captions.terminate)
-            companion_bridge.unbind_services(self._services)
-            try:
-                self._webui.unregister()
-            except Exception as exc:
-                logger.warning(f"WebUI unregister failed: {type(exc).__name__}")
             if (hot_topics := getattr(self, "hot_topics", None)) is not None:
-                self.hot_topics = None
-                try:
-                    await hot_topics.stop()
-                except Exception as exc:
-                    logger.warning(f"hot_topics shutdown failed: {type(exc).__name__}")
-            if pending := self._media_requests - {caller}:
-                _, pending = await asyncio.wait(pending, timeout=0.75)
-                await cancel_tasks(*pending)
+                cleanup.push_async_callback(_stop_hot_topics, hot_topics)
+            if webui := getattr(self, "_webui", None):
+                cleanup.push_async_callback(_close_webui, webui)
+            cleanup.callback(companion_bridge.unbind_services, self._services)
+            if browser_qr := getattr(self, "browser_qr", None):
+                cleanup.push_async_callback(_close_browser_qr, browser_qr)
             # A command can be paused at yield, with no anext task, while owning a QR file.
             for stream in vars(self).pop("_media_streams", ()):
                 cleanup.push_async_callback(stream.aclose)
+
+            cancelled = None
+            try:
+                from .media.video_chat import close_media
+                await close_media(self._services)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+                logger.warning("Video chat close cancelled during shutdown")
+            except Exception as exc:
+                logger.warning(f"Video chat close failed: {type(exc).__name__}")
+            if (loading := getattr(self, "_initializing", None)) and not loading.done() and loading is not caller:
+                try:
+                    await cancel_tasks(loading)
+                except asyncio.CancelledError as exc:
+                    cancelled = cancelled or exc
+                except Exception as exc:
+                    logger.warning(f"Init task cancel failed: {type(exc).__name__}")
+            if pending := set(getattr(self, "_media_requests", ())) - {caller}:
+                try:
+                    _, pending = await asyncio.wait(pending, timeout=0.75)
+                except asyncio.CancelledError as exc:
+                    cancelled = cancelled or exc
+                except Exception as exc:
+                    logger.warning(f"Media requests wait failed: {type(exc).__name__}")
+                if pending:
+                    try:
+                        await cancel_tasks(*pending)
+                    except asyncio.CancelledError as exc:
+                        cancelled = cancelled or exc
+                    except Exception as exc:
+                        logger.warning(f"Media requests cancel failed: {type(exc).__name__}")
+            if rewatch := set(getattr(self, "_rewatch_requests", ())) - {caller}:
+                try:
+                    await cancel_tasks(*rewatch)
+                except asyncio.CancelledError as exc:
+                    cancelled = cancelled or exc
+                except Exception as exc:
+                    logger.warning(f"Rewatch requests cancel failed: {type(exc).__name__}")
+            if cancelled is not None:
+                raise cancelled
         logger.info("MediaSurf plugin terminated")
 
 
 # The decorator parses parameters from Args and maps Python int to JSON number.
 llm_tools.get_func("daily_brief").parameters["properties"]["item_id"] = {"type": "integer"}
+llm_tools.get_func("novel_search").parameters["properties"]["limit"] = {"type": "integer"}
+llm_tools.get_func("novel_read_now").parameters["properties"]["chapters"] = {"type": "integer"}
+llm_tools.get_func("novel_sync_progress").parameters["properties"]["chapter_idx"] = {"type": "integer"}
+llm_tools.get_func("novel_read_now").execution_timeout = 180
 llm_tools.get_func("overseas_read").parameters["required"] = ["url"]
 for _name in ("overseas_read", "video_native_inspect"):
     llm_tools.get_func(_name).execution_timeout = NATIVE_TOOL_TIMEOUT

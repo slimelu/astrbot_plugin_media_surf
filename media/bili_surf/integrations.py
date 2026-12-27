@@ -77,13 +77,13 @@ async def generate(context, settings, prompt, *, purpose, images=(), public_pers
 
             answer, _, _ = await llm_client.video_call(
                 pair, prompt, system=system, purpose=purpose, images=urls, audio=audio,
-                deadline=asyncio.get_running_loop().time() + 100, validate=valid_watch)
+                deadline=asyncio.get_running_loop().time() + 100, validate=valid_watch, surf_lane=True)
             return answer
         providers = [p for p in providers if llm_client.provider_id(p) != "codex-astra-chat"]
     return await chat_with_fallback(
         providers, prompt, system, purpose=purpose, images=images, raw_codex=True, allow_text_fallback=purpose != "BILI_WATCH",
-        timeout=100 if selected else SURF_CHAT_TIMEOUT, service_tier=settings.get("service_tier", "default"),
-        reasoning_effort=settings.get("reasoning_effort", "medium"),
+        timeout=100 if selected else SURF_CHAT_TIMEOUT, service_tier="default",
+        reasoning_effort=settings.get("reasoning_effort", "medium"), codex_lane="surf",
     )
 
 

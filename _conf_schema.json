@@ -12,7 +12,7 @@
     "enable_native_video_api": {"type": "bool", "default": false, "invisible": true, "description": "付费原生视频精看，限主人本人在私聊或获准群聊使用，默认关闭"},
     "native_video_source_id": {"type": "string", "default": "openai-responses", "description": "精看使用的官方 OpenAI 提供商源 ID，缺省回退 openai"},
     "native_video_key_env": {"type": "string", "default": "", "description": "可选，优先读取的密钥环境变量名，请勿填写密钥"},
-    "native_video_model": {"type": "string", "default": "gpt-6.3-astra", "description": "支持 video_read 的原生视频模型"},
+    "native_video_model": {"type": "string", "default": "", "description": "支持 video_read 的原生视频模型", "hint": "需填写所用网关支持的原生视频模型名；留空时跳过付费原生视频精看并自动回退故事板。"},
     "native_video_daily_limit": {"type": "int", "default": 20, "description": "主人精看每日调用上限（北京时间，0 不限）"},
     "native_video_max_sec": {"type": "int", "default": 0, "description": "精看时长上限（秒），0 不限，超长回退故事板"},
     "native_video_max_mb": {"type": "int", "default": 512, "description": "精看上传上限（1 至 512 MB），超限先压缩，仍超限回退故事板"},
@@ -57,8 +57,6 @@
     "recent_share_provider_id": {"type": "string", "default": "", "invisible": true}
   }},
   "summary": {"type": "object", "description": "视频与语音", "items": {
-    "subtitle_langs": {"type": "string", "default": "zh-Hans,zh,zh-CN,ai-zh,en,en-US", "invisible": true},
-    "download_quality": {"type": "string", "default": "fast", "invisible": true},
     "video_stt_provider_id": {"type": "string", "default": "", "description": "语音转写模型", "hint": "可选。优先使用已配置的语音转写服务。"},
     "enable_bcut": {"type": "bool", "default": false, "description": "允许使用必剪转写", "hint": "缺少可用字幕时可能将音频上传到第三方。默认关闭，请确认有权上传后再开启。"},
     "short_video_threshold_sec": {"type": "int", "default": 60, "invisible": true}
@@ -68,12 +66,12 @@
   }},
   "continuous_watch": {
     "type": "object",
-    "description": "连续观看",
+    "description": "沉浸追片",
     "items": {
       "bili_continuous_watch_enabled": {
         "type": "bool",
         "default": false,
-        "description": "B 站连续观看"
+        "description": "B 站沉浸追片"
       },
       "continuous_watch_daily_limit": {
         "type": "int",
@@ -125,8 +123,8 @@
   "bili_surf": {"type": "object", "description": "B 站冲浪 · 登录后按需开启", "items": {
     "enabled": {"type": "bool", "default": false, "description": "定时浏览 B 站", "hint": "先在工作台扫码登录。点赞、收藏、关注、评论、回复、动态和私信均需在工作台单独开启。"},
     "provider_id": {"type": "string", "default": "", "description": "B 站通用模型（可留空）", "hint": "工作台可分别指定观看、评论和搜索模型。专项设置优先，通用设置其次，留空跟随宿主。"},
-    "enable_decision_model": {"type": "bool", "default": true, "description": "Gemini 决策模型（视频预筛与复判、站内回复、贴吧、热点和分享追问）"},
-    "decision_model": {"type": "string", "default": "gemini-decision-2", "description": "Gemini 决策模型名称"},
+    "enable_decision_model": {"type": "bool", "default": true, "description": "独立决策模型（视频预筛与复判、站内回复、贴吧、热点和分享追问）", "hint": "可选。未配置兼容决策接口或模型名称留空时自动回退文本模型。"},
+    "decision_model": {"type": "string", "default": "", "description": "独立决策模型名称（可留空）", "hint": "留空时不指定私有模型名，未配置兼容决策接口时自动回退文本模型。"},
     "decision_provider_id": {"type": "string", "default": "", "description": "预筛回退文本模型，留空沿用原模型"},
     "popular_max_candidates": {"type": "int", "default": 5, "description": "B 站热门每轮入池上限（4–6）"},
     "watch_provider_id": {"type": "string", "default": "", "invisible": true},
@@ -198,7 +196,7 @@
     "xhs_surf_daily_rounds": {"type": "int", "default": 3, "description": "每天浏览轮数（1～6）"},
     "xhs_surf_min_gap_minutes": {"type": "int", "default": 240, "description": "最小间隔（30～720 分钟）"},
     "xhs_surf_max_notes_per_round": {"type": "int", "default": 2, "description": "每轮最多阅读（1～2 篇）"},
-    "xhs_surf_keywords": {"type": "text", "default": "", "description": "搜索关键词（逗号或换行分隔，留空则每轮由模型自行决定探索词）"},
+    "xhs_surf_keywords": {"type": "text", "default": "", "description": "搜索关键词（逗号或换行分隔，留空则每轮由角色自行决定探索词）"},
     "xhs_surf_share_min_score": {"type": "float", "default": 7.8, "description": "私聊分享最低分（0～10）"}
   }},
   "douyin_surf": {"type": "object", "description": "抖音冲浪", "items": {
@@ -277,5 +275,19 @@
     "qq_video_card": {"type": "bool", "default": true, "description": "QQ 视频优先发卡片", "hint": "平台不支持卡片时改发文字链接。"},
     "sleep_start": {"type": "string", "default": "23:00", "invisible": true},
     "sleep_end": {"type": "string", "default": "08:30", "invisible": true}
+  }},
+  "novel_read": {"type": "object", "description": "小说与散文阅读", "items": {
+    "novel_read_enabled": {"type": "bool", "default": false, "description": "启用小说书架与聊天收书工具", "hint": "开启后支持私聊收书、书架管理、共读防剧透与工作台阅读面板。"},
+    "novel_read_auto_enabled": {"type": "bool", "default": false, "description": "允许空闲时后台自动追书与读短篇", "hint": "遵循作息与免打扰，仅在空闲时段按节奏小步翻页。"},
+    "novel_read_share_enabled": {"type": "bool", "default": false, "description": "允许高能吐槽/读完/弃坑时克制私聊分享", "hint": "共用全局分享闸门与冷却，绝不另开推送通道。"},
+    "novel_read_companion_sync": {"type": "bool", "default": false, "description": "自动同步至陪伴书架与一起看书库", "hint": "短篇尝试同步陪伴自主书架，长篇同步隔离共读书库，未安装或不可用时自动降级。"},
+    "novel_read_strict_spoiler_guard": {"type": "bool", "default": true, "description": "共读模式严格防剧透截断", "hint": "共读允许最多偷跑 +1 章，但聊天上下文严格截断在用户已读进度内。"},
+    "novel_read_daily_chapter_limit": {"type": "int", "default": 6, "description": "后台每日最多阅读章数（1–30）"},
+    "novel_read_chapters_per_tick": {"type": "int", "default": 2, "description": "每次后台翻页章数（1–3，单次正文上限 12000 字）"},
+    "novel_read_min_gap_minutes": {"type": "int", "default": 90, "description": "后台翻页最短间隔（5–720 分钟）"},
+    "novel_read_weekly_short_limit": {"type": "int", "default": 2, "description": "每周自动阅读公版短篇/散文篇数（0–7）"},
+    "novel_read_reader_base_url": {"type": "string", "default": "", "description": "本机 hectorqin/reader 服务地址（可选）", "hint": "仅允许 127.0.0.1 或 localhost；留空或离线时自动降级至纯静态书源、维基文库或本地书架。"},
+    "novel_read_reader_access_token": {"type": "string", "default": "", "description": "hectorqin/reader 访问令牌（可选）", "invisible": true},
+    "novel_read_provider_id": {"type": "string", "default": "", "description": "读书笔记专用模型（可留空跟随冲浪模型）", "invisible": true}
   }}
 }

@@ -53,11 +53,11 @@ async def test_decision_wire_usage(monkeypatch, tmp_path, image):
     score = dict(type="score", instructions="评分", criteria=sf.LEVELS)
     questions = dict(low=score, high=score, ad=dict(type="noul", instructions="广告？"),
                      act=dict(type="choice", instructions="动作", criteria={"skip": "跳过", "watch": "看"}))
-    result = await dc.decide(context, {}, "http://localhost:1234", "候选", questions, jpeg=image)
+    result = await dc.decide(context, {"decision_model": "test-decision-model"}, "http://localhost:1234", "候选", questions, jpeg=image)
     assert result == {"low": 1, "high": 5, "ad": False, "act": "skip",
                       "probabilities": {"act": {"skip": .94}}}
     assert request["url"] == "https://generativelanguage.googleapis.com/v1beta/decisions"
-    assert request["model"] == "gemini-decision-2" and request["key"] == "demo-only"
+    assert request["model"] == "test-decision-model" and request["key"] == "demo-only"
     assert request["mime"] == "application/json" and request["questions"] == questions
     assert request["input"] == ([dict(type="text", text="候选"), dict(type="image", data="YWJj",
                                  resolution="low", mime_type="image/jpeg")] if image else "候选")
@@ -83,7 +83,7 @@ async def test_text_fallback_and_redaction(monkeypatch, caplog, error, tmp_path)
     else:
         post.return_value = httpx.Response(401 if error == "auth" else 200,
             request=httpx.Request("POST", dc.ENDPOINT), json={"answers": {"q0": {"score": 8}}})
-    surf = worker(enable_decision_model=error != "disabled")
+    surf = worker(enable_decision_model=error != "disabled", decision_model="test-decision-model")
     pool = [{"title": "a"}, {"title": "b"}]
     assert await sf.select_batch(surf, "BILI", pool, {"examples": []}, 2) == [pool[1]]
     assert post.await_count == (error != "disabled")
@@ -107,7 +107,7 @@ def test_defaults_and_limits():
     for raw, expected in (({}, 5), ({"popular_max_candidates": 99}, 6), ({"popular_max_candidates": 1}, 4)):
         settings = normalize_settings(raw)
         assert settings["popular_max_candidates"] == expected
-        assert settings["enable_decision_model"] and settings["decision_model"] == "gemini-decision-2"
+        assert settings["enable_decision_model"] and settings["decision_model"] == ""
         assert settings["decision_provider_id"] == "" and settings["source_popular"]
 
 
@@ -140,7 +140,7 @@ def test_source_quota(cap):
             for i in range(1, 50)] + [bili(500, "favorite"), bili(501, "special")]
     pool = sf.bili_pool(rows, normalize_settings({"popular_max_candidates": cap}), {}, 100000)
     names = [r["source"] for r in pool]
-    assert len(pool) == 40 and names[:2] == ["favorite", "special"] and names.count("popular") == cap
+    assert len(pool) == 80 and names[:2] == ["favorite", "special"] and names.count("popular") == cap
     counts = [names.count(n) for n in ("following", "search", "rcmd")]
     assert max(counts) - min(counts) <= 1
 
@@ -282,12 +282,16 @@ async def test_one_best_share(tmp_path, monkeypatch, scores, expected):
 
 
 @pytest.mark.parametrize("flags", [{"anchor_info": {"type": 3}}, {"is_commerce": 1},
-                                  {"desc": "小黄车下单"}, {"statistics": {"digg_count": 500,
-                                    "collect_count": 0, "share_count": 1, "comment_count": 0}}])
+                                  {"desc": "小黄车下单"}])
 def test_douyin_gates(flags):
     row = client.candidate(dict(aweme_id="12345", author={"uid": 21}, **flags))
     assert row["author_uid"] == "21" and sf.reject_douyin(row, {})
     assert sf.reject_douyin(client.candidate(dict(aweme_id="22222", author_uid="21")), {"month": {"21": (2, 4)}})
+    low_eng = client.candidate(dict(aweme_id="33333", author={"uid": 21},
+                                    statistics={"digg_count": 5000, "collect_count": 0, "share_count": 1, "comment_count": 0}))
+    normal = client.candidate(dict(aweme_id="33334", author={"uid": 21},
+                                   statistics={"digg_count": 5000, "collect_count": 100, "share_count": 100, "comment_count": 100}))
+    assert sf.douyin_rank(low_eng, normalize_settings({}), {}) < sf.douyin_rank(normal, normalize_settings({}), {})
 
 
 @pytest.mark.parametrize("shrink", [True, False])
@@ -297,7 +301,7 @@ async def test_douyin_only_selected_downloads(monkeypatch, tmp_path, shrink):
     plugin = NS(surf=w, _services=NS(data_dir=tmp_path), _terminating=False,
                 _raw_config={"douyin_surf": {"enabled": True, "per_round_limit": 2}})
     surf = dy.DouyinSurf(plugin)
-    now = datetime.now().astimezone()
+    now = datetime(2026, 4, 1, 12).astimezone()
     monkeypatch.setattr(dy, "schedule_times", lambda *_: [now])
     url = "https://media.douyinvod.com/demo.mp4"
     video = dict(duration=9000, play_addr={"url_list": [url]})
@@ -342,7 +346,7 @@ async def test_socks_redaction(monkeypatch):
     monkeypatch.setattr(daily_brief_web, "fallback_proxy", lambda _: "socks5://user:private@localhost:1234")
     client_type = Mock(side_effect=TimeoutError)
     monkeypatch.setattr(dc.httpx, "AsyncClient", client_type)
-    assert await dc.decide(None, {}, "", "x", {}) is None
+    assert await dc.decide(None, {"decision_model": "test-decision-model"}, "", "x", {}) is None
     auth = client_type.call_args.kwargs["proxy"].raw_auth
     assert auth == (b"user", b"private") and "private" not in repr(auth)
 
@@ -396,7 +400,7 @@ async def test_decision_selected_gateway(monkeypatch, kind, keys):
     factory = Mock(return_value=client)
     monkeypatch.setattr(dc.httpx, "AsyncClient", factory)
     monkeypatch.setattr(dc, "record_usage", Mock())
-    result = await dc.decide(NS(get_config=lambda: cfg), {"decision_provider_id": "chosen"}, "", "test",
+    result = await dc.decide(NS(get_config=lambda: cfg), {"decision_provider_id": "chosen", "decision_model": "test-decision-model"}, "", "test",
                              {"quality": dict(type="score", criteria=sf.LEVELS)})
     assert result == {"quality": 4}
     assert factory.call_args.kwargs["proxy"] == source["proxy"]
@@ -425,6 +429,6 @@ async def test_decision_missing_data_path(monkeypatch, directory):
     warning = Mock()
     monkeypatch.setattr(dc.logger, "warning", warning)
     for count in (1, 1, 2):
-        assert await dc.decide(None, {}, "", "test", {}) is None
+        assert await dc.decide(None, {"decision_model": "test-decision-model"}, "", "test", {}) is None
         assert warning.call_count == count
     dc.httpx.AsyncClient.post.assert_not_awaited()

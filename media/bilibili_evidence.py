@@ -37,7 +37,7 @@ from .core import llm_client
 from .video_evidence import pbp_peaks
 from .timeline import chapter_guide
 from .video_routes import (EvidenceFlight, VideoPipeline, _provider_key, conversation_video_scope, provider_id,
-                           asks_sound, storyboard_provider, timed_segments)
+                           asks_sound, joint_deadline, storyboard_provider, timed_segments)
 from .visual import VideoVisualEvidence
 
 logger = get_logger("MediaSurf/Discussion")
@@ -458,7 +458,8 @@ class BilibiliEvidence:
 
     async def read_video(self, reference: str, umo: str = "", *, scope: str = "", event=None,
                          detail: bool = False, strategy="always_visual", force_visual=False,
-                         frame_limit=None, max_duration=None, surf=False, storyboard_path=None, surf_worker=None) -> dict[str, Any]:
+                         frame_limit=None, max_duration=None, surf=False, storyboard_path=None,
+                         surf_worker=None, skip_judge: bool | tuple = False) -> dict[str, Any]:
         if self._closed or self.discussion.closed:
             raise ValueError("reader_closed")
         card = getattr(event, "_native_card_target", None)
@@ -483,6 +484,7 @@ class BilibiliEvidence:
             getattr(config, "enable_bcut", True),
             getattr(config, "enable_video_rewatch", True),
             getattr(config, "short_video_threshold_sec", 60), getattr(config, "storyboard_timeout_sec", 60),
+            (bool(skip_judge), skip_judge if isinstance(skip_judge, tuple) else None),
         )
         key = (f"https://www.bilibili.com/video/{reference}", policy)
         if self._closed or self.discussion.closed:
@@ -492,7 +494,7 @@ class BilibiliEvidence:
             record = await self._run_active(self._read_video(
                 selection, umo, scope, event=event, detail=detail, strategy=strategy, force_visual=force_visual,
                 frame_limit=frame_limit, max_duration=max_duration, surf=surf, cache_key=key,
-                storyboard_path=storyboard_path, surf_worker=surf_worker,
+                storyboard_path=storyboard_path, surf_worker=surf_worker, skip_judge=skip_judge,
             ))
             if event:
                 await self._run_active(self.discussion.prepare_text(record, umo=umo))
@@ -540,6 +542,7 @@ class BilibiliEvidence:
             flight = EvidenceFlight.start(self._read_video(
                 selection, umo, scope, event=event, detail=detail, strategy=strategy,
                 force_visual=force_visual, frame_limit=frame_limit, max_duration=max_duration, surf=surf, cache_key=key,
+                surf_worker=surf_worker, skip_judge=skip_judge,
             ))
             running = self._flights[selection] = (policy, flight)
         try:
@@ -640,7 +643,7 @@ class BilibiliEvidence:
 
     async def _read_video(self, selection, umo, scope, *, event, detail, strategy, force_visual,
                           frame_limit, max_duration, cache_key, surf=False, storyboard_path=None,
-                          surf_worker=None) -> dict[str, Any]:
+                          surf_worker=None, skip_judge: bool | tuple = False) -> dict[str, Any]:
         bvid, page_number = selection
         info = await get_video_info(self.services.http_client, bvid)
         if info.bvid != bvid:
@@ -687,21 +690,40 @@ class BilibiliEvidence:
             visual = None
         else:
             with video_metadata(title=info.title, author=info.owner_name, duration=duration, description=info.desc):
+                verified_skip_judge = False
+                if skip_judge:
+                    if isinstance(skip_judge, tuple) and len(skip_judge) == 2:
+                        bm_cid, bm_duration = skip_judge
+                        verified_skip_judge = bool(cid) and str(bm_cid) == str(cid) and bm_duration == duration
+                    elif (surf_worker is not None and getattr(surf_worker, "_continuous_enabled", False)
+                          and getattr(surf_worker, "db", None) is not None
+                          and callable(getattr(surf_worker, "_account_hash", None))):
+                        from .continuous_watch import Bookmarks, options as cw_options
+                        marks = await finish_thread(
+                            Bookmarks, surf_worker.db, cw_options(getattr(surf_worker, "_continuous_config", {})),
+                            surf_worker._account_hash(),
+                        )
+                        verified_skip_judge = await finish_thread(marks.matches, (bvid, page_number), cid, duration)
+                    else:
+                        verified_skip_judge = True
+                skip_continuous_meta = continuous and verified_skip_judge
                 ack = AckSession(event, "bilibili_search_download", services=self.services)
                 async with ack, asyncio.TaskGroup() as jobs:
                     if storyboard_path is not None:
                         transcript = jobs.create_task(self._read_transcript(info, include_summary=False))
-                        summary = jobs.create_task(self._official_summary(info))
+                        summary = None if skip_continuous_meta else jobs.create_task(self._official_summary(info))
                         media_options = {"storyboard_path": storyboard_path}
                     else:
                         transcript = jobs.create_task(self._read_transcript(info))
                         summary = None
                         media_options = {}
-                    comments = jobs.create_task(get_hot_comments(self.services.http_client, info))
+                    comments = None if skip_continuous_meta else jobs.create_task(
+                        get_hot_comments(self.services.http_client, info),
+                    )
                     action = "deep_watch"
-                    if surf and event is None and not force_visual:
+                    if surf and event is None and not force_visual and not verified_skip_judge:
                         action, reason = await self._judge(info, await transcript, await summary if summary else "",
-                                                           await comments, surf_worker, strategy)
+                                                           await comments if comments else (), surf_worker, strategy)
                         if action == "skip":
                             return {"bvid": bvid, "page": page_number, "title": info.title, "basis": "metadata_only",
                                     "evidence_level": "early_exit", "early_exit": True, "early_exit_reason": reason,
@@ -710,10 +732,11 @@ class BilibiliEvidence:
                         if (not cid or not getattr(self.services.config, "enable_video_visual_understanding", False)
                                 or strategy == "subtitle_only" or frame_limit == 0):
                             return {"basis": "unavailable"}
+                        hot = list(await comments) if comments is not None else []
                         return dict(basis="metadata_only", continuous_cid=cid, duration=duration,
                                     title=info.title, desc=info.desc, author=info.owner_name, author_mid=info.owner_mid,
                                     aid=info.raw.get("aid"), tname=info.raw.get("tname"), pic=info.raw.get("pic"),
-                                    segments=(await transcript)[2])
+                                    segments=(await transcript)[2], hot_comments=hot)
                     clean = jobs.create_task(_read_danmaku(cid))
                     analysis = None
                     if action != "watch":
@@ -723,7 +746,7 @@ class BilibiliEvidence:
                         ))
             text, basis, segments = transcript.result()
             summary_text = summary.result() if summary is not None else ""
-            hot_comments, danmaku = comments.result(), clean.result()
+            hot_comments, danmaku = (comments.result() if comments is not None else ()), clean.result()
             candidate = analysis.result() if analysis else None
             visual = candidate if candidate and candidate.get("status") == "ready" else None
             if basis != "platform_subtitle" and visual and (speech := visual.get("transcript")):
@@ -845,20 +868,34 @@ class BilibiliEvidence:
                       "未看完整正片，不推断帧间动作、模糊文字或未知时间。")
             if basis == "platform_subtitle" and times:
                 prompt += "\n平台字幕节选\n" + subtitle_excerpt(segments, times=times)
-            background = surf and event is None
-            timeout = 100 if background else min(getattr(config, "storyboard_timeout_sec", 60), 60)
+            background = bool(surf and event is None)
+            configured_timeout = getattr(config, "storyboard_timeout_sec", 60)
+            timeout = max(configured_timeout, 100) if background else min(configured_timeout, 65)
+            loop = asyncio.get_running_loop()
+            outer = joint_deadline.get()
+            cutoff = outer - 3 if outer is not None else float("inf")
+            deadline = min(loop.time() + timeout, cutoff)
+            if deadline <= loop.time():
+                return None
+            purpose = "BILI_STORYBOARD" if background else "MEDIA_STORYBOARD"
             selected = getattr(config, "surf_watch_provider_id", "") if background else ""
             pair = llm_client.video_providers(context, selected or getattr(config, "video_visual_provider_id", ""),
                                              background=background)
             if pair:
                 answer, provider, _ = await llm_client.video_call(
-                    pair, prompt, purpose="BILI_STORYBOARD" if surf else "MEDIA_STORYBOARD",
-                    images=[image_data_url(jpeg)], deadline=asyncio.get_running_loop().time() + timeout)
+                    pair, prompt, purpose=purpose,
+                    images=[image_data_url(jpeg)], deadline=deadline,
+                    surf_lane=background)
             else:
-                async with asyncio.timeout(timeout):
+                remaining = max(1.0, deadline - loop.time())
+                attempt_timeout = remaining if background else min(remaining, 55)
+                async with asyncio.timeout_at(deadline):
                     answer = await chat_with_fallback(
-                        provider, prompt + "\n" + llm_client.NO_SOUND, purpose="BILI_STORYBOARD" if surf else "MEDIA_STORYBOARD",
-                        images=[image_data_url(jpeg)], timeout=timeout, max_tokens=900, raw_codex=True,
+                        provider, prompt + "\n" + llm_client.NO_SOUND, purpose=purpose,
+                        images=[image_data_url(jpeg)], timeout=attempt_timeout, max_tokens=900,
+                        service_tier="default" if background else "priority",
+                        reasoning_effort=None if background else "low",
+                        codex_lane="surf" if background else "", raw_codex=True,
                     )
             if answer and answer.strip():
                 answer = llm_client.NO_SOUND + "\n" + answer.strip()

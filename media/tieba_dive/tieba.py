@@ -2,6 +2,7 @@
 
 import asyncio
 import html
+import inspect
 import json
 from astrbot.api import logger
 import re
@@ -535,15 +536,25 @@ class _Directory(HTMLParser):
         super().__init__()
         self.categories = set()
         self.names = set()
+        self._capture_name = False
+        self._buf = []
 
     def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        for key_name in ("data-fname", "data-forum-name", "data-kw"):
+            if raw_name := _text(attr_map.get(key_name)):
+                self.names.add(raw_name[:-1].strip() if len(raw_name) > 1 and raw_name.endswith("吧") else raw_name)
+        cls = attr_map.get("class") or ""
+        if tag in ("p", "span", "div", "a", "h3", "h4") and re.search(r"\bba_name\b|\bforum[-_]?name\b", cls):
+            self._capture_name = True
+            self._buf = []
         if tag != "a":
             return
-        url = urlsplit(dict(attrs).get("href") or "")
+        url = urlsplit(attr_map.get("href") or "")
         if url.netloc and url.hostname != "tieba.baidu.com":
             return
         query = parse_qs(url.query)
-        if any("�" in value for group in query.values() for value in group):
+        if any("\ufffd" in value for group in query.values() for value in group):
             query = parse_qs(url.query, encoding="gb18030")
 
         def value(key):
@@ -553,6 +564,45 @@ class _Directory(HTMLParser):
             self.categories.add((value("pcn"), value("cn")))
         elif url.path.rstrip("/") == "/f" and value("kw"):
             self.names.add(value("kw"))
+
+    def handle_data(self, data):
+        if self._capture_name and data:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag):
+        if self._capture_name:
+            text = _text("".join(self._buf))
+            if text and not any(ch in text for ch in "<>{}[]\"'"):
+                cleaned = text[:-1].strip() if len(text) > 1 and text.endswith("吧") else text
+                if cleaned:
+                    self.names.add(cleaned)
+            self._capture_name = False
+            self._buf = []
+
+
+_INLINE_FORUM_JSON_RE = re.compile(
+    r"""(?:"(?:forum_name|forumName|fname|ba_name)"|'(?:forum_name|forumName|fname|ba_name)')\s*:\s*(?:"((?:\\u[0-9a-fA-F]{4}|[^"\\\r\n]){1,60})"|'((?:\\u[0-9a-fA-F]{4}|[^'\\\r\n]){1,60})')"""
+)
+_INLINE_KW_URL_RE = re.compile(
+    r"""(?:https?:)?(?://tieba\.baidu\.com)?/f/?\?[^"'<>\s\\]{0,200}?\bkw=([^&"'<>\s#\\]+)"""
+)
+_INLINE_PARK_URL_RE = re.compile(
+    r"""forumpark\?([^"'<>\s\\]{1,240})"""
+)
+
+
+def _decode_inline_str(raw_token):
+    try:
+        return json.loads('"' + raw_token.replace('"', '\\"') + '"').strip()
+    except ValueError:
+        return raw_token.strip()
+
+
+def _decode_kw(raw_kw):
+    val = unquote(html.unescape(raw_kw)).strip()
+    if "\ufffd" in val:
+        val = unquote(html.unescape(raw_kw), encoding="gb18030").strip()
+    return val
 
 
 def _directory(raw, kind):
@@ -575,12 +625,12 @@ def _directory(raw, kind):
                 keyword = _text(node.get("keyword") or node.get("topic_keyword"))
                 if title or keyword:
                     topics.append((title[:100], keyword[:40]))
-            if name := _text(node.get("forum_name") or node.get("forumName") or node.get("fname")):
-                page.names.add(name)
+            if name := _text(node.get("forum_name") or node.get("forumName") or node.get("fname") or node.get("ba_name")):
+                page.names.add(name[:-1] if len(name) > 1 and name.endswith("吧") else name)
             for name in _list(node.get("forum_list") or node.get("forumList")):
-                linked = _text(name.get("name")) if isinstance(name, dict) else _text(name)
+                linked = _text(name.get("name") or name.get("forum_name") or name.get("fname")) if isinstance(name, dict) else _text(name)
                 if linked:
-                    page.names.add(linked)
+                    page.names.add(linked[:-1] if len(linked) > 1 and linked.endswith("吧") else linked)
             for value in node.values():
                 visit(value)
         elif isinstance(node, str) and "<a" in node:
@@ -590,10 +640,27 @@ def _directory(raw, kind):
         visit(json.loads(text))
     else:
         page.feed(text)
+        # 兼容现行 forumpark / forumclass 页面内联脚本 JSON 与转义链接
+        for m in _INLINE_FORUM_JSON_RE.finditer(text):
+            decoded = _decode_inline_str(m.group(1) or m.group(2) or "")
+            if decoded:
+                page.names.add(decoded[:-1] if len(decoded) > 1 and decoded.endswith("吧") else decoded)
+        for raw_kw in _INLINE_KW_URL_RE.findall(text):
+            if kw := _decode_kw(raw_kw):
+                page.names.add(kw)
+        if kind == "classes":
+            for raw_q in _INLINE_PARK_URL_RE.findall(text):
+                q = parse_qs(html.unescape(raw_q))
+                if any("\ufffd" in v for grp in q.values() for v in grp):
+                    q = parse_qs(html.unescape(raw_q), encoding="gb18030")
+                pcn = (q.get("pcn") or [""])[0].strip()
+                cn = (q.get("cn") or [""])[0].strip()
+                if pcn and cn:
+                    page.categories.add((pcn, cn))
     if kind == "classes":
         result = sorted((p, c) for p, c in page.categories if c in HOBBIES.get(p, ()))
     else:
-        result = sorted(page.names)
+        result = sorted(n for n in page.names if n)
     if not result and not topics:
         raise ProtocolError("empty directory")
     return (result, topics) if kind == "hot" else result
@@ -801,19 +868,32 @@ class TiebaClient:
 
     async def public_posts(self, tid, *, rules=False):
         posts, page, declared = await self._page(tid, session=anonymous_session(), include_title=True)
-        if declared != tid or not posts or posts[0]["floor"] != 1:
+        if declared != tid or not posts or posts[0].get("floor") != 1:
             raise ProtocolError("incomplete public thread")
         pages, total = page.number(5), page.number(4)
-        if (pages < 1 or (pages > 3 and not rules)) or page.number(3) not in (0, 1) or page.number(7):
+        max_pages = 3
+        if pages < 1 or page.number(3) not in (0, 1) or page.number(7):
             return posts, False
-        for number in range(2, min(pages, 3) + 1):
+        seen_pids = {post["pid"] for post in posts if post.get("pid")}
+        page_drift = False
+        for number in range(2, min(pages, max_pages) + 1):
             extra, page, declared = await self._page(tid, session=anonymous_session(), page=number)
-            if (not extra or declared != tid or page.number(3) != number
-                    or page.number(4) != total or page.number(5) != pages):
-                return posts, False
-            posts.extend(extra)
-        complete = pages <= 3 and not page.number(6) and total == len(posts)
-        complete = complete and len({post["pid"] for post in posts}) == len(posts)
+            if not extra or declared != tid or page.number(3) != number:
+                page_drift = True
+                break
+            for post in extra:
+                pid = post.get("pid")
+                if pid and pid not in seen_pids:
+                    seen_pids.add(pid)
+                    posts.append(post)
+        # 允许普通水友删楼（不要求 total == len(posts)），但翻页截断/仍有下一页/漂移均视为未完整核验
+        complete = (
+            bool(posts and posts[0].get("floor") == 1)
+            and not page_drift
+            and pages <= max_pages
+            and page.number(5) <= max_pages
+            and not page.number(6)
+        )
         return posts, complete
 
     async def _threads(self, bar, *, rules, sort_type, page=1, stats=None, anonymous=False):
@@ -836,59 +916,102 @@ class TiebaClient:
                 self._fids.pop(bar, None)
                 self._canonical.pop(bar, None)
             if not anonymous and (not fid or not bar_key(canonical) or self.is_restricted(bar)):
+                if rules:
+                    raise (ProtocolError("贴吧未返回完整吧信息") if not fid or not bar_key(canonical)
+                           else ApiError(errmsg="只逛不发"))
                 return []
+        elif rules and (not fid or not bar_key(canonical)):
+            raise ProtocolError("贴吧未返回完整吧信息")
         canonical = canonical or bar
         users = _users(data, 17)
         result = []
         # New FRS pages can carry only page_data.feed_list, without thread_list.
-        if not data.has_message(7) and not rules:
-            for card in data.child(126).children(2):
-                if card.string(1) != "feed":
-                    continue
+        if not data.has_message(7):
+            valid_threads = 0
+            corrupted = 0
+            try:
+                raw_cards = data.child(126)._fields.get((2, 2), ())
+            except WireError as exc:
+                logger.warning("Tieba _threads corrupted feed container bar=%s err=%s", canonical, type(exc).__name__)
+                raise ProtocolError("贴吧页面帖子列表损坏") from None
+            for raw_card in raw_cards:
+                try:
+                    card = Message(raw_card)
+                    if card.string(1) != "feed":
+                        continue
+                    if stats is not None:
+                        stats['raw'] += 1
+                    feed = card.child(2)
+                    info = {}
+                    for raw_kv in feed._fields.get((5, 2), ()):
+                        kv = Message(raw_kv)
+                        info[kv.string(1)] = kv.string(2)
+                    tid = _id(info.get("thread_id"))
+                    if not tid or _number(info.get("is_ad")) or _number(info.get("is_live")):
+                        continue
+                    if info.get("forum_id") and info["forum_id"] != str(forum.number(1)):
+                        continue
+                    title = info.get("title", "")
+                    if not title.strip() and not info.get("user_id"):
+                        continue
+                    valid_threads += 1
+                    pinned = bool(_number(info.get("is_top")))
+                    if rules is not None and bool(pinned and _RULE_TITLE.search(title)) != rules:
+                        continue
+                    uid = _number(_id(info.get("user_id")))
+                    author = _select_user(Message(b""), users, uid)
+                    replies = _number(info.get("reply_num"))
+                    for part in feed.children(1):
+                        if part.string(1) == "feed_head" and not author["name"]:
+                            author["name"] = part.child(5).child(2).child(3).string(1)
+                        elif part.string(1) == "feed_social" and not info.get("reply_num"):
+                            replies = part.child(8).number(2)
+                    last_time = (
+                        _number(info.get("last_time"))
+                        or _number(info.get("last_time_int"))
+                        or _number(info.get("create_time"))
+                        or _number(info.get("time"))
+                    )
+                    result.append(dict(tid=tid, bar=canonical, title=title, text="", images=[],
+                                       first_pid=_id(info.get("first_post_id")), pinned=pinned,
+                                       reply_count=replies,
+                                       last_time=last_time,
+                                       **author))
+                except (WireError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    corrupted += 1
+                    logger.warning("Tieba _threads skipped corrupted feed card bar=%s err=%s", canonical, type(exc).__name__)
+            if rules and (not valid_threads or corrupted > 0):
+                raise ProtocolError("贴吧置顶主题列表含损坏卡片，拒绝返回空吧规")
+            if rules is None and corrupted > 0:
+                raise ProtocolError("贴吧页面帖子卡片含损坏项，拒绝用于吧规认证")
+            return (ForumInfo.parse(forum), result) if anonymous else result
+        valid_threads = 0
+        corrupted = 0
+        for raw_item in data._fields.get((7, 2), ()):
+            try:
+                item = Message(raw_item)
                 if stats is not None:
                     stats['raw'] += 1
-                feed = card.child(2)
-                info = {kv.string(1): kv.string(2) for kv in feed.children(5)}
-                tid = _id(info.get("thread_id"))
-                if not tid or _number(info.get("is_ad")) or _number(info.get("is_live")):
+                tid = _id(item.number(1))
+                if not tid or item.number(59) or item.number(181) or item.number(198):
                     continue
-                if info.get("forum_id") and info["forum_id"] != str(forum.number(1)):
+                valid_threads += 1
+                title = item.string(3)
+                pinned = bool(item.number(9))
+                if rules is not None and bool(pinned and _RULE_TITLE.search(title)) != rules:
                     continue
-                title = info.get("title", "")
-                if not title.strip() and not info.get("user_id"):
-                    continue
-                pinned = bool(_number(info.get("is_top")))
-                if rules is not None and pinned and _RULE_TITLE.search(title):
-                    continue
-                uid = _number(_id(info.get("user_id")))
-                author = _select_user(Message(b""), users, uid)
-                replies = _number(info.get("reply_num"))
-                for part in feed.children(1):
-                    if part.string(1) == "feed_head" and not author["name"]:
-                        author["name"] = part.child(5).child(2).child(3).string(1)
-                    elif part.string(1) == "feed_social" and not info.get("reply_num"):
-                        replies = part.child(8).number(2)
-                result.append(dict(tid=tid, bar=canonical, title=title, text="", images=[],
-                                   first_pid=_id(info.get("first_post_id")), pinned=pinned,
-                                   reply_count=replies,
-                                   last_time=_number(info.get("last_time")) or _number(info.get("create_time")),
-                                   **author))
-            return (ForumInfo.parse(forum), result) if anonymous else result
-        for item in data.children(7):
-            if stats is not None:
-                stats['raw'] += 1
-            tid = _id(item.number(1))
-            if not tid or item.number(59) or item.number(181) or item.number(198):
-                continue
-            title = item.string(3)
-            pinned = bool(item.number(9))
-            if rules is not None and bool(pinned and _RULE_TITLE.search(title)) != rules:
-                continue
-            text, images = _message_text(item.children(142))
-            result.append(dict(tid=tid, bar=canonical, title=title, text=text, images=images,
-                               first_pid=_id(item.number(40)), reply_count=item.number(4), pinned=pinned,
-                               last_time=item.number(7),
-                               **_select_user(item.child(18), users, item.number(56))))
+                text, images = _message_text(item.children(142))
+                result.append(dict(tid=tid, bar=canonical, title=title, text=text, images=images,
+                                   first_pid=_id(item.number(40)), reply_count=item.number(4), pinned=pinned,
+                                   last_time=item.number(7),
+                                   **_select_user(item.child(18), users, item.number(56))))
+            except (WireError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                corrupted += 1
+                logger.warning("Tieba _threads skipped corrupted thread card bar=%s err=%s", canonical, type(exc).__name__)
+        if rules and (not valid_threads or corrupted > 0):
+            raise ProtocolError("贴吧置顶主题列表含损坏卡片，拒绝返回空吧规")
+        if rules is None and corrupted > 0:
+            raise ProtocolError("贴吧页面帖子卡片含损坏项，拒绝用于吧规认证")
         return (ForumInfo.parse(forum), result) if anonymous else result
 
     async def _page(self, tid, *, sort=0, pid="", session=None, page=1, include_title=False, all_images=False):
@@ -1093,17 +1216,23 @@ class TiebaClient:
         if 0 not in _json_codes(result):
             raise ProtocolError("贴吧未确认点赞成功")
 
-    async def sign(self, bar):
+    async def sign(self, bar, *, can_write=None):
         fid = await self._write_fid(bar)
         token = await self.tbs()
         fields = dict(kw=bar, fid=fid, tbs=token)
         try:
             self._guard_write(bar, fid=fid)
+            if not await self._check_can_fallback(can_write):
+                raise ApiError(errmsg="写入权限已撤销")
             payload = await self._form("/c/c/forum/sign", **fields, already_signed=True)
         except NotFollowingError:
             self._guard_write(bar, fid=fid)
+            if not await self._check_can_fallback(can_write):
+                raise ApiError(errmsg="写入权限已撤销")
             await self._form("/c/c/forum/like", **fields)
             self._guard_write(bar, fid=fid)
+            if not await self._check_can_fallback(can_write):
+                raise ApiError(errmsg="写入权限已撤销")
             payload = await self._form("/c/c/forum/sign", **fields, already_signed=True)
         codes = _json_codes(payload)
         if 160002 in codes:
@@ -1157,17 +1286,79 @@ class TiebaClient:
         return dict(pic_id=pic_id, width=width, height=height)
 
     @staticmethod
-    def _image_content(content, info):
+    def _image_tag(info):
         if not info:
             return ''
         pic_id, width, height = (info.get(key) for key in ("pic_id", "width", "height"))
         if (not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", str(pic_id)) or
                 any(type(n) is not int or not 0 < n <= 1280 for n in (width, height))):
             return ''
-        text = _web_content(content)["content"]
-        return f"{text}\n#(pic,{pic_id},{width},{height})"
+        return f"#(pic,{pic_id},{width},{height})"
 
-    async def create_thread(self, bar, title, content, *, prepared=None, image_info=None, require_image=False):
+    @classmethod
+    def _image_content(cls, content, info):
+        tag = cls._image_tag(info)
+        if not tag:
+            return ''
+        text = _web_content(content)["content"]
+        return f"{text}\n{tag}"
+
+    @staticmethod
+    def _sub_reply_body(body, parent_pid, quote_id, name_show, reply_portrait):
+        repostid = parent_pid
+        parse_flag = None
+        if parent_pid and quote_id and _id(quote_id) != _id(parent_pid):
+            name = _reply_name(name_show)
+            if name and not re.search(r"[<>&#＃]", name) and not _REPLY_MARKER.search(name):
+                prefix = f"回复 {name} :"
+                existing = re.match(rf"^\s*回复[ \t]+{re.escape(name)}[ \t]*[:：]", body)
+                portrait = _portrait(reply_portrait)
+                if re.fullmatch(r"[\w.-]+", portrait, re.ASCII) and not re.search(r"[\[\]]", name):
+                    suffix = body[existing.end():] if existing else body
+                    repostid = _id(quote_id)
+                    parse_flag = "1"
+                    body = f"回复 [showname portrait={portrait} use=reply]{name}[/showname] :{suffix}"
+                elif not existing:
+                    body = prefix + body
+        return body, repostid, parse_flag
+
+    @staticmethod
+    async def _check_can_fallback(can_fallback):
+        if not callable(can_fallback):
+            return True
+        allowed = can_fallback()
+        if inspect.isawaitable(allowed):
+            allowed = await allowed
+        return bool(allowed)
+
+    def _guard_fallback_write(self, bar, action, *, fid=None, can_fallback=None):
+        self._guard_write(bar, fid=fid)
+        if not self.credentials.get("BDUSS"):
+            raise AuthError()
+        if self.config.get("enabled") is not True or self.config.get(action) is not True:
+            logger.warning("Tieba 回退纯文字被拒（开关已关闭 action=%s）", action)
+            raise ApiError(errmsg="写入权限或开关已关闭")
+        bars = self.config.get("BARS") or ()
+        allowed = {bar_key(b) for b in bars if isinstance(b, str) and b.strip()}
+        key = bar_key(bar)
+        canonical_key = bar_key(self._canonical.get(bar))
+        in_resident = bool((key and key in allowed) or (canonical_key and canonical_key in allowed))
+        if action == "ENABLE_NEW_THREAD":
+            if not in_resident:
+                logger.warning("Tieba 发帖回退纯文字被拒（目标吧已移出常驻列表）")
+                raise ApiError(errmsg="目标吧已移出常驻列表")
+        elif not in_resident:
+            blocked = {bar_key(b) for b in (self.config.get("ROAM_BLOCKED_BARS") or ()) if isinstance(b, str)}
+            if (self.config.get("ENABLE_ROAM", False) is not True
+                    or not allowed or key in blocked or (canonical_key and canonical_key in blocked)):
+                logger.warning("Tieba 回帖回退纯文字被拒（漫游或常驻权限已撤销）")
+                raise ApiError(errmsg="漫游或常驻权限已撤销")
+        if callable(can_fallback) and not can_fallback():
+            logger.warning("Tieba 回退纯文字被拒（调用方权限复核未通过）")
+            raise ApiError(errmsg="写入权限已撤销")
+
+    async def create_thread(self, bar, title, content, *, prepared=None, image_info=None,
+                            require_image=False, can_fallback=None):
         self._guard_write(bar)
         token, fid = prepared if prepared is not None else await self.prepare_write(bar)
         fid = _id(fid)
@@ -1176,6 +1367,7 @@ class TiebaClient:
         rich = self._image_content(content, image_info)
         if require_image and not rich:
             raise ProtocolError("贴吧无法构造配图主题")
+        fallback_from_image = False
         if rich:
             try:
                 payload = await self._form("/c/c/thread/add", kw=bar, fid=fid,
@@ -1186,8 +1378,17 @@ class TiebaClient:
                     raise
                 logger.warning("Tieba Dive 配图主题表单被明确拒绝，改发纯文字（%s）", type(error).__name__)
                 rich = ""
+                fallback_from_image = True
         if not rich:
-            self._guard_write(bar, fid=fid)
+            if fallback_from_image:
+                self._guard_fallback_write(bar, "ENABLE_NEW_THREAD", fid=fid)
+                if not await self._check_can_fallback(can_fallback):
+                    logger.warning("Tieba 回退纯文字被拒（调用方权限复核未通过）")
+                    raise ApiError(errmsg="写入权限已撤销")
+            else:
+                self._guard_write(bar, fid=fid)
+                if not await self._check_can_fallback(can_fallback):
+                    raise ApiError(errmsg="写入权限已撤销")
             payload = await self._json(
                 "POST", WEB + "/f/commit/thread/add", web_only_cookie=True,
                 data=dict(ie="utf-8", kw=bar, fid=fid, tbs=token, title=title,
@@ -1206,7 +1407,7 @@ class TiebaClient:
         return {"tid": tid, "pid": pid, **({"image_attached": bool(rich)} if image_info else {})}
 
     async def reply(self, tid, bar, text, parent_pid=None, quote_id=None, *, reply_uid=None,
-                    name_show=None, reply_portrait=None, prepared=None, image_info=None):
+                    name_show=None, reply_portrait=None, prepared=None, image_info=None, can_fallback=None):
         self._guard_write(bar)
         _id_number(tid)
         for target in (parent_pid, quote_id, reply_uid):
@@ -1217,35 +1418,61 @@ class TiebaClient:
         token, fid = prepared if prepared is not None else await self.prepare_write(bar)
         fid = _id(fid)
         self._guard_write(bar, fid=fid)
-        rich = self._image_content(text, image_info) if parent_pid is None else ''
+        pic_tag = self._image_tag(image_info)
+        rich = ""
+        parse_reply_flag = None
+        sub_repostid = parent_pid
+        if pic_tag:
+            if parent_pid:
+                base_text = _web_content(text)["content"]
+                prefixed, sub_repostid, parse_reply_flag = self._sub_reply_body(
+                    base_text, parent_pid, quote_id, name_show, reply_portrait,
+                )
+                rich = f"{prefixed}\n{pic_tag}"
+            else:
+                rich = self._image_content(text, image_info)
+        fallback_from_image = False
         if rich:
             try:
-                data = await self._form("/c/c/post/add", kw=bar, fid=fid, tid=tid,
-                                        tbs=image_info.get("_app_tbs") or token,
-                                        content=rich, title="", anonymous="0", allow_form_fallback=True)
+                app_fields = dict(
+                    kw=bar, fid=fid, tid=tid,
+                    tbs=image_info.get("_app_tbs") or token,
+                    content=rich, title="", anonymous="0", allow_form_fallback=True,
+                )
+                if parent_pid:
+                    app_fields.update(
+                        quote_id=parent_pid,
+                        repostid=sub_repostid,
+                        floor_num="0",
+                    )
+                    if parse_reply_flag:
+                        app_fields["parse_reply_name_flag"] = parse_reply_flag
+                data = await self._form("/c/c/post/add", **app_fields)
             except UnsupportedFormat as error:
                 logger.warning("Tieba Dive 配图回复表单被明确拒绝，改发纯文字（%s）", type(error).__name__)
                 rich = ""
+                fallback_from_image = True
         if not rich:
-            self._guard_write(bar, fid=fid)
+            if fallback_from_image:
+                self._guard_fallback_write(bar, "ENABLE_REPLY", fid=fid)
+                if not await self._check_can_fallback(can_fallback):
+                    logger.warning("Tieba 回退纯文字被拒（调用方权限复核未通过）")
+                    raise ApiError(errmsg="写入权限已撤销")
+            else:
+                self._guard_write(bar, fid=fid)
+                if not await self._check_can_fallback(can_fallback):
+                    raise ApiError(errmsg="写入权限已撤销")
             form = dict(ie="utf-8", kw=bar, fid=fid, tid=tid, tbs=token, files="[]",
                         **_web_content(text, rich=bool(parent_pid)))
             if parent_pid:
                 form.update(quote_id=parent_pid, repostid=parent_pid, floor_num="0")
-            if parent_pid and quote_id and _id(quote_id) != _id(parent_pid):
-                name = _reply_name(name_show)
-                if name and not re.search(r"[<>&#＃]", name) and not _REPLY_MARKER.search(name):
-                    prefix = f"回复 {name} :"
-                    body = form["content"]
-                    existing = re.match(rf"^\s*回复[ \t]+{re.escape(name)}[ \t]*[:：]", body)
-                    portrait = _portrait(reply_portrait)
-                    if re.fullmatch(r"[\w.-]+", portrait, re.ASCII) and not re.search(r"[\[\]]", name):
-                        # Match the PC editor's UBB and its parent/child ID split.
-                        suffix = body[existing.end():] if existing else body
-                        form.update(repostid=_id(quote_id), parse_reply_name_flag="1",
-                                    content=f"回复 [showname portrait={portrait} use=reply]{name}[/showname] :{suffix}")
-                    elif not existing:
-                        form["content"] = prefix + body
+                body, repostid, parse_flag = self._sub_reply_body(
+                    form["content"], parent_pid, quote_id, name_show, reply_portrait,
+                )
+                form["content"] = body
+                form["repostid"] = repostid
+                if parse_flag:
+                    form["parse_reply_name_flag"] = parse_flag
             data = await self._json(
                 "POST", WEB + "/f/commit/post/add", data=form, web_only_cookie=True,
                 headers={"User-Agent": WEB_UA, "Origin": WEB_REFERER_ORIGIN,

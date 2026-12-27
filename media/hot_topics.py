@@ -18,11 +18,14 @@ import httpx
 
 from . import zhihu
 from .video_ack import start_tool
+from .core import focus_lease
 from .core.config import with_persona, with_private_persona
+from .core.host_bridge import archive_highlights, record_highlight
 from .core.llm_client import SURF_CHAT_TIMEOUT, chat_with_fallback, extract_json, resolve_providers
 from .core.decision_client import LEVELS, decide, quality_score, share_threshold
 from .core.share_gate import normalized_url, same_topic
 from .core.sqlite import connect
+from .core.surf_journal import format_highlight
 from .core.tasks import finish_thread
 from .daily_brief_web import (
     ARCHIVE_DAYS, DEFAULT_RSS_FEEDS, MAX_FEED_BYTES, BriefArchive, _FeedRequest, _display_url,
@@ -126,6 +129,8 @@ def _parse_feed(payload, source, endpoint):
 
 
 async def _hot_chat(providers, prompt, system, **kwargs):
+    kwargs.setdefault("service_tier", "default")
+    kwargs.setdefault("codex_lane", "surf")
     for index, provider in enumerate(providers):
         timeout = SOL_TIMEOUT if index else SURF_CHAT_TIMEOUT
         # The shared client overrides timeout for OpenClaw. Cap fallback routes too.
@@ -495,6 +500,10 @@ class HotTopics(BriefArchive):
     async def tick(self):
         if not self.enabled or self._collecting.locked():
             return
+        lease_info = focus_lease.peek()
+        if lease_info["busy"] and lease_info["owner"] != "hot_topics":
+            logger.debug("Daily brief tick yielded to active focus (%s)", lease_info["owner"])
+            return
         async with self._collecting:
             if (window := self._window()) is None or self._round_done(*window):
                 return
@@ -514,8 +523,55 @@ class HotTopics(BriefArchive):
                     logger.warning("Daily brief curation unavailable (%s)", type(error).__name__)
             drafts, pick, providers = result if result is not None else (_fallback(candidates), None, ())
             added = await finish_thread(self._store, day, wave, drafts, health, collected_at, raw_items)
+            if result is not None and added:
+                await self._record_findings(day, added)
             if self.share_enabled and added is not None and pick and self._window() == window:
                 await self._share(window, existing, added, pick, providers)
+
+    async def _record_findings(self, day, added):
+        rows = sorted(
+            added.values(),
+            key=lambda row: (
+                row["score"] if (not isinstance(row.get("score"), bool) and type(row.get("score")) in (int, float)) else 0.0,
+                -int(row.get("item_id") or 0),
+            ),
+            reverse=True,
+        )
+        journal = getattr(self.gate, "surf_journal", None)
+        if journal is not None:
+            for row in rows[:2]:
+                if _NOISE.search(f"{row.get('title', '')} {row.get('note', '')}"):
+                    continue
+                try:
+                    await finish_thread(
+                        journal.record, "hot_topics", row["title"], row["note"],
+                        score=row.get("score"), mood_tag=row.get("category", ""),
+                    )
+                except Exception as exc:
+                    logger.debug("Hot topics surf journal skipped (%s)", type(exc).__name__)
+        for row in rows:
+            score = row.get("score")
+            if isinstance(score, bool) or type(score) not in (int, float) or score < 8.0:
+                continue
+            if _NOISE.search(f"{row.get('title', '')} {row.get('note', '')}"):
+                continue
+            content = format_highlight("[热榜见闻]", row["title"], row["note"], max_chars=90)
+            if not content:
+                continue
+            try:
+                await archive_highlights(self.context)
+                await record_highlight(
+                    self.context,
+                    source="media:surf",
+                    memory_id=f"media_surf_hot_{day}_{row['item_id']}",
+                    content=content,
+                    importance=0.44,
+                    tags=["hot_topics", row.get("category") or "热点", "surf", "persona_life"],
+                    metadata={"platform": "hot_topics", "day": day, "item_id": row["item_id"], "score": score},
+                )
+            except Exception as exc:
+                logger.debug("Hot topics highlight skipped (%s)", type(exc).__name__)
+            break
 
     async def _recent(self):
         now = self.clock()
@@ -573,7 +629,7 @@ class HotTopics(BriefArchive):
         )
         parsed = await _hot_chat(
             providers, prompt, with_persona(self.context, HOT_SYSTEM_PROMPT), purpose="DAILY_BRIEF_CURATE",
-            reasoning_effort="low", raw_codex=True, usage_dir=self.data_dir,
+            reasoning_effort="medium", raw_codex=True, usage_dir=self.data_dir,
             parse=lambda raw: self._parse_curation(raw, existing, candidates, add_limit), fallback_on_error=True,
         )
         return (*parsed, providers) if parsed is not None else None
@@ -658,8 +714,10 @@ class HotTopics(BriefArchive):
             return
         if not can_dispatch():
             return
+        receipt = {}
         if await self.gate.send("hot", row["original_title"], url, summary, text, key,
-                                can_dispatch=can_dispatch, expected_target=target, min_score=self.share_min_score, **audit):
+                                can_dispatch=can_dispatch, expected_target=target, min_score=self.share_min_score,
+                                receipt=receipt, journal_title=row["title"], **audit) and receipt.get("url_sent"):
             with closing(self._connect()) as db, db:
                 db.execute("UPDATE daily_briefs SET shared = 1, updated_at = ? WHERE day = ? AND item_id = ?",
                            (self.clock(), row["day"], row["item_id"]))

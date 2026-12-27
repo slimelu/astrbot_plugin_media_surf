@@ -47,15 +47,24 @@ async def test_window_login(monkeypatch, tmp_path, site, closed):
     monkeypatch.setattr(qr, "desktop_available", lambda: True)
     monkeypatch.setattr(qr, "_binary", lambda path: "mock")
     monkeypatch.setattr(qr, "asyncio", NS(**{**vars(asyncio), "sleep": AsyncMock()}))
-    page = NS(goto=AsyncMock(), is_closed=lambda: closed)
+    empty = NS(count=AsyncMock(return_value=0), filter=lambda **kw: NS(count=AsyncMock(return_value=0)))
+    page = NS(
+        url=qr.URL[site], frames=[], goto=AsyncMock(), is_closed=lambda: closed, on=Mock(),
+        locator=lambda *a, **kw: empty,
+        evaluate=AsyncMock(return_value={"guest": False, "logged": True, "id": "u1"}),
+    )
     key, domain = ("sessionid", "douyin.com") if site == "douyin" else ("web_session", "xiaohongshu.com")
-    rows = [dict(name=key, domain=domain, value="demo")]
-    ctx = NS(pages=[page], close=AsyncMock(), cookies=AsyncMock(side_effect=[[], [], rows]))
+    rows = [dict(name=key, domain=domain, path="/", value="demo")]
+    ctx = NS(
+        pages=[page], close=AsyncMock(), on=Mock(), remove_listener=Mock(),
+        browser=NS(is_connected=lambda: True),
+        cookies=AsyncMock(side_effect=[[], [], rows, rows]),
+    )
     browser = NS(new_context=AsyncMock(return_value=ctx), close=AsyncMock())
     chromium = NS(launch=AsyncMock(return_value=browser), launch_persistent_context=AsyncMock(return_value=ctx))
     monkeypatch.setattr(qr, "_driver", AsyncMock(return_value=NS(chromium=chromium)))
     dy = NS(root=tmp_path, lock=asyncio.Lock())
-    source = Mock()
+    source = Mock(logged_in=Mock(return_value=True))
     login = qr.BrowserQR(NS(data_dir=tmp_path, douyin_surf=dy, xhs=NS(source=source)))
     assert (await login.start(site, "1", mode="window"))["mode"] == "window"
     await asyncio.wait_for(login.sessions[site]["task"], 2)

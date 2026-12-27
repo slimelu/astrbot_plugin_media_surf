@@ -2,17 +2,21 @@
 
 import errno
 import json
+from astrbot.api import logger
+import math
 import os
 import re
 import sqlite3
 import tempfile
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from threading import Lock, RLock
 from urllib.parse import urlsplit
 
 from ..core.sqlite import connect
+
 
 
 EVIDENCE_CN = {
@@ -92,7 +96,7 @@ def _search(query, has_fts5):
     # _terms keeps only letters and digits, so LIKE metacharacters never reach the pattern.
     text = """(m.bvid || ' ' || m.title || ' ' || m.author || ' ' || m.objective_fact || ' ' ||
               m.comment_vibe || ' ' || m.my_reaction || ' ' ||
-              COALESCE(json_extract(m.payload,'$.tags'),''))"""
+              CASE WHEN json_valid(m.payload) THEN COALESCE(json_extract(m.payload,'$.tags'),'') ELSE '' END)"""
     return "", [f"{text} LIKE ?"] * len(terms), [f"%{term}%" for term in terms]
 
 
@@ -185,7 +189,8 @@ class SurfStore:
             if self._has_fts5 and self.conn.execute("DELETE FROM state WHERE key='watch_fts_dirty'").rowcount:
                 for row in self.conn.execute("""
                     SELECT rowid,bvid,objective_fact,comment_vibe,my_reaction,title,author,
-                           COALESCE(json_extract(payload,'$.tags'),'') FROM watch_memory
+                           CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.tags'),'') ELSE '' END
+                    FROM watch_memory
                 """):
                     self._index_watch(*row)
             marker = "watch_metadata_v31"
@@ -391,9 +396,14 @@ class SurfStore:
                 return rows, total, {}, []
             slots = ",".join("?" for _ in bvids)
             actions = self.actions_for_videos(bvids)
-            jobs = [self._job(row) for row in self.conn.execute(
-                f"""SELECT * FROM jobs WHERE kind='verify' AND json_extract(payload,'$.bvid') IN ({slots})
-                    ORDER BY due_at,key""", bvids)]
+            jobs = self._parse_jobs(
+                self.conn.execute(
+                    f"""SELECT * FROM jobs WHERE kind='verify' AND json_valid(payload)
+                        AND json_extract(payload,'$.bvid') IN ({slots})
+                        ORDER BY due_at,key""", bvids,
+                ).fetchall(),
+                context="watch_page",
+            )
         return rows, total, actions, jobs
 
     def actions_for_videos(self, bvids):
@@ -403,17 +413,26 @@ class SurfStore:
         actions = {}
         with self._lock:
             for row in self.conn.execute(f"""SELECT * FROM actions WHERE target IN ({slots})
-                    AND kind IN ('like','favorite','follow','comment','reply','share') ORDER BY at,id""", bvids):
+                    AND kind IN ('like','favorite','follow','comment','reply','share')
+                    AND json_valid(payload) ORDER BY at,id""", bvids):
                 item = dict(row)
-                item["payload"] = json.loads(item["payload"])
+                try:
+                    payload = json.loads(item["payload"])
+                    if not isinstance(payload, dict):
+                        raise TypeError("action payload must be a JSON object")
+                except (ValueError, TypeError) as exc:
+                    logger.warning("B站互动记录跳过损坏 JSON id=%s (%s)", row["id"], type(exc).__name__)
+                    continue
+                item["payload"] = payload
                 actions.setdefault(row["target"], []).append(item)
         return actions
 
     def verification_jobs(self, account, limit=60):
         with self._lock:
-            rows = self.conn.execute("""SELECT * FROM jobs WHERE kind='verify'
-                       AND json_extract(payload,'$.account')=? ORDER BY due_at DESC,key LIMIT ?""", (account, limit))
-            return [self._job(row) for row in rows]
+            rows = self.conn.execute("""SELECT * FROM jobs WHERE kind='verify' AND json_valid(payload)
+                       AND json_extract(payload,'$.account')=? ORDER BY due_at DESC,key LIMIT ?""",
+                                     (account, limit)).fetchall()
+            return self._parse_jobs(rows, context="verification_jobs")
 
     def titles_for_videos(self, bvids):
         if not bvids:
@@ -426,12 +445,22 @@ class SurfStore:
     def dynamics(self, since, limit, offset):
         with self._lock:
             count = self.conn.execute(
-                "SELECT count(*) FROM actions WHERE kind='dynamic' AND status='done' AND at>=?", (since,)
+                "SELECT count(*) FROM actions WHERE kind='dynamic' AND status='done' AND at>=? AND json_valid(payload)",
+                (since,),
             ).fetchone()[0]
-            rows = [{"id": row["id"], "ts": row["at"], "status": row["status"],
-                     "payload": json.loads(row["payload"])} for row in self.conn.execute(
-                "SELECT * FROM actions WHERE kind='dynamic' ORDER BY at DESC,id DESC LIMIT ? OFFSET ?",
-                (limit, offset))]
+            rows = []
+            for row in self.conn.execute(
+                "SELECT * FROM actions WHERE kind='dynamic' AND json_valid(payload) ORDER BY at DESC,id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ):
+                try:
+                    payload = json.loads(row["payload"])
+                    if not isinstance(payload, dict):
+                        raise TypeError("dynamic payload must be a JSON object")
+                except (ValueError, TypeError) as exc:
+                    logger.warning("B站动态记录跳过损坏 JSON id=%s (%s)", row["id"], type(exc).__name__)
+                    continue
+                rows.append({"id": row["id"], "ts": row["at"], "status": row["status"], "payload": payload})
         return rows, count
 
     def clock_activity(self, since, end):
@@ -442,10 +471,11 @@ class SurfStore:
                        FROM actions WHERE at>=? AND at<? AND status='done'
                        AND kind IN ('like','favorite','follow','comment','reply','share') AND target GLOB 'BV*'
                        ORDER BY at,id""", (since, end))]
-            jobs = [self._job(row) for row in self.conn.execute("""SELECT * FROM jobs WHERE due_at<? AND
+            job_rows = self.conn.execute("""SELECT * FROM jobs WHERE due_at<? AND json_valid(payload) AND
                        ((kind='round' AND due_at>=?) OR (kind='verify' AND status IN ('pending','running')))
                        ORDER BY due_at,key""",
-                       (end, since))]
+                       (end, since)).fetchall()
+            jobs = self._parse_jobs(job_rows, context="clock_activity")
         return watches, actions, jobs
 
     def evidence_counts(self, since):
@@ -526,10 +556,18 @@ class SurfStore:
 
     def replied_pms(self, account, limit=15):
         with self._lock:
-            return [json.loads(row[0]) for row in self.conn.execute(
-                """SELECT payload FROM actions WHERE kind='pm' AND status='done'
+            result = []
+            for row in self.conn.execute(
+                """SELECT payload FROM actions WHERE kind='pm' AND status='done' AND json_valid(payload)
                    AND json_extract(payload,'$.account')=? ORDER BY at DESC,id DESC LIMIT ?""", (account, limit)
-            )]
+            ):
+                try:
+                    payload = json.loads(row[0])
+                    if isinstance(payload, dict):
+                        result.append(payload)
+                except (ValueError, TypeError):
+                    continue
+            return result
 
     def action_count(self, kind, since, target=None):
         with self._lock:
@@ -572,7 +610,7 @@ class SurfStore:
             removed = self.conn.execute("""
                 UPDATE jobs SET status='cancelled',result='manual_removed'
                 WHERE key=? AND kind='watchlist' AND status IN ('pending','running')
-                AND COALESCE(json_extract(payload,'$.owner_umo'),'')=?
+                AND json_valid(payload) AND COALESCE(json_extract(payload,'$.owner_umo'),'')=?
                 AND NOT EXISTS (SELECT 1 FROM actions WHERE operation_key=jobs.key AND status IN ('attempted','done'))
             """, (key, owner)).rowcount == 1
             if removed and continuous:
@@ -592,7 +630,7 @@ class SurfStore:
     def comment_action(self, aid, root):
         with self._lock:
             return self.conn.execute("""
-                SELECT target,payload FROM actions WHERE kind='comment' AND status='done'
+                SELECT target,payload FROM actions WHERE kind='comment' AND status='done' AND json_valid(payload)
                 AND json_extract(payload,'$.aid')=? AND json_extract(payload,'$.rpid')=? ORDER BY id DESC LIMIT 1
             """, (aid, root)).fetchone()
 
@@ -655,10 +693,48 @@ class SurfStore:
             return self.conn.execute("SELECT 1 FROM jobs WHERE key=? AND status='running'", (key,)).fetchone() is not None
 
     @staticmethod
-    def _job(row):
+    def _validate_job_payload(kind, payload):
+        if not isinstance(payload, dict):
+            raise TypeError("job payload must be a JSON object")
+        if kind == "watchlist":
+            bvid = payload.get("bvid")
+            expires_at = payload.get("expires_at")
+            if not isinstance(bvid, str) or not bvid.strip():
+                raise ValueError("watchlist payload missing bvid")
+            if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool) or not math.isfinite(expires_at):
+                raise ValueError("watchlist payload missing finite expires_at")
+        elif kind == "verify":
+            aid = payload.get("aid")
+            rpid = payload.get("rpid")
+            if isinstance(aid, bool) or not str(aid or "").strip():
+                raise ValueError("verify payload missing aid")
+            if isinstance(rpid, bool) or not str(rpid or "").strip():
+                raise ValueError("verify payload missing rpid")
+        return payload
+
+    @classmethod
+    def _job(cls, row, *, validate=True):
         value = dict(row)
-        value["payload"] = json.loads(value["payload"])
+        payload = json.loads(value["payload"])
+        if validate:
+            payload = cls._validate_job_payload(value.get("kind"), payload)
+        elif not isinstance(payload, dict):
+            raise TypeError("job payload must be a JSON object")
+        value["payload"] = payload
         return value
+
+    @classmethod
+    def _parse_jobs(cls, rows, *, context="jobs", validate=False):
+        valid = []
+        for row in rows:
+            try:
+                valid.append(cls._job(row, validate=validate))
+            except (ValueError, TypeError) as exc:
+                logger.warning(
+                    "B站任务查询(%s)跳过损坏记录 key=%s kind=%s (%s)",
+                    context, row["key"], row["kind"], type(exc).__name__,
+                )
+        return valid
 
     def due(self, now, *, verify=None):
         with self._lock:
@@ -670,16 +746,35 @@ class SurfStore:
                 "SELECT * FROM jobs WHERE status='pending' AND due_at<=? AND (? IS NULL OR (kind='verify')=?)"
                 " ORDER BY due_at LIMIT 20",
                 (now, verify, verify),
-            )
-            return [self._job(row) for row in rows]
+            ).fetchall()
+            valid = []
+            corrupt_keys = []
+            for row in rows:
+                try:
+                    valid.append(self._job(row, validate=True))
+                except (ValueError, TypeError) as exc:
+                    corrupt_keys.append(row["key"])
+                    logger.warning(
+                        "B站任务队列出队隔离损坏载荷 key=%s kind=%s (%s)",
+                        row["key"], row["kind"], type(exc).__name__,
+                    )
+            if corrupt_keys:
+                with self.conn:
+                    for key in corrupt_keys:
+                        self.conn.execute(
+                            "UPDATE jobs SET status='failed', result='corrupt_payload' WHERE key=? AND status='pending'",
+                            (key,),
+                        )
+            return valid
 
     def jobs(self, kind, limit=60, since=None):
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM jobs WHERE kind=? AND (? IS NULL OR due_at>=?) ORDER BY due_at DESC LIMIT ?",
+                "SELECT * FROM jobs WHERE kind=? AND json_valid(payload) AND (? IS NULL OR due_at>=?)"
+                " ORDER BY due_at DESC LIMIT ?",
                 (kind, since, since, limit),
-            )
-            return [self._job(row) for row in rows]
+            ).fetchall()
+            return self._parse_jobs(rows, context=f"jobs:{kind}", validate=False)
 
     def action_labels(self, bvid):
         with self._lock:
@@ -690,12 +785,33 @@ class SurfStore:
         with self._lock:
             return self.conn.execute("""
                 SELECT bvid, watched_at, title, author, objective_fact, comment_vibe, my_reaction
-                FROM watch_memory WHERE watched_at >= ?
+                FROM watch_memory WHERE watched_at >= ? AND json_valid(payload)
                 AND COALESCE(json_extract(payload, '$.write_blocked'), 0)=0
                 AND COALESCE(json_extract(payload, '$.interaction_disabled'), 0)=0
                 AND (migrated=1 OR evidence_level!='metadata_only')
                 AND (objective_fact!='' OR comment_vibe!='' OR my_reaction!='')
             """, (since,)).fetchall()
+
+    def _fetch_export_entries(self):
+        sql = """
+            WITH labels AS (
+                SELECT target, json_group_array(kind) AS actions
+                FROM (SELECT target, kind FROM actions WHERE status='done'
+                      GROUP BY target, kind ORDER BY target, MIN(id))
+                GROUP BY target
+            )
+            SELECT m.*, COALESCE(labels.actions, '[]') AS action_labels
+            FROM watch_memory AS m LEFT JOIN labels ON labels.target=m.bvid
+            WHERE m.migrated=0 ORDER BY m.watched_at, m.rowid
+        """
+        db_path = self.data_dir / "bili_surf.sqlite3"
+        if db_path.is_file():
+            # WAL 模式使用独立只读快照连接执行全量导出查询，避免长时间持有 self._lock 阻塞主聊事件循环
+            with closing(connect(db_path, shared=True)) as ro_conn:
+                ro_conn.execute("PRAGMA query_only = ON")
+                return [dict(row) for row in ro_conn.execute(sql).fetchall()]
+        with self._lock:
+            return [dict(row) for row in self.conn.execute(sql).fetchall()]
 
     def export_watch_log(self):
         with self._export_lock:
@@ -704,20 +820,8 @@ class SurfStore:
             original = original if isinstance(original, list) else []
             index = {(str(row.get("time")), row.get("bvid"), row.get("page", 1)): i
                      for i, row in enumerate(original) if isinstance(row, dict)}
-            with self._lock:
-                entries = self.conn.execute("""
-                    WITH labels AS (
-                        SELECT target, json_group_array(kind) AS actions
-                        FROM (SELECT target, kind FROM actions WHERE status='done'
-                              GROUP BY target, kind ORDER BY target, MIN(id))
-                        GROUP BY target
-                    )
-                    SELECT m.*, COALESCE(labels.actions, '[]') AS action_labels
-                    FROM watch_memory AS m LEFT JOIN labels ON labels.target=m.bvid
-                    WHERE m.migrated=0 ORDER BY m.watched_at, m.rowid
-                """).fetchall()
-            for entry in entries:
-                memory = dict(entry)
+            entries = self._fetch_export_entries()
+            for memory in entries:
                 actions = json.loads(memory.pop("action_labels"))
                 row = self._memory(memory)
                 row = {**row, "time": datetime.fromtimestamp(row["watched_at"]).strftime("%Y-%m-%d %H:%M:%S"),

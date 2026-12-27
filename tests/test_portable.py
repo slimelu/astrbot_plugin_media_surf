@@ -111,16 +111,20 @@ def test_no_invented_proxy(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owners", [(PRIVATE, ""), ("", PRIVATE)])
-async def test_standalone_share_keeps_quiet_hours_and_cooldown(tmp_path, owners):
+@pytest.mark.parametrize("owners,mode", [
+    (("qq:FriendMessage:10001", ""), "qq_only"),
+    (("", PRIVATE), "wechat_only"),
+])
+async def test_standalone_share_keeps_quiet_hours_and_cooldown(tmp_path, owners, mode):
+    target = owners[0] or owners[1]
     now = [datetime(2026, 4, 1, 3).timestamp()]
     context = NS(send_message=AsyncMock(return_value=True))
-    gate = ShareGate(context, tmp_path, lambda: owners, clock=lambda: now[0])
+    gate = ShareGate(context, tmp_path, lambda: owners, {"route_mode": mode}, clock=lambda: now[0])
     try:
         assert not await gate.preview("bili")
         now[0] = datetime(2026, 4, 1, 12).timestamp()
         assert await gate.send("bili", "Example", "https://example.org/", "", "看这里", "once")
-        assert [a.args[0] for a in context.send_message.await_args_list] == [PRIVATE, PRIVATE]
+        assert [a.args[0] for a in context.send_message.await_args_list] == [target, target]
         assert not await gate.preview("hot")
     finally:
         await gate.close()
@@ -220,6 +224,7 @@ async def test_background_text_only_never_records_unseen_frames(tmp_path, monkey
     slot = model("session", modalities=["text"])
     slot.text_chat.return_value = NS(completion_text='{"objective_fact":"事实","my_reaction":"感想","score":8}')
     surf = object.__new__(BiliSurf)
+    surf._closing = False
     surf.context = host({}, active=slot)
     surf.settings = normalize_settings({"enabled":True})
     async def read(ref, **kwargs):
@@ -313,7 +318,7 @@ async def test_rejected_forum_reply_is_read_without_another_paid_attempt(tmp_pat
     context = host({"default": provider})
     store = Store(tmp_path / "forum", {})
     try:
-        dive = Dive(store, None, context, {}, host_data=tmp_path, media_data=tmp_path)
+        dive = Dive(store, NS(), context, {}, host_data=tmp_path, media_data=tmp_path)
         refund = Mock(wraps=store.refund)
         monkeypatch.setattr(store, "refund", refund)
         # Unusable output can never be sent, and must not invite a paid repeat of that page.

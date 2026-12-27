@@ -12,12 +12,14 @@ from .bili_surf.inbox import approved_text
 from .bili_surf.settings import before_earliest_start, in_window, schedule_times
 from .browser_qr import RISK_URL, URL
 from .bili_surf.prompts import BILI_SYSTEM
-from .core.config import platform_enabled, with_persona, SCORE_SCALE
-from .core.host_bridge import companion_state, share_target
+from .core import focus_lease
+from .core.config import platform_enabled, provider_id, with_persona, SCORE_SCALE
+from .core.host_bridge import archive_highlights, companion_state, record_highlight, share_target
 from .core.llm_client import chat_with_fallback, extract_json, configured_providers
 from .core.logging import get_logger
 from .core.surf_filter import PROMOTION, rank, select_batch
-from .core.tasks import cancel_tasks
+from .core.surf_journal import format_highlight
+from .core.tasks import cancel_tasks, finish_thread
 from .xhs_comments import comments, count
 from .xhs_source import _image_url, _note_text
 
@@ -229,6 +231,7 @@ class XhsSurf:
         self.file = Path(self.services.data_dir) / "xhs_watch.json"
         self.profile = self.file.with_name("xhs_surf_profile")
         self.lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self.task = None
         self.configure(plugin._raw_config.get("xhs_surf"))
 
@@ -243,26 +246,64 @@ class XhsSurf:
         return (self.enabled and not self.plugin._terminating
                 and platform_enabled(self.services.config, "xiaohongshu"))
 
-    async def initialize(self):
-        if self.enabled and self.task is None:
+    def _clear_task(self, task):
+        if self.task is task:
+            self.task = None
+
+    def _get_lifecycle_lock(self):
+        lock = getattr(self, "_lifecycle_lock", None)
+        if lock is None:
+            lock = self._lifecycle_lock = asyncio.Lock()
+        return lock
+
+    async def _ensure_task(self):
+        task = self.task
+        if task is not None and not task.done() and task.cancelling():
+            await cancel_tasks(task)
+            if self.task is task and task.done():
+                self.task = None
+        if self.enabled and not getattr(self.plugin, "_terminating", False) and (self.task is None or self.task.done()):
             self.task = asyncio.create_task(self._loop(), name="media-surf-xhs")
+            self.task.add_done_callback(self._clear_task)
+
+    async def _stop_task(self):
+        task = self.task
+        try:
+            await cancel_tasks(task)
+        finally:
+            if self.task is task and (task is None or task.done()):
+                self.task = None
+
+    async def initialize(self):
+        async with self._get_lifecycle_lock():
+            await self._ensure_task()
 
     async def terminate(self):
-        await cancel_tasks(self.task)
-        self.task = None
+        async with self._get_lifecycle_lock():
+            await self._stop_task()
 
     async def apply_settings(self, settings):
         self.configure(settings)
-        if self.enabled:
-            await self.initialize()
-        else:
-            await self.terminate()
+        async with self._get_lifecycle_lock():
+            if self.enabled:
+                await self._ensure_task()
+            else:
+                await self._stop_task()
+                if self.enabled:
+                    await self._ensure_task()
 
     def signed_in(self):
         state = _load(self.file)
         if isinstance(state, dict):
             state.update(paused=False, until=0, reason="本机登录已更新，待核验", vault=0, verified=False)
             _write_snapshot(self.file, state)
+        comments_reader = getattr(self.source, "comments", None)
+        if comments_reader is not None:
+            clear_cd = getattr(comments_reader, "clear_cooldown", None)
+            if callable(clear_cd):
+                clear_cd()
+            else:
+                comments_reader.cooldown = (0, "")
 
     def recent(self, state=None):
         state = obj(_load(self.file)) if state is None else state
@@ -297,13 +338,18 @@ class XhsSurf:
                     reason=reason, recent=rows)
 
     async def _loop(self):
-        while not self.plugin._terminating:
-            try:
-                async with asyncio.timeout(360):
-                    await self.tick(datetime.now().astimezone())
-            except Exception as exc:
-                log.warning("小红书轮次中止 (%s)", type(exc).__name__)
-            await asyncio.sleep(90)
+        current = asyncio.current_task()
+        try:
+            while not self.plugin._terminating:
+                try:
+                    async with asyncio.timeout(360):
+                        await self.tick(datetime.now().astimezone())
+                except Exception as exc:
+                    log.warning("小红书轮次中止 (%s)", type(exc).__name__)
+                await asyncio.sleep(90)
+        finally:
+            if self.task is current:
+                self.task = None
 
     async def idle(self, now):
         gate = self.plugin.share_gate
@@ -344,65 +390,217 @@ class XhsSurf:
                     _write_snapshot(self.file, state)
                     log.warning("缺少有效登录，请扫码")
                 return
-            state.update(day=day, slot=due, rounds=rounds+1, started=stamp, reason="本轮待核对",
-                         auto_word="", total=0, failed=0, pending=0, success=0, skipped=0)
-            state.setdefault("history", [])
-            _write_snapshot(self.file, state)
+            lease_token = await focus_lease.try_acquire("xhs_surf", "刷小红书", ttl=300.0)
+            if lease_token is None:
+                return
             notes = []
             try:
-                async with asyncio.timeout(135):
-                    await self.browse(state, notes)
-                state["reason"] = "已读取" if notes else "没有可读笔记" if state["total"] else "首页为空，待核对"
-            except StopRound as exc:
-                state["reason"] = str(exc)
-                state["paused"] = str(exc) not in ("HTTP 403", "HTTP 406", "HTTP 429")
-                state["until"] = time.time() + 86400 if not state["paused"] else 0
-                log.warning("%s，%s", exc, "已暂停，人工处理后重新扫码" if state["paused"] else "冷却 24 小时")
-            except Exception as exc:
-                state["reason"] = "浏览器不可用" if isinstance(exc, (ImportError, FileNotFoundError)) else "读取中断，待核对"
-                log.warning("%s (%s)", state["reason"], type(exc).__name__)
-            finally:
-                if notes and not state.get("paused"):
-                    state["verified"] = True
-                for note in notes:
-                    state["history"].append(dict(id=note["id"], at=stamp, title=note["title"],
-                                                 author=note["author"], summary=note["body"][:160],
-                                                 score=None, share=False, read_status="skipped"))
-                del state["history"][:-120]
-                state.update(success=len(notes), pending=state["pending"] - len(notes))
-                state["skipped"] = state["total"] - state["failed"] - state["pending"] - len(notes)
+                state.update(day=day, slot=due, rounds=rounds+1, started=stamp, reason="本轮待核对",
+                             auto_word="", search_word="", spark_consumed="",
+                             total=0, failed=0, pending=0, success=0, skipped=0)
+                state.setdefault("history", [])
                 _write_snapshot(self.file, state)
-                log.info("首屏 %d，跳过 %d，读完 %d，待核对 %d，失败 %d", state["total"], state["skipped"],
-                         len(notes), state["pending"], state["failed"])
-            if notes and state["reason"] == "已读取" and self.active:
-                await self.remember(notes, state)
+                try:
+                    async with asyncio.timeout(135):
+                        await self.browse(state, notes)
+                    state["reason"] = "已读取" if notes else "没有可读笔记" if state["total"] else "首页为空，待核对"
+                except StopRound as exc:
+                    state["reason"] = str(exc)
+                    state["paused"] = str(exc) not in ("HTTP 403", "HTTP 406", "HTTP 429")
+                    state["until"] = time.time() + 86400 if not state["paused"] else 0
+                    log.warning("%s，%s", exc, "已暂停，人工处理后重新扫码" if state["paused"] else "冷却 24 小时")
+                except Exception as exc:
+                    state["reason"] = "浏览器不可用" if isinstance(exc, (ImportError, FileNotFoundError)) else "读取中断，待核对"
+                    log.warning("%s (%s)", state["reason"], type(exc).__name__)
+                finally:
+                    if notes and not state.get("paused"):
+                        state["verified"] = True
+                    for note in notes:
+                        state["history"].append(dict(id=note["id"], at=stamp, title=note["title"],
+                                                     author=note["author"], summary=note["body"][:160],
+                                                     score=None, share=False, read_status="skipped"))
+                    del state["history"][:-120]
+                    state.update(success=len(notes), pending=state["pending"] - len(notes))
+                    state["skipped"] = state["total"] - state["failed"] - state["pending"] - len(notes)
+                    _write_snapshot(self.file, state)
+                    log.info("首屏 %d，跳过 %d，读完 %d，待核对 %d，失败 %d", state["total"], state["skipped"],
+                             len(notes), state["pending"], state["failed"])
+                if notes and state["reason"] == "已读取" and self.active:
+                    if not await focus_lease.renew(lease_token, ttl=300.0):
+                        log.info("小红书专注租约已失租，跳过后续见闻提炼")
+                    else:
+                        await self.remember(notes, state, _lease_token=lease_token)
+            finally:
+                await focus_lease.release(lease_token, skip_rest=not bool(notes))
 
-    async def _ask(self, prompt, purpose):
+    _IMAGE_MODEL_RE = re.compile(
+        r"(?:banana|image|imagen|dall[-_]?e|midjourney|flux|stable[-_]?diffusion|sdxl|kolors|cogview|wanx|recraft|ideogram|t2i|draw|paint|生图|画图)",
+        re.I,
+    )
+    _LIGHT_TEXT_MODEL_RE = re.compile(
+        r"(?<![a-z0-9])(?:deepseek-(?:chat|lite)|gpt-[0-9.]+-(?:mini|nano)|o[0-9]+-mini|qwen[0-9.]*-(?:turbo|flash|lite)|glm-[0-9.]+-flash|doubao-lite)(?![a-z0-9])",
+        re.I,
+    )
+    _NON_CHAT_TYPES = frozenset({
+        "embedding", "rerank", "stt", "tts", "speech_to_text", "text_to_speech",
+        "decision", "image", "image_generation", "t2i", "draw",
+    })
+
+    @classmethod
+    def _is_chat_text_provider(cls, provider):
+        if provider is None:
+            return False
+        pconf = getattr(provider, "provider_config", None) or {}
+        if pconf.get("enable", True) is False:
+            return False
+        meta_fn = getattr(provider, "meta", None)
+        if callable(meta_fn):
+            try:
+                meta = meta_fn()
+            except Exception:
+                meta = None
+            pt = getattr(meta, "provider_type", None) if meta is not None else None
+            if pt is not None:
+                pt_val = str(getattr(pt, "value", pt) or "").strip().lower()
+                if pt_val and pt_val != "chat_completion":
+                    return False
+        cfg_pt = str(pconf.get("provider_type") or "").strip().lower()
+        if cfg_pt and cfg_pt != "chat_completion":
+            return False
+        cfg_type = str(pconf.get("type") or "").strip().lower()
+        if cfg_type in cls._NON_CHAT_TYPES or any(tok in cfg_type for tok in ("image", "embed", "rerank", "tts", "stt", "decision")):
+            return False
+        return True
+
+    @classmethod
+    def _provider_model_name(cls, provider):
+        pconf = getattr(provider, "provider_config", None) or {}
+        mgetter = getattr(provider, "get_model", None)
+        try:
+            return str(mgetter() if callable(mgetter) else pconf.get("model", "") or "").strip()
+        except Exception:
+            return str(pconf.get("model", "") or "").strip()
+
+    def _keyword_providers(self):
         cfg, ctx = self.bili.settings, self.bili.context
-        providers = configured_providers(ctx, cfg.get("watch_provider_id"), cfg.get("provider_id"))
-        system = with_persona(ctx, BILI_SYSTEM)
-        if extra := cfg.get("extra_prompt"):
-            system += "\n\n" + extra
+        chosen, seen = [], set()
+
+        def add(provider):
+            if not self._is_chat_text_provider(provider):
+                return
+            pid = provider_id(provider)
+            if pid == "codex-astra-chat":
+                return
+            model = self._provider_model_name(provider)
+            if self._IMAGE_MODEL_RE.search(f"{pid} {model}"):
+                return
+            ident = pid or id(provider)
+            if ident not in seen and all(provider is not item for item in chosen):
+                seen.add(ident)
+                chosen.append(provider)
+
+        for provider in configured_providers(ctx, cfg.get("search_provider_id")):
+            add(provider)
+        getter = getattr(ctx, "get_all_providers", None)
+        if callable(getter):
+            tier_flash, tier_light = [], []
+            for provider in getter() or ():
+                if not self._is_chat_text_provider(provider):
+                    continue
+                pid = str(provider_id(provider) or "").lower()
+                if pid == "codex-astra-chat":
+                    continue
+                model = self._provider_model_name(provider).lower()
+                blob = f"{pid} {model}"
+                if self._IMAGE_MODEL_RE.search(blob):
+                    continue
+                if "deepseek-flash" in blob or ("deepseek" in blob and "flash" in blob):
+                    tier_flash.append(provider)
+                elif self._LIGHT_TEXT_MODEL_RE.search(blob):
+                    tier_light.append(provider)
+            for provider in (*tier_flash, *tier_light):
+                add(provider)
+        for provider in configured_providers(ctx, cfg.get("watch_provider_id"), cfg.get("provider_id")):
+            add(provider)
+        return chosen
+
+    async def _ask(self, prompt, purpose, *, providers=None, system=None,
+                   reasoning_effort=None, max_tokens=None, parse=None,
+                   timeout=None, total_timeout=None):
+        cfg, ctx = self.bili.settings, self.bili.context
+        chosen = providers if providers is not None else configured_providers(ctx, cfg.get("watch_provider_id"), cfg.get("provider_id"))
+        if system is None:
+            system = with_persona(ctx, BILI_SYSTEM)
+            if extra := cfg.get("extra_prompt"):
+                system += "\n\n" + extra
+        budget_kwargs = {}
+        if timeout is not None:
+            budget_kwargs["timeout"] = timeout
+        if total_timeout is not None:
+            budget_kwargs["total_timeout"] = total_timeout
         return await self.bili.safe_read(chat_with_fallback(
-            providers, prompt, system, purpose=purpose, raw_codex=True, fallback_on_error=True,
-            service_tier=cfg.get("service_tier", "default"),
-            reasoning_effort=cfg.get("reasoning_effort", "medium"),
-        ), "")
+            chosen, prompt, system, purpose=purpose, raw_codex=True, fallback_on_error=True,
+            service_tier="default",
+            reasoning_effort=reasoning_effort or cfg.get("reasoning_effort", "medium"),
+            max_tokens=max_tokens,
+            usage_dir=self.services.data_dir,
+            parse=parse,
+            codex_lane="surf",
+            **budget_kwargs,
+        ), "" if parse is None else None)
 
     async def keyword(self, state):
         if self.keywords:
-            return self.keywords[state.get("cursor", 0) % len(self.keywords)]
+            word = self.keywords[state.get("cursor", 0) % len(self.keywords)]
+            state["search_word"] = word
+            state["spark_consumed"] = ""
+            return word
+        recent = state.get("auto_recent", [])[-5:]
+        settings = self.bili.settings
+        avoid = settings["avoid_tags"] + settings["blocked_words"]
+        spark = focus_lease.take_spark(
+            "xhs_surf",
+            prob=0.5,
+            accept=lambda kw: (
+                bool(re.fullmatch(r"[\u4e00-\u9fff]{2,10}", kw))
+                and kw not in recent
+                and not PROMOTION.search(kw)
+                and not any(word in kw for word in avoid)
+            ),
+        )
+        if spark:
+            state["auto_recent"], state["auto_word"] = (recent + [spark])[-5:], spark
+            state["search_word"] = spark
+            state["spark_consumed"] = spark
+            return spark
         try:
-            recent = state.get("auto_recent", [])[-5:]
             prompt = (f'按轻松兴趣想一个2–10字自然中文小红书探索词。'
                       f'禁止包含任何主人隐私、真实姓名、ID、地址。避免重复最近搜过的词：{"、".join(recent)}。'
                       '严格只返回 JSON {"keyword":"..."}'
                       f'现在是{datetime.fromtimestamp(state["started"]):%m月%d日 %H:%M}。')
-            async with asyncio.timeout(45):
-                data = json.loads(await self._ask(prompt, purpose="XHS_KEYWORD"))
-            word = obj(data).get("keyword")
-            if isinstance(word, str) and len(data) == 1 and re.fullmatch(r"[一-鿿]{2,10}", word) and word not in recent:
+
+            def parse_kw(raw):
+                data = extract_json(raw, key="keyword")
+                word = obj(data).get("keyword")
+                if (isinstance(data, dict) and len(data) == 1 and isinstance(word, str)
+                        and re.fullmatch(r"[一-鿿]{2,10}", word) and word not in recent
+                        and not any(bad in word for bad in avoid)):
+                    return word
+                return None
+
+            budget = 45.0
+            async with asyncio.timeout(budget + 2.0):
+                word = await self._ask(
+                    prompt, purpose="XHS_KEYWORD",
+                    providers=self._keyword_providers(),
+                    system="你是小红书探索词生成器，只返回一个严格合法的 JSON 对象。",
+                    reasoning_effort="low", max_tokens=48, parse=parse_kw,
+                    timeout=25.0, total_timeout=budget,
+                )
+            if isinstance(word, str) and word:
                 state["auto_recent"], state["auto_word"] = (recent + [word])[-5:], word
+                state["search_word"] = word
+                state["spark_consumed"] = ""
                 return word
         except Exception as exc:
             log.debug("跳过自选词 (%s)", type(exc).__name__)
@@ -463,9 +661,12 @@ class XhsSurf:
 
             await guarded(ctx, scan)
 
-    async def remember(self, notes, state):
+    async def remember(self, notes, state, *, _lease_token=None):
         best = None
         for note, row in zip(notes, state["history"][-len(notes):]):
+            if _lease_token and not await focus_lease.renew(_lease_token, ttl=300.0):
+                log.info("小红书专注租约已失租，中断剩余笔记提炼")
+                return
             if not note["body"] or PROMOTION.search(note["body"]):
                 continue
             prompt = (
@@ -491,15 +692,54 @@ class XhsSurf:
             row.update(score=float(score) if valid("xhs_surf_share_min_score", score) and score >= 1 else None,
                        share=result.get("share") is True, read_status="ok" if summary else "failed")
             _write_snapshot(self.file, state)
+            numeric_score = row["score"]
+            if summary and numeric_score is not None and not PROMOTION.search(summary):
+                spark_kw = str(state.get("search_word") or state.get("auto_word") or "").strip()
+                consumed_spark = str(state.get("spark_consumed") or "").strip()
+                if numeric_score >= 6.5:
+                    journal = getattr(self.services, "surf_journal", None)
+                    if journal is not None:
+                        try:
+                            await finish_thread(
+                                journal.record, "xhs", row["title"], summary,
+                                score=numeric_score,
+                                spark_keywords=[spark_kw] if spark_kw else (),
+                            )
+                        except Exception as exc:
+                            log.debug("XHS surf journal skipped (%s)", type(exc).__name__)
+                if numeric_score >= 7.5:
+                    if spark_kw and spark_kw.casefold() != consumed_spark.casefold():
+                        focus_lease.emit_spark(spark_kw, "xhs_surf")
+                    hl = format_highlight("[小红书见闻]", row["title"], summary, max_chars=90)
+                    if hl:
+                        try:
+                            await archive_highlights(self.plugin.context)
+                            await record_highlight(
+                                self.plugin.context,
+                                source="media:surf",
+                                memory_id=f"media_surf_xhs_{row['id']}",
+                                content=hl,
+                                importance=0.45,
+                                tags=["xhs", "surf", "persona_life"],
+                                metadata={"platform": "xhs", "note_id": row["id"], "score": numeric_score},
+                            )
+                        except Exception as exc:
+                            log.debug("XHS highlight skipped (%s)", type(exc).__name__)
             reaction = approved_text(_note_text(result.get("reaction")), 4, 120)
             if (summary and result.get("share") is True and reaction and clean(reaction) == reaction
                     and valid("xhs_surf_share_min_score", score) and 1 <= score and score >= self.opts["xhs_surf_share_min_score"]
                     and (not best or score > best[0])):
                 best = score, row, reaction
         if best and await self.idle(datetime.now().astimezone()):
+            if _lease_token and not await focus_lease.renew(_lease_token, ttl=300.0):
+                log.info("小红书专注租约已失租，跳过本轮分享")
+                return
             score, row, text = best
-            async with asyncio.timeout(30):
-                await self.plugin.share_gate.send(
-                    "xhs", row["title"], f"{HOME}/{row['id']}", row["summary"], text, "share:xhs:" + row["id"],
-                    score=score, min_score=self.opts["xhs_surf_share_min_score"],
-                    can_dispatch=lambda: self.active and score >= self.opts["xhs_surf_share_min_score"])
+            try:
+                async with asyncio.timeout(115):
+                    await self.plugin.share_gate.send(
+                        "xhs", row["title"], f"{HOME}/{row['id']}", row["summary"], text, "share:xhs:" + row["id"],
+                        score=score, min_score=self.opts["xhs_surf_share_min_score"],
+                        can_dispatch=lambda: self.active and score >= self.opts["xhs_surf_share_min_score"])
+            except TimeoutError:
+                log.warning("小红书主动分享超时（115s），已跳过本条继续")

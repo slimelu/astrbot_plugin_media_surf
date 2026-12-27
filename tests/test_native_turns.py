@@ -17,7 +17,7 @@ from astrbot_plugin_media_surf.media.parsing.card_unpacker import event_videos
 
 
 CFG = PluginConfig(owner_wechat_umo="wechat:FriendMessage:owner", owner_qq_umo="demo:FriendMessage:owner",
-                   enable_native_video_api=True)
+                   enable_native_video_api=True, native_video_model="test-vision-model")
 
 
 def event(text, *parts, mid="1", platform="wechat", sender="owner", room="room", key=""):
@@ -37,7 +37,7 @@ def event(text, *parts, mid="1", platform="wechat", sender="owner", room="room",
 
 @pytest.mark.parametrize("text", [
     "精看下这个视频，35秒那里说了啥喵", "用视频API帮我精看下刚才发的那个", "精看下这里是不是穿帮了呢？",
-    "这个也帮我精看一下吧", "顺便精看上面那个", "  @机器人 精看这个喵", "请帮我逐秒看，声音对不对？",
+    "这个也帮我精看一下吧", "顺便精看上面那个", "  @助手 精看这个喵", "请帮我逐秒看，声音对不对？",
     "精看下这个，后面那个标志是什么意思？", "精看第一个", "刚才那个也精看下", "精看呀", "精看哦",
     "精看啊", "精看嘛", "精看哈", "精看呢", "精看一下，里面那个人是不是没看清？",
 ])
@@ -86,6 +86,7 @@ def service(monkeypatch):
 async def inject(service, ev, req=None):
     req = req or NS(extra_user_content_parts=[])
     plugin = NS(_services=service, _inject_media=AsyncMock())
+    plugin._inject_native = MediaSurfPlugin._inject_native.__get__(plugin)
     await MediaSurfPlugin.inject_video_discussion.__wrapped__(plugin, ev, req)
     return " ".join(getattr(p, "text", "") for p in req.extra_user_content_parts)
 
@@ -212,8 +213,8 @@ async def test_late_tool_keeps_runtime_authorization(service):
 
 @pytest.mark.parametrize("height", [360, 720, 1080])
 def test_real_silent_transcode(tmp_path, height):
-    if not shutil.which("ffmpeg"):
-        pytest.skip("ffmpeg unavailable")
+    if not native.media_tool("ffmpeg") or not native.media_tool("ffprobe"):
+        pytest.skip("ffmpeg/ffprobe unavailable")
     src = tmp_path / "silent.mp4"
     native.run_media("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=blue:s={height*4//3}x{height}:d=1", "-an", src)
     out = native.prepare_video(src, tmp_path, max_height=720, max_mb=50)
@@ -426,7 +427,7 @@ async def test_wx_notes_are_checked_each_turn_and_bound_to_cid(service, monkeypa
 async def test_wx_receipt_rechecks_before_send(service, monkeypatch, withdrawn):
     from dataclasses import replace
     service.config = replace(CFG, video_ack_delay_ms=50)
-    ev = event("精看这个喵", Video(file="clip.mp4"), key="wx_video")
+    ev = event("精看这个喵", Video(file="clip.mp4"), room="", key="wx_video")
     ev.send, ev.plain_result, ev.is_at_or_wake_command = AsyncMock(), str, True
     proof = {"duration": 4}
     checks = AsyncMock(side_effect=[proof, proof, None if withdrawn else proof, proof])

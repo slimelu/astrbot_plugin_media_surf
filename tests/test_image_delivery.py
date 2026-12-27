@@ -65,13 +65,17 @@ def test_system_cache_with_redirected_temp(tmp_path, monkeypatch, has_local):
 def test_cache_roots_and_size_limits(tmp_path, monkeypatch):
     root = tmp_path / "AstrBot/data/temp"
     monkeypatch.setattr(captions, "get_astrbot_temp_path", lambda: str(root))
-    bridge = tmp_path / "WeChatBridge/data/tmp"
+    monkeypatch.delenv("WECHAT_BRIDGE_DATA_DIR", raising=False)
+    bridge_root = tmp_path / "ChatBridge"
+    bridge = bridge_root / "data/tmp"
+    bridge_root.mkdir(parents=True, exist_ok=True)
+    (bridge_root / "config.json").write_text('{"bot_wxid":"wxid_demo","owner_wxids":["wxid_owner"]}', encoding="utf-8")
     for cache in (root, bridge / "inbound_media", bridge / "emoticons", bridge / "outbound_media"):
         cache.mkdir(parents=True)
         path = cache / "photo.bmp"
         path.write_bytes(photo("BMP", 60))
         assert decoded(captions._caption_input(path.as_uri())).format == "JPEG"
-    invalid = tmp_path / "client/tmp/photo.bmp"
+    invalid = tmp_path / "OtherApp/tmp/photo.bmp"
     invalid.parent.mkdir(parents=True)
     invalid.write_bytes(photo("BMP", 60))
     assert not captions._caption_input(str(invalid))

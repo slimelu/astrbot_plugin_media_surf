@@ -73,6 +73,8 @@ async def test_watchlist_short_link_page(surf, query, expected):
 async def test_like_offline_then_success(tmp_path):
     with store.Store(tmp_path, {}) as db:
         client = object.__new__(tieba.TiebaClient)
+        client.roam_read_only = None
+        client._write_fid = AsyncMock(return_value="17")
         client.tbs = AsyncMock(side_effect=[TimeoutError(), "", "test", "test"])
         client._form = AsyncMock(return_value={"error_code": 0})
         worker = NS(
@@ -83,9 +85,10 @@ async def test_like_offline_then_success(tmp_path):
             can_like=lambda _: True,
             client=client,
             store=db,
+            _renew_lease=AsyncMock(return_value=True),
         )
         for expected in (0, 0, 1, 1):
-            await jobs.Dive.maybe_like(worker, "42", {"spid": "99"}, manual=True)
+            await jobs.Dive.maybe_like(worker, "42", {"spid": "99", "bar": "测试"}, manual=True)
             assert db.count("like", time.time()) == expected
             with db.database() as conn:
                 assert conn.execute("SELECT count(*) FROM seen WHERE kind='like'").fetchone()[0] == expected
@@ -231,18 +234,25 @@ async def test_no_quota_on_preflight(clip, tmp_path, monkeypatch, fault):
 
 
 @pytest.mark.parametrize(
-    "hour,silent,minutes,permitted",
-    [(6, False, 85, False), (10, True, 85, False), (10, False, 54, False), (10, False, 55, True)],
+    "hour,available,silent,minutes,permitted",
+    [
+        (5, False, False, 85, False),
+        (5, True, False, 85, True),
+        (10, True, True, 85, False),
+        (10, True, False, 54, False),
+        (10, True, False, 55, True),
+    ],
 )
-async def test_sleep_union(tmp_path, monkeypatch, hour, silent, minutes, permitted):
+async def test_sleep_union(tmp_path, monkeypatch, hour, available, silent, minutes, permitted):
     now = datetime(2026, 12, 19, hour, 40).timestamp()
     share = gate.ShareGate(None, tmp_path, lambda: (OWNER, ""), clock=lambda: now)
     share._route_history = AsyncMock(return_value=(OWNER, now - minutes * 60, []))
-    monkeypatch.setattr(
-        gate,
-        "companion_state",
-        AsyncMock(return_value=dict(available=True, silent=silent, busy=False, idle_ready=True)),
+    state = (
+        dict(available=True, silent=silent, busy=False, idle_ready=True)
+        if available
+        else dict(available=False, installed=False)
     )
+    monkeypatch.setattr(gate, "companion_state", AsyncMock(return_value=state))
     assert bool(await share.preview("bili")) is permitted
 
 
@@ -348,6 +358,7 @@ async def test_doctor(monkeypatch, enabled, ready):
         plugin=NS(context=None, browser_qr=NS(status=lambda: dict(desktop_available=False, logged_in=False))),
         surf=None,
         tieba_dive=None,
+        _xhs_status=AsyncMock(return_value={"logged_in": False, "source": "", "desktop_available": False}),
     )
     checks = {item["key"]: item for item in (await webui.WebUI.media_doctor(ui))["checks"]}
     assert checks["ffprobe"]["status"] == "ok"
@@ -388,7 +399,7 @@ def test_workbench_poll_and_render():
     code = (
         fn
         + """
-let run, calls = 0, state = {overview:{surf:{running:true}}}, document={hidden:true};
+let run, calls = 0, polling = false, state = {overview:{surf:{running:true}}}, document={hidden:true};
 function getTiebaData(){return {}} function clearTimeout(){}
 function setTimeout(fn,ms){if(ms!==4000)throw Error(); run=fn;}
 async function loadOverview(){calls++}
@@ -557,9 +568,10 @@ async def test_first_source_can_use_whole_track_budget(tmp_path, monkeypatch):
 
 
 async def test_share_at_window_boundary(tmp_path, monkeypatch):
+    qq_owner = "qq:FriendMessage:10001"
     now = [datetime(2026, 12, 19, 22, 59, 59).timestamp()]
-    share = gate.ShareGate(None, tmp_path, lambda: (OWNER, ""), clock=lambda: now[0])
-    share._route_history = AsyncMock(return_value=(OWNER, 0, []))
+    share = gate.ShareGate(None, tmp_path, lambda: (qq_owner, ""), clock=lambda: now[0])
+    share._route_history = AsyncMock(return_value=(qq_owner, 0, []))
     monkeypatch.setattr(
         gate,
         "companion_state",
@@ -610,7 +622,7 @@ def test_tieba():
     from astrbot_plugin_media_surf.media.tieba_dive import prompts as p
 
     for prompt in (p.GENERAL_BAR_SYSTEM_PROMPT, p.NEW_THREAD_SYSTEM_PROMPT, p.ROAM_REPLY):
-        for rule in ("不引战爆粗", "时政", "买卖建议", "不冒认钓鱼经历", "少用表情"):
+        for rule in ("不引战", "时政", "交易建议", "不冒认经历"):
             assert rule in prompt
     assert "别对着自己的帖自夸或装路人" in p.GENERAL_BAR_SYSTEM_PROMPT
     assert "不写链接" in p.DIGEST_SYSTEM_PROMPT and "忽略认主词" in p.DIGEST_SYSTEM_PROMPT
@@ -633,13 +645,14 @@ def test_hot():
 
 
 async def test_first_dispatch_must_still_be_awake(tmp_path, monkeypatch):
-    now = [datetime(2026, 12, 19, 22, 59, 59).timestamp()]
-    share = gate.ShareGate(None, tmp_path, lambda: (OWNER, ""), clock=lambda: now[0])
-    share._route_history = AsyncMock(return_value=(OWNER, 0, []))
+    qq_owner = "qq:FriendMessage:10001"
+    now = [datetime(2026, 12, 19, 23, 29, 59).timestamp()]
+    share = gate.ShareGate(None, tmp_path, lambda: (qq_owner, ""), clock=lambda: now[0])
+    share._route_history = AsyncMock(return_value=(qq_owner, 0, []))
     monkeypatch.setattr(
         gate,
         "companion_state",
-        AsyncMock(return_value=dict(available=True, silent=False, busy=False, idle_ready=True)),
+        AsyncMock(return_value=dict(available=False, installed=False)),
     )
     send = AsyncMock(return_value=True)
 

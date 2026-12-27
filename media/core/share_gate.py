@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from functools import lru_cache
 from astrbot.api import logger
+import json
 import math
 from pathlib import Path
 import re
@@ -27,9 +28,16 @@ COOLDOWN = 55 * 60  # 所有来源共用，首次发送至少间隔 55 分钟。
 _COOLDOWN_HINT = f"分享间隔至少 {COOLDOWN // 60} 分钟"
 ACTIVE_WINDOW = 6 * 3600
 TOPIC_WINDOW = 48 * 3600
+HOT_CHAT_WINDOW = 180  # 主人 3 分钟内正在热聊则延后主动分享。
+MOOD_LOOKBACK = 2 * 3600
+_SERIOUS_MOOD_RE = re.compile(
+    r"难过|伤心|崩溃|难受|委屈|好累|累死了|压力好?大|焦虑|失眠|烦死了|好烦|抑郁|绝望|哭了|想哭|"
+    r"心累|撑不住|受不了|太痛了|痛苦|去世|生病|住院|发烧|急诊|手术|分手|吵架|出事|被裁|失业|裁员|"
+    r"挂科|考砸|车祸|葬礼|丧事|说正事|认真聊聊|出大事了|心情很差|心情不好|不太开心|很沮丧|很低落"
+)
 _SOURCE_SQL = "CASE WHEN operation_key GLOB 'share:douyin:*' THEN 'douyin' ELSE source END"
-SOURCE_LIMITS = {"bili": 3, "douyin": 2, "hot": 2, "tieba": 1, "xhs": 1}
-_SOURCE_LABELS = {"bili": "B站", "douyin": "抖音", "hot": "热点", "tieba": "贴吧", "xhs": "小红书"}
+SOURCE_LIMITS = {"bili": 3, "douyin": 2, "hot": 2, "tieba": 1, "xhs": 1, "novel": 1}
+_SOURCE_LABELS = {"bili": "B站", "douyin": "抖音", "hot": "热点", "tieba": "贴吧", "xhs": "小红书", "novel": "小说"}
 _TRACKING = {"spm", "spm_id_from", "from", "source", "share_source", "share_medium",
              "share_session_id", "share_tag", "vd_source", "fbclid", "gclid"}
 _ZHIHU_QUESTION = re.compile(r"^/question/(\d+)(?:/answer/\d+)?/?$")
@@ -130,13 +138,82 @@ def _legacy_shares(directory, now):
             yield key, day, source, title, link, summary, sent_at
 
 
-def _companion_history(routes, targets, now):
+def _parse_ts(value):
+    if value is None or isinstance(value, bool):
+        return 0.0
+    if isinstance(value, datetime):
+        ts = value.timestamp()
+        return ts if math.isfinite(ts) and ts > 0 else 0.0
+    if type(value) in (int, float):
+        ts = float(value)
+        return ts if math.isfinite(ts) and ts > 0 else 0.0
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return 0.0
+        try:
+            ts = float(raw)
+            return ts if math.isfinite(ts) and ts > 0 else 0.0
+        except ValueError:
+            pass
+        try:
+            ts = _epoch(raw)
+            return ts if math.isfinite(ts) and ts > 0 else 0.0
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _extract_msg_text(raw):
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return raw.strip()[:200]
+        raw = parsed
+    if isinstance(raw, str):
+        return raw.strip()[:200]
+    if isinstance(raw, list):
+        texts = []
+        for part in raw:
+            if isinstance(part, str) and part.strip():
+                texts.append(part.strip())
+            elif isinstance(part, dict):
+                data = part.get("data") if isinstance(part.get("data"), dict) else part
+                txt = data.get("text") if isinstance(data, dict) else None
+                if not isinstance(txt, str) or not txt.strip():
+                    txt = part.get("content") if isinstance(part.get("content"), str) else None
+                if isinstance(txt, str) and txt.strip():
+                    texts.append(txt.strip())
+        if texts:
+            return " ".join(texts)[:200]
+        return ""
+    if isinstance(raw, dict):
+        for key in ("text", "content", "message_str", "body"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:200]
+            if isinstance(val, list):
+                nested = _extract_msg_text(val)
+                if nested:
+                    return nested
+        parts = raw.get("message") or raw.get("chain") or raw.get("parts")
+        if isinstance(parts, list):
+            return _extract_msg_text(parts)
+    return ""
+
+
+def _companion_history(routes, targets, now, *, out_messages=None, out_status=None):
     """Read only the verified private routes from the active runtime DB."""
     paths = defaultdict(dict)
     for umo, (path, key) in routes.items():
         paths[Path(path)][umo] = key
     incoming, topics, last_sent = {}, [], 0.0
     end, cutoff = _stamp(now), _stamp(now - TOPIC_WINDOW)
+    mood_since = _stamp(now - MOOD_LOOKBACK)
+    observed_msgs = []
+    msg_query_ran = False
+    msg_query_error = False
     for path, resolved in paths.items():
         with readonly(path) as db:
             db.execute("PRAGMA query_only=ON")
@@ -173,6 +250,32 @@ def _companion_history(routes, targets, now):
                     ) WHERE at <= ? AND at >= ?
                     """, (*keys, *keys, end, *keys, end, _stamp(now - ACTIVE_WINDOW))).fetchone()
                 incoming[umo] = max(incoming.get(umo, 0), _epoch(row[0]))
+                if out_messages is not None:
+                    try:
+                        msg_rows = db.execute(f"""
+                            SELECT at, payload FROM (
+                                SELECT json_extract(i.event_json, '$.received_at') AS at, i.event_json AS payload
+                                FROM conversation_inputs i JOIN conversation_batches b USING (batch_id)
+                                WHERE b.origin_key IN ({slots}) AND i.withdrawn = 0 AND json_valid(i.event_json)
+                                UNION ALL
+                                SELECT n.observed_at AS at, s.payload_json AS payload
+                                FROM conversation_native_observations n
+                                JOIN sources s ON s.source_id = json_extract(n.source_json, '$.source_id')
+                                    AND s.lineage_id = json_extract(n.source_json, '$.version.lineage_id')
+                                    AND s.source_revision = json_extract(n.source_json, '$.version.revision')
+                                    AND s.content_hash = n.content_hash
+                                WHERE n.context_key IN ({slots}) AND n.kind = 'input'
+                                    AND n.delivery_state = 'input_observed' AND n.effective_at <= ?
+                                    AND s.owner = 'conversation.native_input' AND s.state = 'active'
+                            ) WHERE at <= ? AND at >= ? ORDER BY at DESC LIMIT 2
+                        """, (*keys, *keys, end, end, mood_since)).fetchall()
+                        msg_query_ran = True
+                        for at_raw, payload in msg_rows:
+                            text = _extract_msg_text(payload)
+                            if text:
+                                observed_msgs.append((_epoch(at_raw), text))
+                    except sqlite3.Error:
+                        msg_query_error = True
             if not origins:
                 continue
             keys = tuple(sorted(origins))
@@ -194,6 +297,11 @@ def _companion_history(routes, targets, now):
                   AND json_valid(c.record_json) AND json_type(c.record_json, '$.news_provenance') = 'object'
                 ORDER BY d.delivered_at DESC
                 """, (*keys, end, cutoff)))
+    if out_messages is not None and observed_msgs:
+        observed_msgs.sort(key=lambda pair: pair[0], reverse=True)
+        out_messages.extend(observed_msgs[:2])
+    if isinstance(out_status, dict):
+        out_status["companion_ok"] = bool(msg_query_ran and not msg_query_error)
     return incoming, last_sent, topics
 
 
@@ -228,6 +336,7 @@ class ShareGate:
         self.daily_limit = max(0, limit) if type(limit) is int else 4
         self._companion_at = 0.0
         self._companion_quiet = None
+        self.surf_journal = None
         self._audit_path = self.path.with_name("share_decisions.json")
         self._deferred_bili = None
         self._decisions = deque(maxlen=50)
@@ -241,7 +350,8 @@ class ShareGate:
     def _audit(self, source, identity, title, score, code, reason, url=""):
         # A successful preview is provisional. Only the text receipt represents a sent share.
         if source == 'bili':
-            temporary = {'quiet_hours', 'silent', 'conversation_busy', 'busy', 'not_idle', 'cooldown'}
+            temporary = {'quiet_hours', 'silent', 'conversation_busy', 'busy', 'not_idle',
+                         'cooldown', 'hot_chat', 'serious_mood'}
             self._deferred_bili = identity if code in temporary else None
         identity = _public_label(str(identity or ""), 96)
         if "Message:" in identity or "@" in identity:
@@ -392,7 +502,7 @@ class ShareGate:
             return db.execute("SELECT 1 FROM hot_scan_windows WHERE day = ? AND window = ?",
                               (day, window)).fetchone() is not None
 
-    async def _route_history(self, qq, wechat, now, *, resolved=None):
+    async def _route_history(self, qq, wechat, now, *, resolved=None, atmosphere=None):
         # Cache verified route addresses only. Incoming messages and deliveries change during generation.
         routes = {} if resolved is None else resolved
         targets = {umo: target for umo in (qq, wechat) if (target := private_target(umo))}
@@ -408,15 +518,96 @@ class ShareGate:
                         routes[umo] = (session.runtime.database_path, context.key)
             except Exception as error:
                 logger.debug("Share route unavailable (%s)", type(error).__name__)
-        target = share_target(qq, wechat, self.route_mode)
         if not routes:
+            if isinstance(atmosphere, dict):
+                atmosphere["companion_ok"] = False
+                atmosphere["incoming"] = {}
+            target = share_target(qq, wechat, self.route_mode, context=self.context)
             return target, 0.0, []
+        messages = [] if isinstance(atmosphere, dict) else None
+        status = {} if isinstance(atmosphere, dict) else None
         try:
-            _, recent_at, topics = await finish_thread(_companion_history, routes, targets, now)
+            incoming, recent_at, topics = await finish_thread(
+                _companion_history, routes, targets, now, out_messages=messages, out_status=status,
+            )
         except (OSError, ValueError, sqlite3.Error) as error:
             logger.warning("Share companion history unavailable (%s)", type(error).__name__)
+            if isinstance(atmosphere, dict):
+                atmosphere["companion_ok"] = False
+                atmosphere["incoming"] = {}
+            target = share_target(qq, wechat, self.route_mode, context=self.context)
             return target, 0.0, []
+        verified_incoming = {umo: ts for umo, ts in incoming.items() if umo in routes and ts > 0}
+        target = share_target(
+            qq, wechat, self.route_mode, recent_activity=verified_incoming, context=self.context,
+        )
+        if isinstance(atmosphere, dict):
+            atmosphere["companion_ok"] = bool(status.get("companion_ok"))
+            atmosphere["incoming_at"] = max(incoming.values(), default=0.0)
+            atmosphere["incoming"] = verified_incoming
+            atmosphere["messages"] = messages or []
         return target, recent_at, topics
+
+    async def _fallback_recent_chat(self, target, now, limit=2):
+        """Read-only fallback to AstrBot conversation_manager when companion DB is unavailable."""
+        manager = getattr(self.context, "conversation_manager", None)
+        if manager is None or not target:
+            return [], 0.0
+        try:
+            async with asyncio.timeout(1.5):
+                cid = await manager.get_curr_conversation_id(target)
+                if not cid:
+                    return [], 0.0
+                conv = await manager.get_conversation(target, cid)
+            if conv is None:
+                return [], 0.0
+            history = getattr(conv, "history", None)
+            if isinstance(history, str):
+                history = json.loads(history or "[]")
+            if not isinstance(history, list):
+                return [], 0.0
+            conv_ts = _parse_ts(getattr(conv, "updated_at", 0))
+            conv_recent = conv_ts > 0 and (now - MOOD_LOOKBACK) <= conv_ts <= now
+            latest_ts = 0.0
+            texts = []
+            for entry in reversed(history):
+                if not isinstance(entry, dict) or entry.get("role") != "user":
+                    continue
+                msg_ts = _parse_ts(entry.get("ts") or entry.get("timestamp"))
+                if msg_ts > 0:
+                    if msg_ts > now or now - msg_ts > MOOD_LOOKBACK:
+                        continue
+                    latest_ts = max(latest_ts, msg_ts)
+                else:
+                    if not conv_recent:
+                        if not texts:
+                            return [], 0.0
+                        break
+                text = _extract_msg_text(entry.get("content"))
+                if text:
+                    texts.append(text)
+                    if len(texts) >= limit:
+                        break
+            return texts, latest_ts
+        except Exception:
+            return [], 0.0
+
+    async def _check_atmosphere(self, target, now, atmosphere):
+        """Soft atmosphere check: defer during hot chat (<3min) or negative/serious private mood."""
+        incoming_at = float(atmosphere.get("incoming_at") or 0.0) if isinstance(atmosphere, dict) else 0.0
+        if incoming_at > 0 and 0 <= now - incoming_at < HOT_CHAT_WINDOW:
+            return "hot_chat", "主人 3 分钟内正在热聊，延后主动推送"
+        raw_msgs = atmosphere.get("messages") if isinstance(atmosphere, dict) else None
+        recent_texts = [text for _, text in (raw_msgs or ()) if isinstance(text, str) and text][:2]
+        companion_ok = bool(atmosphere.get("companion_ok")) if isinstance(atmosphere, dict) else False
+        if not recent_texts and not companion_ok:
+            fb_texts, fb_ts = await self._fallback_recent_chat(target, now, limit=2)
+            if fb_ts > 0 and 0 <= now - fb_ts < HOT_CHAT_WINDOW:
+                return "hot_chat", "主人 3 分钟内正在热聊，延后主动推送"
+            recent_texts = fb_texts
+        if any(_SERIOUS_MOOD_RE.search(text) for text in recent_texts[:2]):
+            return "serious_mood", "主人刚在倾诉负能量或严肃话题，延后主动推送"
+        return None
 
     async def _eligible(self, source, limit=None, operation_key=None, title="", url="", *,
                         score=None, min_score=None, item_id=None, resolved=None):
@@ -465,7 +656,8 @@ class ShareGate:
     async def _check_route(self, title, url, reject, previous, resolved):
         now = self.clock()
         qq, wechat = self.owners()
-        target, recent_at, topics = await self._route_history(qq, wechat, now, resolved=resolved)
+        atmosphere = {}
+        target, recent_at, topics = await self._route_history(qq, wechat, now, resolved=resolved, atmosphere=atmosphere)
         self._companion_at = recent_at
         if not private_target(target):
             return reject("no_channel", "无可用发送渠道")
@@ -520,7 +712,9 @@ class ShareGate:
             return reject("route_changed", "接收渠道已变更，取消本次分享")
         if not companion_ready and in_window(datetime.fromtimestamp(self.clock()), self.sleep_start, self.sleep_end):
             return reject("quiet_hours", "处于夜间免打扰时段")
-        return target, topics, companion_ready
+        if mood_defer := await self._check_atmosphere(target, now, atmosphere):
+            return reject(*mood_defer)
+        return target, topics, companion_ready, dict(atmosphere.get("incoming") or {})
 
     async def preview(self, source, *, limit=None, operation_key=None, title="", url="",
                       score=None, min_score=None, item_id=None):
@@ -541,7 +735,8 @@ class ShareGate:
             return None
 
     async def send(self, source, title, url, summary, text, base_key, *, limit=None, can_dispatch=None, card=None,
-                   score=None, min_score=None, item_id=None, expected_target=None):
+                   score=None, min_score=None, item_id=None, expected_target=None, receipt=None,
+                   journal_title="", book_id="", chapter_idx=None):
         def audit(code, reason):
             self._audit(source, item_id or base_key, title, score, code, reason, url)
 
@@ -550,6 +745,8 @@ class ShareGate:
             return False
         async with self.lock:
             confirmed = False
+            confirmed_at = 0.0
+            journal_updated = False
             failure = ("not_confirmed", "未收到发送确认，已跳过重试")
             try:
                 preview, self._preview = self._preview, None
@@ -564,7 +761,7 @@ class ShareGate:
                                                     score=score, min_score=min_score, item_id=item_id)
                 if not eligible:
                     return False
-                target, _, companion_ready = eligible
+                target, _, companion_ready, recent_activity = eligible
                 if expected_target is not None and target != expected_target:
                     audit("route_changed", "接收渠道已变更，取消本次分享")
                     return False
@@ -575,7 +772,11 @@ class ShareGate:
 
                 def before_dispatch():
                     nonlocal reserved, failure
-                    if (not self.daily_limit or target != share_target(*self.owners(), self.route_mode)
+                    expected = share_target(
+                        *self.owners(), self.route_mode,
+                        recent_activity=recent_activity, context=self.context,
+                    )
+                    if (not self.daily_limit or target != expected
                             or (can_dispatch is not None and not can_dispatch())):
                         failure = ("revoked", "发送条件已变更，取消本次分享")
                         return False
@@ -614,7 +815,7 @@ class ShareGate:
                     return reserved
 
                 def mark_sent():
-                    nonlocal confirmed
+                    nonlocal confirmed, confirmed_at
                     sent_at = self.clock()
                     sent_day = datetime.fromtimestamp(sent_at).date().isoformat()
                     self._preview = None
@@ -624,6 +825,7 @@ class ShareGate:
                     except (OSError, sqlite3.Error) as error:
                         logger.warning("Confirmed share ledger update deferred (%s)", type(error).__name__)
                     confirmed = True
+                    confirmed_at = sent_at
                     audit("sent", "已确认发送分享正文")
 
                 qq, wechat = self.owners()
@@ -631,7 +833,7 @@ class ShareGate:
                     result = await send_share_two_part(
                         self.context, target, text, url, base_key, mark_sent, still_owner=before_dispatch,
                         card=card if self.qq_video_card and target == qq and target != wechat else None,
-                        summary=summary,
+                        summary=summary, receipt=receipt,
                     )
                 except ShareRejected:
                     if reserved and not confirmed:
@@ -639,10 +841,49 @@ class ShareGate:
                             db.execute("DELETE FROM surf_shares WHERE operation_key=? AND sent_at IS NULL", (base_key,))
                         audit("rejected", "正文发送被明确拒绝，已释放本次占位")
                     return False
+                if confirmed and (journal := getattr(self, "surf_journal", None)) is not None:
+                    try:
+                        journal_kwargs = {
+                            "takeaway": summary,
+                            "score": score,
+                            "delivered_at": confirmed_at,
+                        }
+                        if book_id:
+                            journal_kwargs["book_id"] = book_id
+                        if chapter_idx is not None:
+                            journal_kwargs["chapter_idx"] = chapter_idx
+                        await asyncio.to_thread(
+                            journal.mark_shared,
+                            source,
+                            journal_title or title,
+                            **journal_kwargs,
+                        )
+                        journal_updated = True
+                    except Exception as error:
+                        logger.debug("Surf journal share update skipped (%s)", type(error).__name__)
                 if not confirmed:
                     audit(*failure)
                 return result
             except asyncio.CancelledError:
+                if confirmed and not journal_updated and (journal := getattr(self, "surf_journal", None)) is not None:
+                    try:
+                        journal_kwargs = {
+                            "takeaway": summary,
+                            "score": score,
+                            "delivered_at": confirmed_at,
+                        }
+                        if book_id:
+                            journal_kwargs["book_id"] = book_id
+                        if chapter_idx is not None:
+                            journal_kwargs["chapter_idx"] = chapter_idx
+                        await finish_thread(
+                            journal.mark_shared,
+                            source,
+                            journal_title or title,
+                            **journal_kwargs,
+                        )
+                    except Exception as error:
+                        logger.debug("Surf journal share update skipped (%s)", type(error).__name__)
                 if not confirmed:
                     audit("cancelled", "分享任务已取消，未确认发送")
                 raise

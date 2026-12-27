@@ -101,4 +101,4 @@ if __name__ == "__main__":
     plugin_dirs.value = []
     output = json.dumps(extract(*sys.argv[2:]), ensure_ascii=True)
     if len(output) <= 2*MIB:
-        sys.stdout.write(output + "\n")
+        print(output)

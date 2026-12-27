@@ -20,7 +20,8 @@ NATIVE_TOOL_TIMEOUT = 2100  # 240s preparation + 1800s native inspection + 60s c
 _VIDEO_EVIDENCE_LIMIT = 6000
 OWNER_DOCUMENT_TOOL = "media_surf_read_owner_document"
 OWNER_DOCUMENT_TOOLS = frozenset(
-    prefix + OWNER_DOCUMENT_TOOL
+    prefix + name
+    for name in (OWNER_DOCUMENT_TOOL, "dsh_read_owner_document")
     for prefix in ("", "mcp__markitdown-mcp__")
 )
 

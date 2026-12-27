@@ -12,6 +12,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
 from ..access.control import is_allowed
+from ..core import focus_lease
 from ..core.config import PluginConfig, platform_enabled
 from ..core.tasks import cancel_tasks, finish_thread
 from ..core.owner import is_owner_private, tieba_owner_sessions
@@ -161,8 +162,32 @@ class TiebaDive:
             try:
                 dive = self.dive
                 await dive.ensure_daily_plan(time.time())
-                if not self.round_running(dive) and await dive.claim_due_round(time.time()):
-                    await dive.run_round(read_bars=True, sign=True, poll_notices=False)
+                now = time.time()
+                if not self.round_running(dive):
+                    due_check = getattr(dive, "has_due_round", None)
+                    should_try = await due_check(now) if callable(due_check) else True
+                    if should_try:
+                        lease_token = await focus_lease.try_acquire("tieba_dive", "逛贴吧", ttl=360.0)
+                        if lease_token is not None:
+                            claimed = False
+                            stats = None
+                            try:
+                                claimed = await dive.claim_due_round(time.time())
+                                if claimed:
+                                    if await focus_lease.renew(lease_token, ttl=360.0):
+                                        stats = await dive.run_round(
+                                            read_bars=True, sign=True, poll_notices=False, _lease_token=lease_token,
+                                        )
+                                    else:
+                                        logger.info('Tieba Dive 专注租约已失租，跳过本轮巡游')
+                            finally:
+                                did_work = bool(
+                                    claimed and isinstance(stats, dict)
+                                    and (stats.get("threads_read", 0) > 0
+                                         or stats.get("signed", 0) > 0
+                                         or stats.get("replied", 0) > 0)
+                                )
+                                await focus_lease.release(lease_token, skip_rest=not did_work)
             except Exception:
                 logger.warning('Tieba Dive 巡游异常')
             await asyncio.sleep(60 - time.time() % 60)
@@ -176,12 +201,25 @@ class TiebaDive:
                 minute = int(now // 60)
                 interval = max(1, self.webui.setting('NOTICE_POLL_MINUTES'))
                 if await dive.is_awake(now) and (last_poll is None or minute - last_poll >= interval):
-                    last_poll = minute
-                    if self.round_running(dive):
+                    lease_info = focus_lease.peek()
+                    if lease_info["busy"] and lease_info["owner"] != "tieba_dive":
+                        logger.debug('Tieba Dive 通知轮询礼让专注任务 (%s)', lease_info["owner"])
+                    elif self.round_running(dive):
+                        last_poll = minute
                         if dive.auth_status == 'ok':
                             await dive.due_notices(resolve=False)
                     else:
-                        await dive.run_round()
+                        lease_token = await focus_lease.try_acquire(
+                            "tieba_dive", "回复贴吧通知", ttl=120.0, bypass_rest=True,
+                        )
+                        if lease_token is None:
+                            logger.debug('Tieba Dive 通知轮询未能抢占短租约，本轮礼让')
+                        else:
+                            last_poll = minute
+                            try:
+                                await dive.run_round(_lease_token=lease_token)
+                            finally:
+                                await focus_lease.release(lease_token, skip_rest=True)
             except Exception:
                 logger.warning('Tieba Dive 通知轮询异常')
             await asyncio.sleep(60 - time.time() % 60)

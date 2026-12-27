@@ -369,7 +369,7 @@ async def test_unrelated_directed_turn_does_not_consume(handler, monkeypatch, pl
 @pytest.mark.parametrize("sender,age,text", [
     ("1", 21, "这篇文章可信吗"), ("2", 60, "这个视频讲了什么"),
     ("2", 50, "讲啥"), ("1", 45, "第2张"), ("2", 59, "这张图是真的吗"),
-    ("1", 60, ""), ("1", 61, "这个视频讲了什么"),
+    ("1", 60, ""), ("1", 181, "这个视频讲了什么"),
 ])
 async def test_delayed_json_reference_after_interruption(handler, monkeypatch, sender, age, text):
     from astrbot.core.message.components import At, Json, Plain
@@ -382,7 +382,7 @@ async def test_delayed_json_reference_after_interruption(handler, monkeypatch, s
     follow = group_event([At(qq="bot"), Plain(text)], text, sender)
     handler.recent.advance(follow)
     result = await handler.recent.resolve(follow, SimpleNamespace(), cid="conversation", now=age)
-    assert result == (target if age <= 60 else None)
+    assert result == (target if age <= 180 else None)
     vote.assert_not_awaited()
 
 
@@ -596,10 +596,10 @@ async def test_cross_bare_at(handler, case, platform, json_card, age, text, hit)
     if case == "withdraw":
         recent.withdraw(card, {"group_id": "1", "message_id": "fixture"})
     recent.advance(follow)
-    expected = target if hit else None
+    expected = target if (hit or (case == "late" and json_card)) else None
     assert recent.take(follow, now=1 + age, peek=True) == expected
     assert await recent.resolve(follow, None, now=1 + age) == expected
-    if hit:
+    if expected is not None:
         assert recent.take(follow, now=1 + age) is None
 
 

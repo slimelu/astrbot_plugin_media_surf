@@ -527,7 +527,7 @@ def _card_text(value, limit):
 
 
 async def _qq_card(context, target, url, card, summary, still_owner):
-    """True consumes the URL bubble, including uncertain send outcomes."""
+    """False allows URL fallback. None stops retries without confirming delivery."""
     platform, peer = target
     if platform.lower() == "wechat" or not re.fullmatch(r"[1-9][0-9]*", peer):
         return False
@@ -568,23 +568,47 @@ async def _qq_card(context, target, url, card, summary, still_owner):
             raise ActionFailed(result if isinstance(result, dict) else {"status": "failed"})
         return result
 
+    def _qq_card_rejected(error):
+        if isinstance(error, ApiNotAvailable):
+            return True
+        if not isinstance(error, ActionFailed) or not isinstance(error.result, dict):
+            return False
+        result = error.result
+        if result.get("status") != "failed" or result.get("data") not in (None, {}):
+            return False
+        if re.search(
+            r"超时|网络|未知|断开|断连|time[ _-]?out|timed out|unknown|no delivery result|"
+            r"disconnect|connection|no response|failed to decode|econnreset|etimedout|network|socket|reset|eof",
+            str(result), re.I,
+        ):
+            return False
+        if result.get("retcode") in (1400, 1404, "1400", "1404"):
+            return True
+        allowed = {
+            "invalid parameter", "missing parameter", "not configured", "参数错误", "缺少参数", "未配置",
+            "unsupported", "unsupported action", "api not found", "action not found", "not supported",
+            "不支持", "接口不存在", "参数无效", "格式错误", "invalid json", "invalid ark", "ark rejected",
+            "json message not supported", "unsupported segment", "unsupported message type",
+        }
+        reasons = [result.get(k) for k in ("message", "wording", "reason", "error") if result.get(k)]
+        return bool(reasons) and all(isinstance(v, str) and v.strip().lower() in allowed for v in reasons)
+
     async def deliver(name, **kwargs):
         if still_owner is not None and not still_owner():
-            return True
+            return None
         try:
             # aiocqhttp unwraps successful responses, including null data.
             await action(name, user_id=int(peer), **kwargs)
             return True
         except Exception as error:
-            uncertain = not isinstance(error, (ActionFailed, ApiNotAvailable)) or re.search(
-                r"timeout|timed out|超时|no delivery result|disconnect|connection closed|connection lost", str(error), re.I)
-            logger.warning("QQ %s %s (%s)", name, "unknown; no retry" if uncertain else "failed",
+            rejected = _qq_card_rejected(error)
+            logger.warning("QQ %s %s (%s)", name, "rejected; fallback allowed" if rejected else "unknown; no retry",
                            type(error).__name__)
-            return bool(uncertain)
+            return False if rejected else None
 
     if kind == "bili":
         if still_owner is not None and not still_owner():
-            return True
+            return None
         try:
             signed = await action("get_mini_app_ark", type="bili", title=title, desc=desc,
                                   picUrl=pic, jumpUrl=url)
@@ -597,8 +621,9 @@ async def _qq_card(context, target, url, card, summary, still_owner):
         except Exception as error:
             logger.warning("QQ mini signing failed (%s)", type(error).__name__)
         else:
-            if await deliver("send_private_msg", message=[{"type": "json", "data": {"data": payload}}]):
-                return True
+            result = await deliver("send_private_msg", message=[{"type": "json", "data": {"data": payload}}])
+            if result is not False:
+                return result
     return await deliver("send_tuwen_ark", title=title, desc=desc, preview_url=pic, jump_url=url)
 
 
@@ -631,21 +656,48 @@ def _rejected(error):
     return bool(reasons) and all(isinstance(v, str) and v.strip().lower() in allowed for v in reasons)
 
 
-def share_target(qq, wechat, mode):
+def share_target(qq, wechat, mode, *, recent_activity=None, context=None):
+    qq_ok = qq if is_qq_private_umo(qq, context=context) else ""
+    wechat_ok = wechat if private_target(wechat) else ""
     if mode == "wechat_only":
-        return wechat
-    target = private_target(qq)
-    # The local QQ adapter is named default. Both bridges speak OneBot.
-    if target and target[0].lower() in {"default", "qq", "aiocqhttp"} and re.fullmatch(r"[1-9][0-9]*", target[1]):
-        return qq
-    return ""
+        return wechat_ok
+    if mode == "active_recent":
+        candidates = [umo for umo in (qq_ok, wechat_ok) if umo]
+        if not candidates:
+            return ""
+        if isinstance(recent_activity, dict) and recent_activity:
+            best = ""
+            best_ts = 0.0
+            for umo in candidates:
+                raw = recent_activity.get(umo)
+                try:
+                    ts = float(raw) if raw is not None and not isinstance(raw, bool) else 0.0
+                except (TypeError, ValueError):
+                    ts = 0.0
+                if ts > best_ts:
+                    best_ts = ts
+                    best = umo
+            if best:
+                return best
+        return qq_ok or wechat_ok
+    return qq_ok
 
 
-async def send_share_two_part(context, umo, text, url, base_key, on_text_sent, *, still_owner=None, card=None, summary=""):
+SHARE_SEND_TIMEOUT = 45.0
+
+
+async def send_share_two_part(context, umo, text, url, base_key, on_text_sent, *, still_owner=None, card=None, summary="",
+                              receipt=None):
     """Send at most two bubbles; a confirmed first bubble counts as one share."""
+    if receipt is not None:
+        receipt.update(text="", url_sent=False)
     text = _SHARE_LINK.sub("", text).strip().strip(" \t\r\n:：").strip()
     if not (target := private_target(umo)) or not text or text.upper() == "SKIP":
         return False
+    if target[0].lower() == "wechat" and len(text) > 220:
+        head = text[:220]
+        end = max(head.rfind(ch) for ch in "。！？；，…\n")
+        text = head[:end + 1].rstrip() if end >= 0 else head.rstrip()
     url = url.strip()
     try:
         parts = urlsplit(url)
@@ -666,15 +718,19 @@ async def send_share_two_part(context, umo, text, url, base_key, on_text_sent, *
         for suffix, body in (("text", text), ("url", url)):
             if not body:
                 break
-            if suffix == "url" and card and await _qq_card(context, target, url, card, summary, still_owner):
-                return True
+            if suffix == "url" and card:
+                result = await _qq_card(context, target, url, card, summary, still_owner)
+                if result is not False:
+                    if receipt is not None:
+                        receipt["url_sent"] = result is True
+                    return True
             key = f"{base_key}:{suffix}"
             sent = False
             if native:
                 if still_owner is not None and not still_owner():
                     return suffix == "url"
                 try:
-                    async with asyncio.timeout(12):
+                    async with asyncio.timeout(SHARE_SEND_TIMEOUT):
                         sent = await resolve(native_send(umo, body, user_id=target[1], operation_key=key))
                 except asyncio.CancelledError:
                     if suffix == "text" and _reality_confirmed(receipt_scope, key):
@@ -697,7 +753,7 @@ async def send_share_two_part(context, umo, text, url, base_key, on_text_sent, *
                 if still_owner is not None and not still_owner():
                     return suffix == "url"
                 try:
-                    async with asyncio.timeout(12):
+                    async with asyncio.timeout(SHARE_SEND_TIMEOUT):
                         sent = await context.send_message(umo, MessageChain().message(body))
                 except Exception as error:
                     if suffix == "text" and _rejected(error):
@@ -707,6 +763,11 @@ async def send_share_two_part(context, umo, text, url, base_key, on_text_sent, *
                     history.append(body)
             if sent is not True:
                 return suffix == "url"
+            if receipt is not None:
+                if suffix == "text":
+                    receipt["text"] = body
+                else:
+                    receipt["url_sent"] = True
             if suffix == "text":
                 on_text_sent()
                 if url:
@@ -730,7 +791,8 @@ async def archive_highlights(context, *legacy_sources):
     try:
         bridge = await _memory_companion(context)
         if callable(archive := getattr(bridge, "archive_expired_surfing_highlights", None)):
-            for source in (SOURCE_PLUGIN, *legacy_sources):
+            # Historical cards keep the source persisted before the local rename.
+            for source in (SOURCE_PLUGIN, "astrbot_plugin_dsh_media", *legacy_sources):
                 await resolve(archive(source))
             return True
     except Exception as error:
@@ -738,14 +800,33 @@ async def archive_highlights(context, *legacy_sources):
     return False
 
 
-async def record_highlight(context, **record):
+async def record_highlight(context, *, source=None, session_id=None, **record):
     try:
         bridge = await _memory_companion(context)
         if callable(write := getattr(bridge, "record_surfing_highlight", None)):
-            return bool(await resolve(write(source_plugin=SOURCE_PLUGIN, **record)))
+            resolved_session = session_id or source or ""
+            return bool(await resolve(write(
+                source_plugin="astrbot_plugin_dsh_media",
+                session_id=resolved_session,
+                **record,
+            )))
     except Exception as error:
         logger.warning("Surfing highlight write failed (%s)", type(error).__name__)
     return False
+
+
+async def archive_novel_highlights_ahead(context, *, book_title, max_chapter_idx, book_id=""):
+    try:
+        bridge = await _memory_companion(context)
+        if callable(archive := getattr(bridge, "archive_novel_highlights_ahead", None)):
+            return int(await resolve(archive(
+                book_title=book_title,
+                max_chapter_idx=max_chapter_idx,
+                book_id=book_id,
+            )) or 0)
+    except Exception as error:
+        logger.warning("Novel highlight spoiler archive failed (%s)", type(error).__name__)
+    return 0
 
 
 _FOOD_MEAL_SPECS = (
@@ -766,13 +847,27 @@ def _strip_surrogates(text):
     return "".join(c for c in text if not 0xD800 <= ord(c) <= 0xDFFF)
 
 
-def is_qq_private_umo(umo):
+_KNOWN_QQ_ADAPTER_IDS = frozenset({"default", "qq", "aiocqhttp"})
+
+
+def is_qq_private_umo(umo, *, context=None):
     target = private_target(umo)
-    return bool(
-        target
-        and target[0].lower() in {"default", "qq", "aiocqhttp"}
-        and re.fullmatch(r"[1-9][0-9]*", target[1])
-    )
+    if not target or not re.fullmatch(r"[1-9][0-9]*", target[1]):
+        return False
+    platform = target[0]
+    get_inst = getattr(context, "get_platform_inst", None) if context is not None else None
+    if callable(get_inst):
+        try:
+            adapter = get_inst(platform)
+            meta = adapter.meta() if adapter is not None and callable(getattr(adapter, "meta", None)) else None
+            meta_id = str(getattr(meta, "id", "") or "").strip()
+            meta_name = str(getattr(meta, "name", "") or "").strip().lower()
+        except Exception:
+            return False
+        if meta is None or meta_name != "aiocqhttp":
+            return False
+        return not meta_id or meta_id == platform
+    return platform.lower() in _KNOWN_QQ_ADAPTER_IDS
 
 
 def _ceil_to_5min(dt):
@@ -986,9 +1081,9 @@ def _resolve_role_tz_and_sleep(runtime, ctx, fallback_tz):
     return zone, tz_name, sleep_time, sleep_minutes
 
 
-def _verify_qq_private_role_context(ctx, umo, controller):
+def _verify_qq_private_role_context(ctx, umo, controller, *, context=None):
     route = private_target(umo)
-    if not route or not is_qq_private_umo(umo):
+    if not route or not is_qq_private_umo(umo, context=context):
         return None, "not_qq_owner"
     platform, user = route
     scope = getattr(ctx, "scope", None)
@@ -1195,7 +1290,7 @@ def _notify_calendar_changed_sync(controller, app, runtime, ctx, *, action, rece
 
 async def companion_apply_food_craving(context, umo, *, craving, title, bvid, now=None, can_commit=None):
     """Apply a Bilibili food craving to today's QQ private companion calendar via CalendarService."""
-    if not is_qq_private_umo(umo):
+    if not is_qq_private_umo(umo, context=context):
         return {"status": "skipped", "reason": "not_qq_owner"}
     clean_craving = _strip_surrogates(str(craving or "")).strip()
     if not clean_craving:
@@ -1213,7 +1308,7 @@ async def companion_apply_food_craving(context, umo, *, craving, title, bvid, no
         if calendar is None or not callable(getattr(calendar, "command", None)):
             return {"status": "unavailable", "reason": "calendar_unavailable"}
         controller = getattr(api, "controller", None)
-        role_id, role_reason = _verify_qq_private_role_context(ctx, umo, controller)
+        role_id, role_reason = _verify_qq_private_role_context(ctx, umo, controller, context=context)
         if not role_id:
             logger.warning("Companion food craving skipped (%s, bvid=%s)", role_reason, bvid)
             return {"status": "skipped", "reason": role_reason}

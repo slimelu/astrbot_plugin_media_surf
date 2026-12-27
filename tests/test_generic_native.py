@@ -15,7 +15,7 @@ from astrbot_plugin_media_surf.media.core.llm_usage import record_usage
 PAGE = "https://example.org/watch"
 CLIP = "https://example.org/clip.mp4"
 OWNER = "demo:FriendMessage:owner"
-CFG = PluginConfig(owner_qq_umo=OWNER, enable_native_video_api=True)
+CFG = PluginConfig(owner_qq_umo=OWNER, enable_native_video_api=True, native_video_model="test-vision-model")
 
 
 class Response:
@@ -269,6 +269,7 @@ async def test_owner_message_direct_and_cache(monkeypatch, tmp_path):
     cache = routes.VideoCache()
     service = NS(config=CFG, video_cache=cache, astrbot_context=NS())
     plugin = NS(_services=service, _inject_media=AsyncMock())
+    plugin._inject_native = MediaSurfPlugin._inject_native.__get__(plugin)
     src = tmp_path / "clip.mp4"
     src.write_bytes(b"movie")
     api = Mock(return_value="时间点证据")

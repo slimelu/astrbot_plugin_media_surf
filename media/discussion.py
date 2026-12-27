@@ -21,7 +21,6 @@ from .access.control import is_auto_read_allowed
 from .bilibili_evidence import BilibiliEvidence
 from .channels import ChannelsTarget
 from .core.logging import get_logger
-from .core.llm_usage import record_usage
 from .video_ack import start_tool, video_metadata
 from .discussion_cache import DiscussionCache, gallery_images, video_record, visible, _GALLERIES, _GALLERY_REFERERS, _TEXT_LIMIT
 from .media_io import find_ffmpeg, probe_local_video
@@ -31,7 +30,7 @@ from .parsing.message_router import (
 from .overseas_router import shares as overseas_shares
 from .core.config import LEGACY_SWITCHES as _SWITCHES  # noqa: F401 - v3 access checks import this alias
 from .core.config import platform_enabled as _platform_enabled
-from .core.llm_client import provider_id, resolve_providers
+from .core.llm_client import chat_with_fallback, resolve_providers
 from .recent_share import COMMENT_QUERY, IMAGE_FOLLOWUP, IMAGE_NUM, IMAGE_NUMBER, RecentShares, private_origin, xhs_directed
 from .xhs_comments import render as render_xhs
 from .timeline import window, timeline_query, normalize_segments, render_timeline, render_transcript
@@ -170,11 +169,12 @@ class VideoDiscussion(DiscussionCache):
 
     async def read_video(self, bvid: str, umo: str = "", *, scope: str = "", event=None,
                          detail: bool = False, strategy="always_visual", force_visual=False,
-                         frame_limit=None, max_duration=None, surf=False, storyboard_path=None, surf_worker=None) -> dict[str, Any]:
+                         frame_limit=None, max_duration=None, surf=False, storyboard_path=None,
+                         surf_worker=None, skip_judge: bool | tuple = False) -> dict[str, Any]:
         return await self.bilibili.read_video(
             bvid, umo, scope=scope, event=event, detail=detail, strategy=strategy,
             force_visual=force_visual, frame_limit=frame_limit, max_duration=max_duration, surf=surf,
-            storyboard_path=storyboard_path, surf_worker=surf_worker,
+            storyboard_path=storyboard_path, surf_worker=surf_worker, skip_judge=skip_judge,
         )
 
     async def still_current(self, event, scope, umo, records, allowed):
@@ -239,27 +239,34 @@ class VideoDiscussion(DiscussionCache):
         context = self.services.astrbot_context
         notes = ""
         config = getattr(self.services, "config", None)
-        providers = resolve_providers(context, getattr(config, "notes_provider_id", ""), umo=umo)
-        for provider in providers:
-            if not callable(getattr(context, "llm_generate", None)):
-                break
+        providers = resolve_providers(
+            context,
+            getattr(config, "notes_provider_id", ""),
+            getattr(config, "surf_watch_provider_id", ""),
+            umo=umo,
+        )
+        budget = 100
+        if deadline is not None:
+            budget = min(budget, deadline - time.monotonic())
+        if providers and budget >= 0.1:
             try:
-                key = provider_id(provider)
-                if not key:
-                    continue
-                budget = 100
-                if deadline is not None:
-                    budget = min(budget, deadline - time.monotonic())
-                    if budget < 0.1:
-                        break
-                result = await asyncio.wait_for(
-                    context.llm_generate(chat_provider_id=key, prompt=prompt), timeout=budget)
-                record_usage("MEDIA_ARTICLE_NOTES" if article else "MEDIA_VIDEO_NOTES", result, provider=provider)
-                notes = str(getattr(result, "completion_text", "") or "").strip()[:3495]
-                if notes:
-                    break
+                async with asyncio.timeout(budget):
+                    raw_notes = await chat_with_fallback(
+                        providers,
+                        prompt,
+                        purpose="MEDIA_ARTICLE_NOTES" if article else "MEDIA_VIDEO_NOTES",
+                        timeout=budget,
+                        total_timeout=budget,
+                        service_tier="default",
+                        reasoning_effort="low",
+                        codex_lane="surf",
+                        raw_codex=True,
+                        fallback_on_error=True,
+                        usage_dir=getattr(self.services, "data_dir", None),
+                    )
+                notes = str(raw_notes or "").strip()[:3495]
             except Exception:
-                continue
+                notes = ""
         if notes:
             record["viewing_notes"] = ("阅读笔记\n" if article else "观影笔记\n") + notes
         else:
@@ -362,7 +369,7 @@ class VideoDiscussion(DiscussionCache):
                         if 0 < duration <= MAX_SPARSE_SECONDS:
                             return duration, sound and (not private or duration <= 300)
                     except domestic_http.Blocked:
-                        if record.get("douyin_owner_read"):
+                        if private and reader:
                             record["images"] = []
                             await reader.stop_once()
                         return None
@@ -380,14 +387,52 @@ class VideoDiscussion(DiscussionCache):
                 if not authorized():
                     return None
                 identity = "douyin_private:" + sha256(repr((umo, generation, record["url"])).encode()).hexdigest()
+            prev_native_ref = getattr(event, "_native_ref", "")
             result = await pipeline.describe(
-                None, event=event, umo=umo, surf=True, source_key=identity, load=load, remember=False,
-                allow_visual=visual, allow_audio=allow_audio, question=event.message_str if detail else "")
+                None, event=event, umo=umo, detail=detail, surf=False, source_key=identity, load=load,
+                remember=bool(identity), allow_visual=visual, allow_audio=allow_audio,
+                question=event.message_str if detail else "")
             if identity and not authorized():
+                ref_drop = str(result.get("ref") or "").strip() if isinstance(result, dict) else ""
+                event_ref = str(getattr(event, "_native_ref", "") or "").strip()
+                refs_to_drop = []
+                if ref_drop:
+                    refs_to_drop.append(ref_drop)
+                if event_ref and event_ref != prev_native_ref and event_ref not in refs_to_drop:
+                    refs_to_drop.append(event_ref)
+                cache = getattr(pipeline, "cache", None)
+                if refs_to_drop and cache is not None:
+                    delete_fn = getattr(cache, "delete", None)
+                    entries = getattr(cache, "entries", None)
+                    for drop_ref in refs_to_drop:
+                        if callable(delete_fn):
+                            try:
+                                await delete_fn(drop_ref)
+                            except OSError as exc:
+                                logger.warning("Revoked private video cache delete failed (%s)", type(exc).__name__)
+                                if isinstance(entries, dict):
+                                    entries.pop(drop_ref, None)
+                        elif isinstance(entries, dict):
+                            entries.pop(drop_ref, None)
+                if event_ref and (event_ref in refs_to_drop or event_ref != prev_native_ref):
+                    event._native_ref = ""
                 return None
             frames = result.get("text") or ""
-            if text := "\n".join(filter(None, (frames, result.get("transcript")))):
-                return {"text": text, "visual_text": frames}
+            transcript = result.get("transcript") or ""
+            ref = result.get("ref") or ""
+            if text := "\n".join(filter(None, (frames, transcript))):
+                if ref and f"重看引用 {ref}" not in text:
+                    text = f"{text}\n重看引用 {ref}"
+                out = {
+                    "text": text,
+                    "visual_text": frames,
+                    "transcript": transcript,
+                    "ref": ref,
+                    "route": result.get("route") or "",
+                }
+                if result.get("duration") is not None:
+                    out["duration"] = result.get("duration")
+                return out
             return None
         key = ("kuaishou:" if record["platform"] == "kuaishou" else "") + record["url"]
         result = await self.services.visual.read_local(
@@ -434,7 +479,7 @@ class VideoDiscussion(DiscussionCache):
             deadline = started + timeout
             async with asyncio.timeout(timeout):
                 reader = getattr(self.services, "douyin_surf", None)
-                if platform == "douyin" and reader and reader.enabled and is_owner_private(umo, self.services.config):
+                if platform == "douyin" and reader and reader.active and is_owner_private(umo, self.services.config):
                     record = await douyin.read(url, reader=reader)
                 else:
                     record = await _PUBLIC[platform].read(url)
@@ -462,7 +507,7 @@ class VideoDiscussion(DiscussionCache):
                 if observation:
                     record["video_observation"] = observation.get("text")
                     record["video_ref"] = observation.get("ref")
-                    record["duration"] = observation.get("duration")
+                    record["duration"] = observation.get("duration") or record.get("duration")
                     if observation.get("transcript") and record["duration"]:
                         from .video_routes import timed_segments
                         record["segments"] = timed_segments(observation["transcript"], record["duration"])

@@ -1,4 +1,4 @@
-"""Migrate an offline legacy media installation or the Bilibili + Tieba pair."""
+"""Migrate an offline dsh_media installation or the Bilibili + Tieba pair."""
 import argparse
 from collections import defaultdict
 from contextlib import closing
@@ -23,9 +23,7 @@ else:
     from media.bili_surf.store import COMPLETE, SurfStore, encoded
 
 
-LEGACY_NAMESPACE = "dsh"
-LEGACY_MEDIA = f"{LEGACY_NAMESPACE}_media"
-DSH_PLUGINS = (f"astrbot_plugin_{LEGACY_MEDIA}", LEGACY_MEDIA)
+DSH_PLUGINS = ("astrbot_plugin_dsh_media", "dsh_media")
 LEGACY_FILES = ("seen_videos.json", "video_memory.json", "watch_log.json", "taste_profile.json")
 LEGACY_PLUGIN = "astrbot_plugin_bili_scroll"
 TIEBA_PLUGIN = "astrbot_plugin_tieba_dive"
@@ -34,6 +32,14 @@ TIEBA_FILES = ("credentials.json", "device.json", "health.json", "usage_log.json
 TIEBA_RECEIPT = ".legacy-migration.json"
 BILI_MATERIALS = ("bangumi_memory.json",)
 MEDIA_PLUGIN = "astrbot_plugin_media_surf"
+MIGRATION_SENTINEL_VERSION = "3.6.0"
+MIGRATION_SENTINEL_FILE = ".full_migrate_sentinel.json"
+MIGRATION_SENTINEL_SCOPE = "full"
+_SENTINEL_FILES = frozenset({
+    MIGRATION_SENTINEL_FILE,
+    ".config_migrate_sentinel.json",
+    ".migrate_sentinel.json",
+})
 COOKIE_KEYS = {
     "SESSDATA": "SESSDATA", "bili_jct": "BILI_JCT", "DedeUserID": "DEDE_USER_ID",
     "refresh_token": "REFRESH_TOKEN", "DedeUserID__ckMd5": "DEDE_USER_ID_CKMD5", "sid": "SID",
@@ -66,6 +72,115 @@ class SourceChanged(RuntimeError):
 
 def read_json(raw):
     return json.loads(raw.decode("utf-8-sig"))
+
+
+def read_migration_sentinel(sentinel_path):
+    try:
+        data = json.loads(Path(sentinel_path).read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _file_stat_marker(path):
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        st = p.stat()
+        return {"path": str(p.resolve()), "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    except OSError:
+        return None
+
+
+def sentinel_matches(
+    sentinel_path,
+    config_path,
+    *,
+    version=MIGRATION_SENTINEL_VERSION,
+    scope=MIGRATION_SENTINEL_SCOPE,
+    destination=None,
+    mode=None,
+    source_paths_to_check=None,
+):
+    cfg = Path(config_path)
+    if not cfg.is_file():
+        return False
+    data = read_migration_sentinel(sentinel_path)
+    if not data or data.get("version") != version or data.get("scope") != scope:
+        return False
+    try:
+        st = cfg.stat()
+        resolved = str(cfg.resolve())
+    except OSError:
+        return False
+    if (
+        data.get("config_path") != resolved
+        or data.get("mtime_ns") != st.st_mtime_ns
+        or data.get("size") != st.st_size
+    ):
+        return False
+    if mode is not None and data.get("mode") != mode:
+        return False
+    if destination is not None:
+        dest = Path(destination)
+        if not dest.is_dir():
+            return False
+        markers = data.get("target_markers")
+        if isinstance(markers, list):
+            for rel in markers:
+                if not isinstance(rel, str) or not (dest / rel).is_file():
+                    return False
+        if data.get("expect_nonempty_dest", False):
+            try:
+                if not any(p.name not in _SENTINEL_FILES for p in dest.iterdir()):
+                    return False
+            except OSError:
+                return False
+    if source_paths_to_check is not None:
+        recorded = data.get("source_markers")
+        expected = [m for p in source_paths_to_check if (m := _file_stat_marker(p)) is not None]
+        if not isinstance(recorded, list) or not expected or recorded != expected:
+            return False
+    return True
+
+
+def write_migration_sentinel(
+    sentinel_path,
+    config_path,
+    *,
+    version=MIGRATION_SENTINEL_VERSION,
+    scope=MIGRATION_SENTINEL_SCOPE,
+    mode="",
+    source_paths_to_check=None,
+    target_markers=(),
+    expect_nonempty_dest=False,
+):
+    cfg = Path(config_path)
+    if not cfg.is_file():
+        return False
+    try:
+        st = cfg.stat()
+        body = {
+            "version": version,
+            "scope": scope,
+            "config_path": str(cfg.resolve()),
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+        }
+        if mode:
+            body["mode"] = mode
+        if source_paths_to_check is not None:
+            body["source_markers"] = [m for p in source_paths_to_check if (m := _file_stat_marker(p)) is not None]
+        if target_markers:
+            body["target_markers"] = list(target_markers)
+        if expect_nonempty_dest:
+            body["expect_nonempty_dest"] = True
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        replace_bytes(Path(sentinel_path), payload)
+        return True
+    except OSError:
+        return False
 
 
 def group_legacy_config(raw):
@@ -541,10 +656,12 @@ def _migrate_pair(host_data, destination, target_config, *, dry_run):
     return result
 
 
-def _tree(directory):
+def _tree(directory, *, ignore_sentinels=False):
     """Compare regular files without loading whole browser profiles into memory."""
     result = {}
     for path in directory.rglob("*"):
+        if ignore_sentinels and path.parent == directory and path.name in _SENTINEL_FILES:
+            continue
         if path.is_symlink() or path.resolve() != path:
             raise ValueError("linked migration entry")
         name = path.relative_to(directory)
@@ -566,13 +683,14 @@ def _migrate_dsh(source, config, destination, target_config):
     old = read_json(original)
     settings = group_legacy_config(old)
     result = {"source_unchanged": True, "source_files": sum(v is not None for v in before.values())}
-    if target_config.exists() or any(destination.iterdir()):
-        if target_config.is_file() and read_json(target_config.read_bytes()) == settings and _tree(destination) == before:
+    has_dest_data = any(p.name not in _SENTINEL_FILES for p in destination.iterdir())
+    if target_config.exists() or has_dest_data:
+        if target_config.is_file() and read_json(target_config.read_bytes()) == settings and _tree(destination, ignore_sentinels=True) == before:
             return {**result, "already_migrated": True}
         raise FileExistsError("media destination already contains different data")
     shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=True)
     replace_bytes(target_config, original if old == settings else encoded(settings).encode())
-    if _tree(destination) != before or read_json(target_config.read_bytes()) != settings:
+    if _tree(destination, ignore_sentinels=True) != before or read_json(target_config.read_bytes()) != settings:
         raise ValueError("media snapshot reconciliation failed")
     if _tree(source) != before or config.read_bytes() != original:
         raise SourceChanged("media source changed during migration")
@@ -604,6 +722,23 @@ def _staged(host_data, destination, target_config, *, dry_run, bili_only=False, 
         if len(dsh_dirs) > 1 or len(dsh_configs) > 1:
             raise ValueError("multiple legacy media sources")
 
+    sentinel_mode = "dsh" if dsh_dirs else "pair"
+    sentinel_sources = (
+        [dsh_configs[0]]
+        if dsh_dirs
+        else [host_data / "config" / f"{LEGACY_PLUGIN}_config.json", host_data / "config" / f"{TIEBA_PLUGIN}_config.json"]
+    )
+    sentinel_targets = () if dsh_dirs else ("bili_surf.sqlite3", f"tieba_dive/{TIEBA_DB}", f"tieba_dive/{TIEBA_RECEIPT}")
+
+    if not bili_only and not dry_run and sentinel_matches(
+        destination / MIGRATION_SENTINEL_FILE,
+        target_config,
+        destination=destination,
+        mode=sentinel_mode,
+        source_paths_to_check=sentinel_sources,
+    ):
+        return {"already_migrated": True, "sentinel_skipped": True}
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     target_config.parent.mkdir(parents=True, exist_ok=True)
     with (TemporaryDirectory(prefix=".migration-", dir=destination.parent) as work,
@@ -628,6 +763,15 @@ def _staged(host_data, destination, target_config, *, dry_run, bili_only=False, 
         else:
             result = _migrate_pair(host_data, pending, config, dry_run=dry_run)
         if result.get("already_migrated"):
+            if not bili_only and not dry_run:
+                write_migration_sentinel(
+                    destination / MIGRATION_SENTINEL_FILE,
+                    target_config,
+                    mode=sentinel_mode,
+                    source_paths_to_check=sentinel_sources,
+                    target_markers=sentinel_targets,
+                    expect_nonempty_dest=bool(result.get("source_files", 0) > 0) if dsh_dirs else True,
+                )
             return result
         if (previous != (_tree(destination) if destination.exists() else None)
                 or previous_config != (target_config.read_bytes() if target_config.exists() else None)):
@@ -649,6 +793,15 @@ def _staged(host_data, destination, target_config, *, dry_run, bili_only=False, 
             raise
         if previous is not None:
             os.replace(backup, Path(work) / "previous")
+        if not bili_only and not dry_run:
+            write_migration_sentinel(
+                destination / MIGRATION_SENTINEL_FILE,
+                target_config,
+                mode=sentinel_mode,
+                source_paths_to_check=sentinel_sources,
+                target_markers=sentinel_targets,
+                expect_nonempty_dest=bool(result.get("source_files", 0) > 0) if dsh_dirs else True,
+            )
         return result
 
 
@@ -670,9 +823,9 @@ def main():
     try:
         result = migrate(args.host_data, args.destination, args.target_config, dry_run=args.dry_run)
     except (OSError, TypeError, ValueError, KeyError, AttributeError, sqlite3.Error, RuntimeError) as exc:
-        sys.stdout.write("migration failed (" + type(exc).__name__ + ")\n")
+        print("migration failed (" + type(exc).__name__ + ")")
         return 1
-    sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 

@@ -9,7 +9,13 @@ import pytest
 from astrbot_plugin_media_surf.media import video_ack, video_routes, yuanbao_evidence
 
 
-def turn(kind="GroupMessage", directed=True):
+def test_ack_continuation():
+    hint = video_ack.note(SimpleNamespace(get_extra=lambda key: "我瞅瞅"))
+    assert "我瞅瞅" in hint and "直接说具体内容" in hint
+    assert "不要重复" in hint and "大方改口" in hint
+
+
+def turn(kind="FriendMessage", directed=True):
     extras = {}
     return SimpleNamespace(
         unified_msg_origin=f"demo:{kind}:room", is_at_or_wake_command=directed,
@@ -22,9 +28,13 @@ async def test_one_receipt_per_turn(kind):
     event = turn(kind)
     async def slow():
         async with video_ack.AckSession(event, delay=0) as ack:
-            await ack.task
+            if ack.task is not None:
+                await ack.task
     await asyncio.gather(*(slow() for _ in range(3)))
-    event.send.assert_awaited_once_with(video_ack._ACTIONS["video"])
+    if kind == "GroupMessage":
+        event.send.assert_not_awaited()
+    else:
+        event.send.assert_awaited_once_with(video_ack._ACTIONS["video"])
 
 
 async def test_timeout_never_retries(monkeypatch):
@@ -50,7 +60,7 @@ async def test_only_uncached_directed_video_starts_generation(monkeypatch, tmp_p
     monkeypatch.setattr(pipe, "_analyze", AsyncMock(return_value={"text": "画面", "transcript": ""}))
     source = tmp_path / "video.mp4"
     source.write_bytes(b"movie")
-    first, second = turn(directed=directed), turn()
+    first, second = turn("FriendMessage" if directed else "GroupMessage", directed=directed), turn()
     loads = []
     generate = AsyncMock(return_value="看到小猫了，我先点开仔细瞧瞧")
     monkeypatch.setattr(video_ack, "_generate", generate)
@@ -88,7 +98,7 @@ async def test_channels_metadata_alone_is_silent():
 async def test_private_follower_of_silent_group_gets_receipt(platform, monkeypatch):
     monkeypatch.setattr(video_ack, "_DELAY", .005)
     cache = video_routes.VideoCache()
-    silent, private = turn(directed=False), turn("FriendMessage")
+    silent, private = turn("GroupMessage", directed=False), turn("FriendMessage")
     started, sent = asyncio.Event(), asyncio.Event()
     private.send.side_effect = lambda text: sent.set()
 
@@ -162,7 +172,7 @@ async def test_fast_model_text_only_usage_and_temp_handoff(monkeypatch):
     assert usage.call_count == 1 and usage.call_args.args[0] == "VIDEO_ACK"
     event.send.assert_awaited_once_with("瞄到小猫了，我点开看看里面怎么讲")
     for _ in range(2):
-        await MediaSurfPlugin.inject_video_discussion.__wrapped__(SimpleNamespace(), event, req)
+        await MediaSurfPlugin.inject_video_discussion.__wrapped__(SimpleNamespace(_inject_native=AsyncMock()), event, req)
     assert req.system_prompt == "stable" and req.contexts == []
     part, = req.extra_user_content_parts
     assert part._no_save and "瞄到小猫" in part.text
@@ -260,11 +270,12 @@ async def test_cleanup_even_during_generation(monkeypatch, outcome):
                                   "reply_interrupted", "skip", "stop", "origin", "card", "deactivate", "recall"])
 async def test_recheck_at_send(flag):
     from astrbot_plugin_media_surf.media.recent_share import RecentShares
-    event = turn()
+    event = turn("GroupMessage" if flag in ("deactivate", "recall") else "FriendMessage")
+    action = "wechat_article_read" if flag in ("deactivate", "recall") else "video"
     event.message_obj = SimpleNamespace(message_id="m")
     recent = RecentShares()
     recent.track_ack(event)
-    async with video_ack.AckSession(event, delay=.03) as ack:
+    async with video_ack.AckSession(event, action, delay=.03) as ack:
         await asyncio.sleep(0)
         if flag == "card":
             event._native_card_cancelled = asyncio.Event()
@@ -290,11 +301,11 @@ async def test_recheck_at_send(flag):
     ("candidate", True, {"mentioned": True}, True), ("candidate", False, {"native_wakeup": True}, True),
 ])
 async def test_candidate_is_not_a_wake(mode, directed, trigger, expected):
-    event = turn(directed=directed)
+    event = turn("GroupMessage", directed=directed)
     event.set_extra("_companion_v2_core_reply_context", {
         "prepared": {"channel": "group", "group_trigger": trigger}, "group_participation": {"mode": mode},
     })
-    async with video_ack.AckSession(event, delay=0) as ack:
+    async with video_ack.AckSession(event, "wechat_article_read", delay=0) as ack:
         if ack.task:
             await ack.task
     assert event.send.await_count == int(expected)
@@ -480,7 +491,7 @@ async def test_article_tool_gates_after_validation(monkeypatch, platform, tool, 
     plugin = SimpleNamespace(_services=services)
     method = getattr(MediaSurfPlugin, tool).__wrapped__
     result = await method(plugin, event, "https://invalid.invalid/private")
-    assert result.startswith("article") and "你刚才" in result
+    assert result.startswith("article") and "直接说具体内容" in result
     event.send.assert_awaited_once_with(video_ack._ACTIONS[tool])
     create.assert_not_awaited()
 

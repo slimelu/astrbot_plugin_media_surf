@@ -64,6 +64,10 @@
         <span class="sw-dot sw-dot-brief" aria-hidden="true"></span>
         <span>热榜简报</span>
       </button>
+      <button class="sw-tab" type="button" role="tab" aria-selected="false" data-stage="novel" aria-controls="stageNovel">
+        <span class="sw-dot sw-dot-novel" aria-hidden="true"></span>
+        <span>小说书架</span>
+      </button>
     </nav>
 
     <div class="topbar-right">
@@ -147,6 +151,33 @@
           <button type="button" id="kpiDouyinCard" class="surface-card pulse-card pulse-douyin" data-jump-stage="douyin" hidden></button>
           <article class="surface-card pulse-card pulse-media" id="kpiMediaCard"></article>
         </div>
+      </section>
+
+      <!-- 运行状态、冲浪配额与可选 Codex 监控条 -->
+      <section class="ov-runtime-grid is-single" id="ovRuntimeGrid" aria-label="运行状态与冲浪配额">
+        <article class="surface-card ov-runtime-card" id="ovRouteDCard" aria-busy="true">
+          <div class="ov-sk-stack">
+            <div class="sk-line is-title"></div>
+            <div class="sk-line"></div>
+            <div class="sk-line is-short"></div>
+          </div>
+        </article>
+
+        <article class="surface-card ov-runtime-card" id="ovCodexLanesCard" aria-busy="true" hidden>
+          <div class="ov-sk-stack">
+            <div class="sk-line is-title"></div>
+            <div class="sk-line"></div>
+            <div class="sk-line is-short"></div>
+          </div>
+        </article>
+
+        <article class="surface-card ov-runtime-card" id="ovCodexQuotaCard" aria-busy="true" hidden>
+          <div class="ov-sk-stack">
+            <div class="sk-line is-title"></div>
+            <div class="sk-line"></div>
+            <div class="sk-line is-short"></div>
+          </div>
+        </article>
       </section>
 
       <!-- 今日简报与今日分享仪（等高双栏） -->
@@ -831,6 +862,73 @@
         </article>
         <aside id="dyHot" class="surface-card section-card bf-dy-hot" aria-label="抖音热榜" tabindex="-1"></aside>
       </div>
+    </section>
+
+    <!-- 主舞台七 · 小说书架 -->
+    <section id="stageNovel" class="stage" hidden aria-label="小说书架">
+      <section class="surface-card novel-status-bar">
+        <div id="novelSourcePills" class="account-pill-row"></div>
+        <div class="novel-status-actions">
+          <span id="novelQuotaMeta" class="section-meta tnum"></span>
+          <button id="btnNovelReadSeed" class="btn btn-sm" type="button">读一篇公版短篇</button>
+          <button id="btnNovelRefresh" class="btn btn-ghost btn-sm" type="button">刷新书架</button>
+        </div>
+      </section>
+
+      <div class="novel-tools-grid">
+        <article class="surface-card novel-tool-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">本地书稿入库</h2>
+              <p class="card-sub">支持 .txt / .md / .epub，自动识别编码与切章</p>
+            </div>
+          </div>
+          <div class="novel-form-row">
+            <input id="inpNovelFile" class="input-inline" type="file" accept=".txt,.md,.markdown,.epub" />
+            <input id="inpNovelTitle" class="input-inline" type="text" placeholder="可选书名覆盖" maxlength="120" />
+            <select id="selNovelUploadMode" class="select-inline" aria-label="导入阅读模式">
+              <option value="solo">自读模式</option>
+              <option value="buddy">共读模式（防剧透）</option>
+            </select>
+            <button id="btnNovelUpload" class="btn btn-primary btn-sm" type="button">导入书架</button>
+          </div>
+        </article>
+
+        <article class="surface-card novel-tool-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">书源搜书</h2>
+              <p class="card-sub">优先本机 reader，离线自动降级至纯静态无 JS 书源</p>
+            </div>
+          </div>
+          <div class="novel-form-row">
+            <input id="inpNovelSearch" class="input-inline" type="search" placeholder="输入书名或作者关键词…" maxlength="80" />
+            <button id="btnNovelSearch" class="btn btn-sm" type="button">搜索书源</button>
+          </div>
+          <div id="novelSearchResults" class="novel-search-list"></div>
+        </article>
+      </div>
+
+      <section class="surface-card list-surface">
+        <div class="section-bar">
+          <div class="novel-shelf-filters">
+            <span class="section-heading">我的书架与小本本</span>
+            <select id="selNovelStatus" class="select-inline" aria-label="按状态筛选">
+              <option value="">全部状态</option>
+              <option value="reading">在读</option>
+              <option value="finished">已读完</option>
+              <option value="shelved">已搁置/弃坑</option>
+            </select>
+            <select id="selNovelMode" class="select-inline" aria-label="按模式筛选">
+              <option value="">全部模式</option>
+              <option value="buddy">共读</option>
+              <option value="solo">自读</option>
+            </select>
+          </div>
+          <span id="novelShelfCount" class="section-meta tnum">0 本</span>
+        </div>
+        <div id="novelShelfList" class="novel-shelf-list"></div>
+      </section>
     </section>
   </div>
 

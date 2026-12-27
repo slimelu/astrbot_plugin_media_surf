@@ -49,6 +49,8 @@ def plugin_with(config, stars=()):
     plugin._services = NS(config=config, astrbot_context=NS(get_all_stars=lambda: stars),
                           video_cache=None, record_media=lambda *a, **kw: None)
     plugin._tag = main.logger
+    plugin.surf = NS(settings={"owner_umo": ""})
+    plugin.tieba_dive = NS(config={})
     return plugin
 
 
@@ -209,9 +211,10 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
                       patch.dict(sys.modules, browser_agent_tools=NS(_browser=browser)),
                       patch.object(xhs_source, "_protect", side_effect=AssertionError),
                       patch.object(xhs_source, "_unprotect", side_effect=AssertionError)):
-                    source = xhs_source.XhsSource(directory)
+                    owner = "test:FriendMessage:owner"
+                    source = xhs_source.XhsSource(directory, get_config=lambda: PluginConfig(owner_qq_umo=owner))
                     source._fetch = AsyncMock(side_effect=[(403, {}, ""), (200, {}, page)])
-                    result = await source.read(url)
+                    result = await source.read(url, umo=owner)
                     self.assertTrue(result["used_login"])
                     self.assertEqual(result["title"], note["title"])
                     self.assertTrue(bool(source._cookie_header(url)))
@@ -361,7 +364,8 @@ class MigrationTests(unittest.TestCase):
                     migrate.migrate(self.host, source, config)
 
     def test_config_swap_error_undoes_data_swap(self):
-        self.source(migrate.LEGACY_MEDIA, {}).joinpath("sample").write_bytes(b"data")
+        legacy_short = next(name for name in migrate.DSH_PLUGINS if not name.startswith("astrbot_plugin_"))
+        self.source(legacy_short, {}).joinpath("sample").write_bytes(b"data")
         replace = migrate.os.replace
 
         def fail_config(src, dst):
@@ -376,8 +380,9 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
 
     def test_short_data_directory_and_full_plugin_config_can_be_paired(self):
-        source = self.source(f"astrbot_plugin_{migrate.LEGACY_MEDIA}", {"general": {"processing_timeout": 45}})
-        source.rename(source.with_name(migrate.LEGACY_MEDIA))
+        legacy_short = next(name for name in migrate.DSH_PLUGINS if not name.startswith("astrbot_plugin_"))
+        source = self.source(f"astrbot_plugin_{legacy_short}", {"general": {"processing_timeout": 45}})
+        source.rename(source.with_name(legacy_short))
         migrate.migrate(self.host, self.destination, self.config, dry_run=True)
         self.assertEqual(json.loads(self.config.read_bytes())["general"]["processing_timeout"], 45)
 

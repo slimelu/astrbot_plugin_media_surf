@@ -24,7 +24,9 @@ class Stop(Exception):
 
 
 def check_headers(r):
-    for cookie in r.headers.getall("set-cookie", []):
+    get_cookies = getattr(r.headers, "getall", None)
+    cookies = get_cookies("set-cookie", []) if callable(get_cookies) else r.headers.get_list("set-cookie")
+    for cookie in cookies:
         if re.match(r"(?i)^\s*(?:sessionid(?:_ss)?|sid_tt)=", cookie):
             if (not cookie.partition("=")[2].split(";")[0].strip(' "')
                     or re.search(r"(?i);\s*max-age\s*=\s*(?:0|-\d+)\b", cookie)):
@@ -39,7 +41,8 @@ def check_headers(r):
         raise Stop("bdturing")
     if r.headers.get("x-tt-verify-passport-decision"):
         raise Stop("passport")
-    if RISK.search(r.headers.get("location", "")) or r.status in (401, 403, 429):
+    status = getattr(r, "status", getattr(r, "status_code", 0))
+    if RISK.search(r.headers.get("location", "")) or status in (401, 403, 429):
         raise Stop("restricted")
     if "html" in r.headers.get("content-type", "").lower():
         raise Stop("html")

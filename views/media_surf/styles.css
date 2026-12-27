@@ -164,6 +164,7 @@ a:hover { text-decoration: underline; }
 .sw-dot-douyin { background: var(--douyin); }
 .sw-dot-media  { background: var(--media); }
 .sw-dot-brief  { background: var(--brief); }
+.sw-dot-novel  { background: #9b6b43; }
 html[data-theme="light"] .switcher { --bili: #db2777; --tieba: #0891b2; --douyin: #7c3aed; --media: #059669; --brief: #d97706; }
 html[data-theme="light"] .sw-dot { opacity: .92; }
 .topbar .btn { height: var(--control-h); }
@@ -2117,4 +2118,125 @@ a.bf-preview-title:hover { text-decoration: underline; }
     transition: none !important;
     animation: none !important;
   }
+}
+
+/* ── 小说书架舞台 ── */
+.novel-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; margin-bottom: 14px; }
+.novel-status-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.novel-tools-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin-bottom: 14px; }
+.novel-tool-card { padding: 16px; }
+.novel-form-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.novel-form-row .input-inline { flex: 1 1 150px; min-width: 120px; }
+.novel-search-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; max-height: 240px; overflow-y: auto; }
+.novel-search-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-sunken); }
+.novel-shelf-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.novel-shelf-list { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px 16px; }
+.novel-card { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--bg-sunken); display: flex; flex-direction: column; gap: 8px; }
+.novel-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.novel-card-title { font-weight: 600; font-size: 15px; }
+.novel-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.novel-card-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.novel-progress-input { width: 72px; text-align: center; }
+.novel-impression { font-size: 13px; color: var(--ink-2); padding: 8px 10px; border-left: 3px solid #9b6b43; background: var(--surface); border-radius: 4px; }
+.novel-notes-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.novel-note-item { font-size: 13px; padding: 6px 10px; border-radius: 6px; background: var(--surface); border: 1px solid var(--line); }
+.novel-note-quote { margin-top: 4px; font-style: italic; color: var(--ink-2); }
+
+/* ── 冲浪总览：沉浸追片配额、Codex 泳道与 7 天额度监控条 ── */
+.ov-dot-bili { background: var(--bili); }
+.ov-dot-media { background: var(--media); }
+#stageOverview .ov-runtime-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-4);
+  align-items: stretch;
+}
+#stageOverview .ov-runtime-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+#stageOverview .ov-runtime-card {
+  padding: var(--sp-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+.ov-phase-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+.ov-phase-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-11);
+  color: var(--ink-3);
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+}
+.ov-phase-chip.is-current {
+  color: var(--ocean-ink);
+  background: var(--ocean-soft);
+  border-color: var(--ocean-border);
+  font-weight: var(--fw-semibold);
+}
+.ov-lane-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+  flex: 1 1 auto;
+}
+.ov-lane-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.ov-lane-tile.is-busy {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+.ov-lane-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.ov-lane-name {
+  font-size: var(--fs-12);
+  font-weight: var(--fw-semibold);
+  color: var(--ink-strong);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-lane-id {
+  font-size: var(--fs-11);
+  color: var(--ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ov-quota-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  flex: 1 1 auto;
+}
+@media (max-width: 1080px) {
+  #stageOverview .ov-runtime-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  #stageOverview .ov-runtime-card { padding: var(--sp-3); }
+  .ov-lane-grid { grid-template-columns: minmax(0, 1fr); }
 }

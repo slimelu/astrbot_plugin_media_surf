@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
@@ -17,19 +18,22 @@ from urllib.request import url2pathname
 
 from PIL import Image as PILImage, ImageOps
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+from openai import AsyncOpenAI
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Image
 from astrbot.api.provider import Provider
 from astrbot.core.platform.astr_message_event import current_message_event
+from .core.llm_client import is_codex_gateway
+from .core.llm_usage import record_usage
 
 _CAPTION_CACHE_TTL = 3600
 _CAPTION_CACHE_SIZE = 512
 _CAPTION_MAX_LENGTH = 1024
 _CAPTION_IMAGES_PER_MESSAGE = 2
 _CAPTION_CONCURRENCY = 2
-_CAPTION_TIMEOUT = 15
+_CAPTION_TIMEOUT = 40
 _CAPTION_WINDOW_SECONDS = 60
 _CAPTION_TOTAL_STARTS = 12
 _CAPTION_GROUP_STARTS = 6
@@ -59,6 +63,21 @@ class GroupMessageRecord:
 
 
 _CAPTION_BYTES = 25 * 1024 * 1024
+_WECHAT_BRIDGE_STRONG_KEYS = frozenset({"xwechat_files_dir", "bot_wxid", "owner_wxids", "astrbot_ws"})
+_WECHAT_BRIDGE_PAIR_KEYS = frozenset({"ws_url", "media_root", "bot_self_id", "allowed_groups"})
+
+
+def _is_wechat_bridge_config(cfg_path: Path) -> bool:
+    try:
+        if not cfg_path.is_file() or cfg_path.is_symlink() or cfg_path.stat().st_size > 262_144:
+            return False
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    keys = data.keys()
+    return bool(_WECHAT_BRIDGE_STRONG_KEYS & keys) or len(_WECHAT_BRIDGE_PAIR_KEYS & keys) >= 2
 
 
 def _caption_input(value: str) -> str:
@@ -88,10 +107,14 @@ def _caption_input(value: str) -> str:
                 return ""
             root = Path(get_astrbot_temp_path()).resolve()
             roots = [root]
-            if len(root.parents) >= 3:
-                tmp = root.parents[2] / "WeChatBridge" / "data" / "tmp"
+            if env_bridge := os.getenv("WECHAT_BRIDGE_DATA_DIR", "").strip():
+                tmp = Path(env_bridge).resolve() / "tmp"
                 roots.extend(tmp / name for name in ("inbound_media", "emoticons", "outbound_media"))
-            # AstrBot may redirect TEMP while the chat bridge still uses the system cache.
+            if len(root.parents) >= 3 and (sibling_root := root.parents[2]).is_dir():
+                for child in sibling_root.iterdir():
+                    if child.is_dir() and _is_wechat_bridge_config(child / "config.json") and (tmp := child / "data" / "tmp").is_dir():
+                        roots.extend(tmp / name for name in ("inbound_media", "emoticons", "outbound_media"))
+            # AstrBot may redirect TEMP while external chat bridges still use the system cache.
             local_app_data = os.environ.get("LOCALAPPDATA")
             system_tmp = (Path(local_app_data).resolve() / "Temp" if local_app_data
                           else Path(tempfile.gettempdir()).resolve())
@@ -122,9 +145,10 @@ def _caption_input(value: str) -> str:
 
 
 class GroupCaptions:
-    def __init__(self, context, config):
+    def __init__(self, context, config, *, usage_dir=None):
         self.context = context
         self.config = config
+        self._usage_dir = usage_dir
         self._caption_cache: OrderedDict[_CaptionKey, tuple[float, str]] = OrderedDict()
         self._caption_flights: dict[object, _CaptionFlight] = {}
         self._slots = asyncio.Semaphore(_CAPTION_CONCURRENCY)
@@ -303,25 +327,55 @@ class GroupCaptions:
             image_url = await asyncio.to_thread(_caption_input, image_url)
             if not image_url:
                 return None
-            response = await provider.text_chat(
-                prompt=prompt,
-                model=model,
-                session_id=uuid.uuid4().hex,
-                image_urls=[image_url],
-                persist=False,
-                request_max_retries=1,
-                **options,
-            )
-            if response.role != "assistant":
-                return None
-            text = response.completion_text
+            if is_codex_gateway(provider) and getattr(provider, "client", None) is not None:
+                prepare = getattr(provider, "_prepare_chat_payload", None)
+                if callable(prepare):
+                    payloads, context_query = await prepare(prompt, [image_url], model=model)
+                    if options.get("require_image") and callable(getattr(provider, "_require_current_image", None)):
+                        provider._require_current_image(context_query)
+                    messages = payloads["messages"]
+                    req_model = payloads.get("model") or model
+                else:
+                    messages = [{"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                    ]}]
+                    req_model = model
+                client = provider.client
+                if isinstance(client, AsyncOpenAI) and client.max_retries:
+                    client = client.with_options(max_retries=0)
+                completion = await client.chat.completions.create(
+                    model=req_model,
+                    messages=messages,
+                    timeout=_CAPTION_TIMEOUT,
+                    extra_body={"codex_lane": "surf", "reasoning_effort": "low", "service_tier": "default"},
+                )
+                record_usage("GROUP_IMAGE_CAPTION", completion, provider=provider, model=req_model,
+                             directory=self._usage_dir)
+                choices = getattr(completion, "choices", None) or ()
+                message = getattr(choices[0], "message", None) if isinstance(choices, (list, tuple)) and choices else None
+                text = getattr(message, "content", None)
+            else:
+                response = await provider.text_chat(
+                    prompt=prompt,
+                    model=model,
+                    session_id=uuid.uuid4().hex,
+                    image_urls=[image_url],
+                    persist=False,
+                    request_max_retries=1,
+                    **options,
+                )
+                if response.role != "assistant":
+                    return None
+                text = response.completion_text
         except Exception as exc:
             logger.warning("Group image caption failed: %s", type(exc).__name__)
             return None
 
-        if not isinstance(text, str) or not text.strip():
+        text = _extract_content_text(text).strip()
+        if not text:
             return None
-        return text.strip()[:_CAPTION_MAX_LENGTH]
+        return text[:_CAPTION_MAX_LENGTH]
 
     async def _fill_captions(self, event, cfg, record, parts, images) -> list[str]:
         """Backfill the record in component order."""
@@ -363,6 +417,21 @@ class GroupCaptions:
             await asyncio.gather(*done, return_exceptions=True)
         if tasks:
             logger.warning("Group caption adapter ignored cancellation (%d)", len(tasks))
+
+
+def _extract_content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            elif getattr(item, "type", None) == "text" and isinstance(getattr(item, "text", None), str):
+                parts.append(item.text)
+        return "".join(parts)
+    return ""
 
 
 def _caption_image_identity(

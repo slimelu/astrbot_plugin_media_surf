@@ -8,6 +8,7 @@ import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -16,6 +17,8 @@ from .llm_usage import record_usage
 
 _SSL_CTX = None
 _ssl_lock = threading.Lock()
+_clients_lock = threading.Lock()
+_clients: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def _init_ssl_context():
@@ -85,14 +88,8 @@ def _providers(context, selected):
     if not config.get("provider_sources") and not config.get("provider"):
         try:
             from astrbot.core.utils.astrbot_path import get_astrbot_data_path
-            directory = get_astrbot_data_path()
-            if not directory:
-                config = {}
-            else:
-                config = json.loads((Path(directory) / "cmd_config.json").read_text("utf-8-sig"))
-                if not isinstance(config, dict):
-                    config = {}
-        except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+            config = json.loads((Path(get_astrbot_data_path()) / "cmd_config.json").read_text("utf-8-sig"))
+        except (ImportError, OSError, ValueError, TypeError):
             config = {}
 
     def enabled(row):
@@ -144,29 +141,88 @@ def _answer(question, result):
     raise ValueError("invalid decision")
 
 
+async def _get_client(proxy_url):
+    verify = await ssl_context()
+    loop = asyncio.get_running_loop()
+    key = proxy_url or ""
+    with _clients_lock:
+        pool = _clients.setdefault(loop, {})
+        client = pool.get(key)
+        if client is None or client.is_closed:
+            proxy_arg = proxy_url or None
+            if proxy_arg and proxy_arg.lower().startswith(("socks5://", "socks5h://")):
+                from ..daily_brief_web import _SocksProxy
+                proxy_arg = _SocksProxy(proxy_arg)
+            client = pool[key] = httpx.AsyncClient(
+                proxy=proxy_arg, timeout=7, trust_env=False, verify=verify, follow_redirects=False,
+                limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
+            )
+    return client
+
+
+async def _close_pool(clients):
+    open_clients = [client for client in clients if not client.is_closed]
+    if not open_clients:
+        return
+    results = await asyncio.gather(*(client.aclose() for client in open_clients), return_exceptions=True)
+    for res in results:
+        if isinstance(res, Exception):
+            logger.warning("DECISION_API client close failed (%s)", type(res).__name__)
+        elif isinstance(res, BaseException):
+            raise res
+
+
+async def close_decision_clients():
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    with _clients_lock:
+        entries = list(_clients.items())
+        _clients.clear()
+    for owner_loop, pool in entries:
+        open_clients = [client for client in pool.values() if not client.is_closed]
+        if not open_clients:
+            continue
+        if owner_loop is current_loop:
+            await _close_pool(open_clients)
+        elif not owner_loop.is_closed() and owner_loop.is_running():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(_close_pool(open_clients), owner_loop)
+                await asyncio.wait_for(asyncio.wrap_future(fut), timeout=5.0)
+            except RuntimeError:
+                await _close_pool(open_clients)
+            except Exception as exc:
+                logger.warning("DECISION_API cross-loop client close failed (%s)", type(exc).__name__)
+        else:
+            await _close_pool(open_clients)
+
+
+aclose = close_decision_clients
+
+
 async def _request(source, proxy, model, content, questions):
-    from ..daily_brief_web import _SocksProxy, fallback_proxy
+    from ..daily_brief_web import fallback_proxy
     key = _key(source)
     endpoint = _endpoint(source.get("api_base"))
     host = urlsplit(endpoint).hostname
     auth = {"x-goog-api-key": key} if host.endswith(".googleapis.com") else {"Authorization": "Bearer " + key}
-    proxy = fallback_proxy(source.get("proxy") or proxy)
-    if proxy and proxy.lower().startswith(("socks5://", "socks5h://")):
-        proxy = _SocksProxy(proxy)
-    async with httpx.AsyncClient(proxy=proxy, timeout=7, trust_env=False,
-                                 verify=await ssl_context(), follow_redirects=False) as client:
-        response = await client.post(
-            endpoint, headers={**auth, "Content-Type": "application/json"},
-            json={"model": model, "input": content, "questions": questions},
-        )
-        if response.status_code != 200:
-            raise ValueError("decision request failed")
-        data = response.json()
-    return data
+    proxy_url = fallback_proxy(source.get("proxy") or proxy)
+    client = await _get_client(proxy_url)
+    response = await client.post(
+        endpoint, headers={**auth, "Content-Type": "application/json"},
+        json={"model": model, "input": content, "questions": questions},
+    )
+    if response.status_code != 200:
+        raise ValueError("decision request failed")
+    return response.json()
 
 
 async def decide(context, settings, proxy, text, questions, *, jpeg=None, purpose=""):
     if not settings.get("enable_decision_model", True):
+        return None
+    model = str(settings.get("decision_model") or "").strip()
+    if not model:
         return None
     degraded = False
     try:
@@ -179,7 +235,6 @@ async def decide(context, settings, proxy, text, questions, *, jpeg=None, purpos
                     _warn_after = now + 300
                     logger.warning("DECISION_API no enabled Gemini provider with a usable key; using text fallback")
                 return None
-            model = settings.get("decision_model") or "gemini-decision-2"
             content = text
             if jpeg:
                 content = [{"type": "text", "text": text},

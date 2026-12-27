@@ -21,9 +21,7 @@ from .core.tasks import finish_thread
 
 try:
     from astrbot.api import logger
-except ModuleNotFoundError as exc:  # The isolated extractor runs without AstrBot.
-    if exc.name not in {"astrbot", "astrbot.api"}:
-        raise
+except ImportError:  # The isolated extractor runs without AstrBot.
     logger = None
 
 PLATFORMS = {
@@ -63,7 +61,7 @@ ROUTES = {
     "card_unpacker",
     "channels",
     "read_image_url",
-    "media_surf_read_owner_document",
+    "media_surf_read_owner_document", "dsh_read_owner_document",
     "bili_wbi",
     "auto_read",
     "metadata",

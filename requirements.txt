@@ -8,6 +8,10 @@ imageio-ffmpeg>=0.4
 segno>=1.5
 requests>=2.31
 Pillow>=10.0
+beautifulsoup4>=4.12
+defusedxml>=0.7.1
+lxml>=5.0
 pywin32>=306; sys_platform == "win32"
-# Optional for Douyin browser login: playwright>=1.40, psutil>=5.9
+# Optional for Douyin/Xiaohongshu browser login & surf: playwright>=1.40, psutil>=5.9
+# Optional for WebUI browser QR code detection: opencv-python>=4.8, numpy>=1.26
 # Optional for WeChat articles: curl_cffi>=0.7

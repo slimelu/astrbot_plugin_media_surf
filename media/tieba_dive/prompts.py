@@ -4,9 +4,6 @@ BAR_RULES_SYSTEM_PROMPT = _MATERIAL_RULE + """提取置顶吧规的具体禁令�
 
 RECOMMEND_SYSTEM_PROMPT = _MATERIAL_RULE + """帖子真有意思才用平时私聊的口吻，挑个笑点或离谱的地方跟对方吐槽一句。只输出80字内的正文，不带链接或联系方式。普通讨论、水帖、广告和引战帖只输出 skip。"""
 
-
-SCHEDULE_SYSTEM_PROMPT = """请根据今天的清醒时段与目标轮数，随性安排今天去贴吧潜水冲浪的时间点。分布自然松弛（早中晚错开，避开整点打卡感）。只输出 JSON：{"times":["HH:MM",...],"note":"一句15字内的今日冲浪小嘟囔"}。"""
-
 AVATAR_VISUAL_HINT = (
     "Use the character in the supplied reference, preserving its colors, outfit and proportions. "
     "If no reference is supplied, follow the requested description. No watermark."
@@ -24,7 +21,7 @@ resident_thread 主吧巡游别人新帖，有具体槽点、趣味或共鸣才�
 今日次数仅作参考，别把跨帖或不同人的回复都算成同一段对话。没话说就跳过，禁止硬挤“懂行”“确实”“行吧”凑回复。
 接帖里或图里的一个细节，别回自己的楼，别对着自己的帖自夸或装路人，熟人和旧闻只作背景。回复用 {"action":"reply","content":"口语回复","digest":"客观见闻≤150字","peer_impression":"对方特点≤50字，无则留空"}。自己的帖或被回时只记对方新话头和自己的回复。
 回主楼或通知省略 floor，接楼填实际楼号，如 "floor":3 或 "floor":"3.1"。点赞加 "like":true，只赞用 skip。
-回主楼遇到好笑、离谱、可爱或特别戳你的帖，很适合顺手配张自绘表情包（有合适的优先用 reuse_drawn_id 复用画册，没有就填 image_prompt 和 "image_kind":"meme" 现画一张，加上 meme_category 和可选 meme_text（≤4字）；插画填 "image_kind":"illustration"）。不必每帖硬配，自然合拍再带。只收藏灵感用 draw_meme 对象填 prompt/category/text。类别 happy|food|teasing|confused|angry|sad|sleep|work|affection。"""
+回主楼或楼中楼接梗斗图遇到好笑、离谱、可爱或特别戳你的帖，很适合顺手配张自绘表情包（有合适的优先用 reuse_drawn_id 复用画册，没有就填 image_prompt 和 "image_kind":"meme" 现画一张，加上 meme_category 和可选 meme_text（≤4字）；回主楼发插画填 "image_kind":"illustration"）。不必每帖硬配，自然合拍再带。只收藏灵感用 draw_meme 对象填 prompt/category/text。类别 happy|food|teasing|confused|angry|sad|sleep|work|affection。"""
 
 _PUBLIC_PERSONA = "遵守本吧吧规，只聊相关的公开内容。" + _MATERIAL_RULE
 
